@@ -1,0 +1,242 @@
+//! Oxide use cases. Presentation layers (UI, CLI, tests) drive the editor only
+//! through [`execute`]; they never build transactions themselves.
+
+use std::ops::Range;
+
+use oxide_domain::{Buffer, Edit, Result, Transaction};
+pub use oxide_domain::{Document, DomainError, Selection, Selections};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Command {
+    /// Replace every selection with the text (typing / paste).
+    InsertText(String),
+    /// Backspace.
+    DeleteBackward,
+    /// Delete key.
+    DeleteForward,
+    MoveLeft {
+        extend: bool,
+    },
+    MoveRight {
+        extend: bool,
+    },
+    /// Replace all cursors with one at a char offset (Click).
+    SetCursor(usize),
+    /// Add a cursor at a char offset (Alt+Click).
+    AddCursor(usize),
+    Undo,
+    Redo,
+}
+
+pub fn execute(doc: &mut Document, cmd: Command) -> Result<()> {
+    let sels = doc.selections().clone();
+    match cmd {
+        Command::InsertText(text) => {
+            let edits = sels
+                .iter()
+                .map(|s| Edit::replace(s.range(), text.as_str()))
+                .collect();
+            doc.apply(Transaction::new(edits)?)
+        }
+        Command::DeleteBackward => delete(doc, |b, s| b.prev_boundary(s.head)..s.head),
+        Command::DeleteForward => delete(doc, |b, s| s.head..b.next_boundary(s.head)),
+        Command::MoveLeft { extend } => {
+            move_cursors(doc, extend, Selection::start, Buffer::prev_boundary)
+        }
+        Command::MoveRight { extend } => {
+            move_cursors(doc, extend, Selection::end, Buffer::next_boundary)
+        }
+        Command::SetCursor(pos) => doc.set_selections(Selections::single(Selection::cursor(pos))),
+        Command::AddCursor(pos) => {
+            let mut all = sels.as_slice().to_vec();
+            all.push(Selection::cursor(pos));
+            doc.set_selections(Selections::new(all)?)
+        }
+        Command::Undo => doc.undo().map(drop),
+        Command::Redo => doc.redo().map(drop),
+    }
+}
+
+/// Non-empty selections delete themselves; cursors delete the range `at_cursor` gives.
+fn delete(
+    doc: &mut Document,
+    at_cursor: impl Fn(&Buffer, &Selection) -> Range<usize>,
+) -> Result<()> {
+    let mut ranges: Vec<Range<usize>> = Vec::new();
+    for s in doc.selections().iter() {
+        let r = if s.is_empty() {
+            at_cursor(doc.buffer(), s)
+        } else {
+            s.range()
+        };
+        // Neighbouring cursors can claim overlapping ranges (e.g. both sides of `\r\n`): merge.
+        match ranges.last_mut() {
+            Some(last) if r.start < last.end => last.end = last.end.max(r.end),
+            _ => ranges.push(r),
+        }
+    }
+    doc.apply(Transaction::new(
+        ranges.into_iter().map(Edit::delete).collect(),
+    )?)
+}
+
+/// Without `extend`, a non-empty selection collapses to its `collapse_to` side
+/// instead of moving (VS Code behaviour).
+fn move_cursors(
+    doc: &mut Document,
+    extend: bool,
+    collapse_to: fn(&Selection) -> usize,
+    step: fn(&Buffer, usize) -> usize,
+) -> Result<()> {
+    let moved = doc
+        .selections()
+        .iter()
+        .map(|s| match (extend, s.is_empty()) {
+            (false, false) => Selection::cursor(collapse_to(s)),
+            (false, true) => Selection::cursor(step(doc.buffer(), s.head)),
+            (true, _) => Selection::new(s.anchor, step(doc.buffer(), s.head)),
+        })
+        .collect();
+    doc.set_selections(Selections::new(moved)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn doc_with_cursors(text: &str, cursors: &[usize]) -> Document {
+        let mut d = Document::new(text);
+        d.set_selections(
+            Selections::new(cursors.iter().map(|&p| Selection::cursor(p)).collect()).unwrap(),
+        )
+        .unwrap();
+        d
+    }
+
+    fn run(d: &mut Document, cmds: impl IntoIterator<Item = Command>) {
+        for c in cmds {
+            execute(d, c).unwrap();
+        }
+    }
+
+    fn heads(d: &Document) -> Vec<usize> {
+        d.selections().iter().map(|s| s.head).collect()
+    }
+
+    #[test]
+    fn multi_cursor_typing() {
+        let mut d = doc_with_cursors("ab\ncd\n", &[2, 5]);
+        run(&mut d, [Command::InsertText(";".into())]);
+        assert_eq!(d.buffer().to_string(), "ab;\ncd;\n");
+        assert_eq!(heads(&d), [3, 7]);
+    }
+
+    #[test]
+    fn insert_replaces_selection() {
+        let mut d = Document::new("hello world");
+        d.set_selections(Selections::single(Selection::new(11, 6)))
+            .unwrap();
+        run(&mut d, [Command::InsertText("rust".into())]);
+        assert_eq!(d.buffer().to_string(), "hello rust");
+        assert_eq!(heads(&d), [10]);
+    }
+
+    #[test]
+    fn backspace_multi_cursor_merges_cursors() {
+        let mut d = doc_with_cursors("abc", &[0, 1, 2]);
+        run(&mut d, [Command::DeleteBackward]);
+        assert_eq!(d.buffer().to_string(), "c");
+        assert_eq!(heads(&d), [0]); // three cursors collapsed into one
+    }
+
+    #[test]
+    fn backspace_and_delete_treat_crlf_as_one() {
+        let mut d = doc_with_cursors("a\r\nb", &[3]);
+        run(&mut d, [Command::DeleteBackward]);
+        assert_eq!(d.buffer().to_string(), "ab");
+
+        let mut d = doc_with_cursors("a\r\nb", &[1]);
+        run(&mut d, [Command::DeleteForward]);
+        assert_eq!(d.buffer().to_string(), "ab");
+    }
+
+    #[test]
+    fn overlapping_deletes_from_adjacent_cursors_merge() {
+        // Cursor at 1 sits inside "\r\n"; cursor at 2 wants to delete 0..2 too.
+        let mut d = doc_with_cursors("\r\nx", &[1, 2]);
+        run(&mut d, [Command::DeleteBackward]);
+        assert_eq!(d.buffer().to_string(), "x");
+    }
+
+    #[test]
+    fn movement_and_extend() {
+        let mut d = doc_with_cursors("abcd", &[2]);
+        run(
+            &mut d,
+            [
+                Command::MoveRight { extend: true },
+                Command::MoveRight { extend: true },
+            ],
+        );
+        assert_eq!(d.selections().as_slice(), &[Selection::new(2, 4)]);
+        run(&mut d, [Command::MoveLeft { extend: false }]); // collapse to start
+        assert_eq!(d.selections().as_slice(), &[Selection::cursor(2)]);
+        run(
+            &mut d,
+            [
+                Command::MoveLeft { extend: false },
+                Command::MoveLeft { extend: false },
+                Command::MoveLeft { extend: false },
+            ],
+        );
+        assert_eq!(heads(&d), [0]); // clamped at start
+    }
+
+    #[test]
+    fn add_cursor_validates_bounds() {
+        let mut d = Document::new("ab");
+        assert_eq!(
+            execute(&mut d, Command::AddCursor(9)),
+            Err(DomainError::OutOfBounds { offset: 9, len: 2 })
+        );
+        run(&mut d, [Command::AddCursor(2)]);
+        assert_eq!(heads(&d), [0, 2]);
+    }
+
+    #[test]
+    fn set_cursor_replaces_all_cursors() {
+        let mut d = doc_with_cursors("abc", &[0, 2]);
+        run(&mut d, [Command::SetCursor(1)]);
+        assert_eq!(heads(&d), [1]);
+        assert_eq!(
+            execute(&mut d, Command::SetCursor(4)),
+            Err(DomainError::OutOfBounds { offset: 4, len: 3 })
+        );
+    }
+
+    #[test]
+    fn undo_redo_full_session() {
+        let mut d = doc_with_cursors("fn main() {}", &[11]);
+        run(
+            &mut d,
+            [
+                Command::InsertText("\n    ".into()),
+                Command::InsertText("todo".into()),
+            ],
+        );
+        assert_eq!(d.buffer().to_string(), "fn main() {\n    todo}");
+        run(&mut d, [Command::Undo, Command::Undo]);
+        assert_eq!(d.buffer().to_string(), "fn main() {}");
+        assert_eq!(heads(&d), [11]);
+        run(&mut d, [Command::Redo, Command::Redo, Command::Redo]); // extra redo is a no-op
+        assert_eq!(d.buffer().to_string(), "fn main() {\n    todo}");
+        assert_eq!(heads(&d), [20]);
+    }
+
+    #[test]
+    fn backspace_at_start_records_nothing() {
+        let mut d = Document::new("a");
+        run(&mut d, [Command::DeleteBackward]);
+        assert!(!d.undo().unwrap());
+    }
+}

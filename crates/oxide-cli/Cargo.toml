@@ -1,0 +1,13 @@
+[package]
+name = "oxide-cli"
+description = "Headless Oxide runner: apply an edit script to a file, print the result."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+oxide-application.workspace = true
+
+[lints]
+workspace = true

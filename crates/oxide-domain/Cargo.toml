@@ -1,0 +1,14 @@
+[package]
+name = "oxide-domain"
+description = "Oxide core domain: text buffer, selections, transactions, history. No IO, no UI."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+ropey.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

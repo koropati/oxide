@@ -1,0 +1,66 @@
+# Oxide Roadmap
+
+Setiap fase dikerjakan vertikal (end-to-end dan teruji). Sebuah fase hanya ditutup bila `cargo fmt --check`, `cargo clippy -D warnings`, dan `cargo test --workspace` bersih serta kriteria keluarnya terpenuhi.
+Legenda: ✅ selesai · ⏳ berikutnya · ☐ belum
+
+## Fase 0 — Workspace & skeleton Clean Architecture
+
+- ✅ Cargo workspace (`crates/*`), lint workspace (`unwrap`/`expect`/`panic` deny, `unsafe` forbid)
+- ✅ `oxide-domain`: `Buffer` (ropey), `Edit`/`Transaction` atomik + inverse, `Selection`/`Selections` multi-cursor, `Document` dengan undo/redo
+- ✅ `oxide-application`: `Command` + `execute()` (insert, backspace, delete, move ±extend, set/add cursor, undo, redo)
+- ✅ ADR-0001 pilihan framework UI
+- ✅ `oxide-cli`: headless runner `oxide-cli <file> <script>` (format skrip: `oxide-cli` tanpa argumen), dengan integration test yang menjalankan binary sungguhan
+- ⏳ CI matrix GitHub Actions (`.github/workflows/ci.yml`): Linux, Windows, macOS + MSRV 1.88. Workflow sudah ditulis, tapi belum pernah dijalankan karena repo belum punya remote
+
+**Keluar bila**: CLI headless lulus integration test di ketiga OS lewat CI.
+
+## Fase 1 — Core text engine & file I/O
+
+- ✅ (dimajukan ke Fase 0) rope buffer, undo/redo, multi-cursor
+- ☐ Navigasi baris/kolom (up/down dengan kolom "sticky"), word movement, select all/line
+- ☐ Grapheme cluster (`unicode-segmentation`) menggantikan langkah per-char
+- ☐ Undo grouping (ketikan berurutan dalam satu revisi)
+- ☐ Port `FileSystem` di application + adapter `oxide-fs` (async, tokio): buka/simpan, deteksi encoding & line ending, save atomik (temp + rename)
+- ☐ Project tree: scan direktori lazy, `.gitignore` (crate `ignore`), file watcher (`notify`)
+- ☐ Benchmark criterion: edit di file 100 MB, 10k cursor
+
+**Keluar bila**: buka/edit/simpan file 100 MB lewat CLI tanpa memblok; benchmark tercatat.
+
+## Fase 2 — UI lintas platform
+
+- ☐ Spike framework sesuai ADR-0001: ukur startup dan RAM idle di 3 OS, lalu finalkan ADR
+- ☐ `oxide-ui`: window, editor view tervirtualisasi, cursor & selection, scroll, IME, clipboard
+- ☐ Tab bar, status bar, command palette, file tree panel
+- ☐ Syntax highlighting `tree-sitter` (incremental parse, grammar di-load lazy)
+- ☐ Loader tema JSON VS Code (JSONC) dan keymap VS Code (`key`/`mac`/`when` subset)
+
+**Keluar bila**: memenuhi target startup <150 ms dan RAM idle <80 MB (atau target direvisi lewat ADR berdasarkan data ukur).
+
+## Fase 3 — LSP & DAP
+
+- ☐ `oxide-lsp`: spawn lazy per bahasa, sinkronisasi dokumen inkremental, konversi posisi UTF-16/UTF-8 ↔ char
+- ☐ Completion, diagnostics, hover, go-to-definition, references, rename, format
+- ☐ `oxide-dap`: launch/attach, breakpoint, step, stack/variables, debug console
+- ☐ Konfigurasi server dari `settings.json` / `launch.json` gaya VS Code
+
+**Keluar bila**: rust-analyzer & debug (CodeLLDB atau debugpy) bekerja end-to-end di 3 OS.
+
+## Fase 4 — AI Agent sidebar
+
+- ☐ `oxide-ai`: port `LlmProvider`; adapter OpenAI-compatible, Anthropic, dan lokal (endpoint OpenAI-compatible)
+- ☐ Streaming SSE dengan cancel; UI chat di sidebar
+- ☐ Tool calling: read_file, search, write_file (sebagai diff), run_terminal, semuanya dengan konfirmasi user
+- ☐ Diff preview → apply sebagai `Transaction` (bisa di-undo)
+- ☐ Manajemen konteks (selection, file aktif, diagnostics) dengan batas token
+- ☐ Kompatibilitas ACP (Agent Client Protocol) untuk agent eksternal
+
+**Keluar bila**: agent dapat mengusulkan dan menerapkan perubahan multi-file dengan preview + undo, dan RAM idle tidak naik ketika sidebar belum dibuka.
+
+## Fase 5 — Plugin & VS Code extension bridge
+
+- ☐ Layer 1 lengkap: snippets, TextMate grammar fallback, `package.json` contributes (deklaratif)
+- ☐ Layer 2: runtime WASM (`wasmtime`, component model/WIT) dengan API Oxide yang ter-sandbox dan berbasis capability
+- ☐ Layer 3: sidecar Node.js Extension Host opsional (JSON-RPC via stdio), shim subset API `vscode`, di-spawn hanya saat ekstensi JS aktif, dengan daftar API yang didukung terdokumentasi
+- ☐ Install `.vsix` (unzip + baca manifest); ekstensi yang memakai API di luar subset ditolak dengan pesan jelas
+
+**Keluar bila**: satu ekstensi WASM dan satu ekstensi VS Code JS sederhana berjalan, dan tanpa ekstensi JS tidak ada proses Node yang hidup.
