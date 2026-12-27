@@ -3,9 +3,9 @@
 use std::io;
 use std::path::{Path, PathBuf};
 
-use oxide_domain::{Document, DomainError};
+use verdigris_domain::{Document, DomainError};
 
-/// Port implemented by infrastructure (e.g. `oxide-fs`). Synchronous by design
+/// Port implemented by infrastructure (e.g. `verdigris-fs`). Synchronous by design
 /// (ADR-0002): presentation runs these off the UI thread.
 pub trait FileSystem {
     fn read(&self, path: &Path) -> io::Result<Vec<u8>>;

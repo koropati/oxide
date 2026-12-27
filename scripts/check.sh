@@ -6,7 +6,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 scope=(--workspace)
-[[ "${1:-}" == "--quick" ]] && scope=(--workspace --exclude oxide-ui)
+[[ "${1:-}" == "--quick" ]] && scope=(--workspace --exclude verdigris-ui)
 
 step() { printf '\n== %s\n' "$*"; }
 step "cargo fmt --check";  cargo fmt --all --check

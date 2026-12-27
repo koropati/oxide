@@ -1,4 +1,4 @@
-//! Local disk implementation of [`oxide_application::FileSystem`].
+//! Local disk implementation of [`verdigris_application::FileSystem`].
 
 use std::collections::HashSet;
 use std::ffi::OsStr;
@@ -7,7 +7,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use oxide_application::{DirEntry, FileSystem};
+use verdigris_application::{DirEntry, FileSystem};
 
 /// Never listed: VS Code's default `files.exclude`.
 const ALWAYS_HIDDEN: [&str; 6] = [".git", ".svn", ".hg", ".jj", ".DS_Store", "Thumbs.db"];
@@ -104,7 +104,7 @@ impl LocalFs {
     }
 }
 
-/// `dir/.name.oxide-tmp-<pid>-<n>`: same directory so rename never crosses filesystems.
+/// `dir/.name.verdigris-tmp-<pid>-<n>`: same directory so rename never crosses filesystems.
 fn temp_sibling(target: &Path) -> io::Result<PathBuf> {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let name = target
@@ -112,7 +112,7 @@ fn temp_sibling(target: &Path) -> io::Result<PathBuf> {
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "path has no file name"))?;
     let n = COUNTER.fetch_add(1, Ordering::Relaxed);
     let tmp_name = format!(
-        ".{}.oxide-tmp-{}-{n}",
+        ".{}.verdigris-tmp-{}-{n}",
         name.to_string_lossy(),
         std::process::id()
     );
@@ -128,7 +128,8 @@ mod tests {
 
     impl TempDir {
         fn new(name: &str) -> Self {
-            let dir = std::env::temp_dir().join(format!("oxide-fs-{}-{name}", std::process::id()));
+            let dir =
+                std::env::temp_dir().join(format!("verdigris-fs-{}-{name}", std::process::id()));
             let _ = fs::remove_dir_all(&dir);
             fs::create_dir_all(&dir).unwrap();
             Self(dir)

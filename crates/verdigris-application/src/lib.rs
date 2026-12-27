@@ -1,4 +1,4 @@
-//! Oxide use cases. Presentation layers (UI, CLI, tests) drive the editor only
+//! Verdigris use cases. Presentation layers (UI, CLI, tests) drive the editor only
 //! through [`execute`]; they never build transactions themselves.
 
 mod files;
@@ -6,8 +6,8 @@ mod files;
 use std::ops::Range;
 
 pub use files::{DirEntry, FileError, FileSystem, list_dir, open, save};
-use oxide_domain::{Buffer, Edit, Result, Transaction, UndoGroup};
-pub use oxide_domain::{Document, DomainError, LineCol, LineEnding, Selection, Selections};
+use verdigris_domain::{Buffer, Edit, Result, Transaction, UndoGroup};
+pub use verdigris_domain::{Document, DomainError, LineCol, LineEnding, Selection, Selections};
 
 /// Where a cursor goes; see [`Command::Move`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

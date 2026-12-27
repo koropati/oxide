@@ -1,13 +1,13 @@
 [package]
-name = "oxide-application"
-description = "Oxide use cases: editor commands over the domain model."
+name = "verdigris-application"
+description = "Verdigris use cases: editor commands over the domain model."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
-oxide-domain.workspace = true
+verdigris-domain.workspace = true
 thiserror.workspace = true
 
 [lints]

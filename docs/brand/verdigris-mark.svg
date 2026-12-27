@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="112 100 288 312" role="img" aria-labelledby="title">
+  <title id="title">Verdigris</title>
+  <!-- Mark without background, for dark surfaces. -->
+  <path d="M256 368 L356 144" fill="none" stroke="#B87333" stroke-width="80" stroke-linecap="round"/>
+  <path d="M156 144 L256 368" fill="none" stroke="#2DD4BF" stroke-width="80" stroke-linecap="round"/>
+</svg>

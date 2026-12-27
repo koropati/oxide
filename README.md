@@ -1,13 +1,21 @@
-# Oxide
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/brand/verdigris-wordmark.svg">
+    <img src="docs/brand/verdigris-wordmark-light.svg" alt="Verdigris" width="420">
+  </picture>
+</p>
 
-A lightweight, cross-platform code editor written in Rust.
+<p align="center"><strong>Fast to open. Light to keep open.</strong></p>
 
-Goals: cold start under 150 ms, idle memory under 80 MB, no GPU work while idle,
-first-class LSP/DAP, realistic VS Code extension compatibility, and an integrated
-AI coding agent sidebar.
+Verdigris is an open-source code editor for Linux, macOS and Windows, written in Rust: it opens in
+about 60 ms, idles at around 27 MB of RAM, and never touches your GPU. (Measured on Linux with
+`scripts/measure_ui.py`; see [ADR-0001](docs/adr/0001-ui-framework.md).)
+
+Planned: first-class LSP/DAP, realistic VS Code theme and extension compatibility, and an integrated
+AI coding agent sidebar. Brand assets and guidelines: [docs/brand](docs/brand/README.md).
 
 > **Status: pre-alpha.** The core text engine and a headless runner exist; the desktop editor is early
-> (`cargo run --release -p oxide-ui -- <file>`).
+> (`cargo run --release -p verdigris-ui -- <file>`).
 > See the [roadmap](docs/ROADMAP.md).
 
 ## Architecture
@@ -16,29 +24,29 @@ Clean Architecture, enforced by the crate graph:
 
 | Crate | Layer | Depends on |
 |---|---|---|
-| `oxide-domain` | Entities: rope buffer, transactions, multi-cursor selections, grapheme-aware navigation, grouped undo/redo | `ropey`, `thiserror`, `unicode-segmentation` only |
-| `oxide-application` | Use cases: `Command` + `execute()`, `open`/`save`, `FileSystem` port | `oxide-domain`, `thiserror` |
-| `oxide-fs` | Infrastructure: local disk adapter with atomic saves and gitignore-aware listing | `oxide-application`, `ignore` |
-| `oxide-cli` | Presentation: headless runner | `oxide-application`, `oxide-fs` |
-| `oxide-ui` | Presentation: desktop editor (iced, CPU renderer) | `oxide-application`, `oxide-fs`, `iced` |
+| `verdigris-domain` | Entities: rope buffer, transactions, multi-cursor selections, grapheme-aware navigation, grouped undo/redo | `ropey`, `thiserror`, `unicode-segmentation` only |
+| `verdigris-application` | Use cases: `Command` + `execute()`, `open`/`save`, `FileSystem` port | `verdigris-domain`, `thiserror` |
+| `verdigris-fs` | Infrastructure: local disk adapter with atomic saves and gitignore-aware listing | `verdigris-application`, `ignore` |
+| `verdigris-cli` | Presentation: headless runner | `verdigris-application`, `verdigris-fs` |
+| `verdigris-ui` | Presentation: desktop editor (iced, CPU renderer) | `verdigris-application`, `verdigris-fs`, `iced` |
 
 Infrastructure adapters (filesystem, LSP, DAP, extensions, AI providers) implement
 ports defined in the application layer. Decisions are recorded in [docs/adr](docs/adr).
 
 ## Download
 
-Each [release](https://github.com/koropati/oxide/releases) ships the desktop editor (`oxide`) and
-the headless runner (`oxide-cli`):
+Each [release](https://github.com/koropati/verdigris/releases) ships the desktop editor (`verdigris`) and
+the headless runner (`verdigris-cli`):
 
 | Platform | Editor | CLI |
 |---|---|---|
-| Linux x86_64 | `oxide-<tag>-x86_64-unknown-linux-gnu.tar.gz` (glibc 2.35+) | `oxide-cli-<tag>-x86_64-unknown-linux-musl.tar.gz` (static) |
-| Windows x64 | `oxide-<tag>-x86_64-pc-windows-msvc.zip` | `oxide-cli-<tag>-x86_64-pc-windows-msvc.zip` |
-| macOS Apple Silicon | `oxide-<tag>-aarch64-apple-darwin.tar.gz` | `oxide-cli-<tag>-aarch64-apple-darwin.tar.gz` |
-| macOS Intel | `oxide-<tag>-x86_64-apple-darwin.tar.gz` | `oxide-cli-<tag>-x86_64-apple-darwin.tar.gz` |
+| Linux x86_64 | `verdigris-<tag>-x86_64-unknown-linux-gnu.tar.gz` (glibc 2.35+) | `verdigris-cli-<tag>-x86_64-unknown-linux-musl.tar.gz` (static) |
+| Windows x64 | `verdigris-<tag>-x86_64-pc-windows-msvc.zip` | `verdigris-cli-<tag>-x86_64-pc-windows-msvc.zip` |
+| macOS Apple Silicon | `verdigris-<tag>-aarch64-apple-darwin.tar.gz` | `verdigris-cli-<tag>-aarch64-apple-darwin.tar.gz` |
+| macOS Intel | `verdigris-<tag>-x86_64-apple-darwin.tar.gz` | `verdigris-cli-<tag>-x86_64-apple-darwin.tar.gz` |
 
 Each archive has a `.sha256` file next to it. macOS binaries are not notarized, so Gatekeeper
-may block the first run; `xattr -d com.apple.quarantine oxide-cli` clears that.
+may block the first run; `xattr -d com.apple.quarantine verdigris-cli` clears that.
 
 ## Build & test
 
@@ -55,8 +63,8 @@ builds binaries on Linux, Windows and macOS.
 ## Headless runner
 
 ```sh
-cargo run -p oxide-cli -- <file> <script-file>
-cargo run -p oxide-cli -- tree <dir> [depth]
+cargo run -p verdigris-cli -- <file> <script-file>
+cargo run -p verdigris-cli -- tree <dir> [depth]
 ```
 
 `tree` lists a folder the way the editor's explorer will: folders first, gitignored entries
@@ -67,7 +75,7 @@ The script holds one command per line: editing (`type <text>`, `insert <text>`, 
 `delete`, `backspace-word`, `delete-word`), movement (`left`, `right`, `up`, `down`, `word-left`,
 `word-right`, `home`, `end`, `doc-start`, `doc-end`, each with a `select-` variant), `select-all`,
 `select-line`, cursors (`goto <pos>`, `cursor <pos>`, where `<pos>` is a char offset or a 1-based
-`<line>:<col>`), `undo`, `redo` and `save`. Run `oxide-cli` without arguments for the full syntax.
+`<line>:<col>`), `undo`, `redo` and `save`. Run `verdigris-cli` without arguments for the full syntax.
 For example, this adds `;` to the end of lines 2 and 3 at once:
 
 ```

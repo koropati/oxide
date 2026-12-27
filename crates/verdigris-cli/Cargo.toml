@@ -1,0 +1,14 @@
+[package]
+name = "verdigris-cli"
+description = "Headless Verdigris runner: open a file, apply an edit script, print or save the result."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+verdigris-application.workspace = true
+verdigris-fs.workspace = true
+
+[lints]
+workspace = true

@@ -47,35 +47,35 @@ jobs:
       # a failing core test stops the upload. UI crates are not part of the CLI.
       - name: Test core crates
         if: ${{ !matrix.cross }}
-        run: cargo test --locked -p oxide-domain -p oxide-application -p oxide-fs -p oxide-cli
+        run: cargo test --locked -p verdigris-domain -p verdigris-application -p verdigris-fs -p verdigris-cli
 
       - name: Build
         shell: bash
         env:
           # Self-contained Windows binary: no Visual C++ runtime install needed.
           RUSTFLAGS: ${{ contains(matrix.target, 'windows') && '-C target-feature=+crt-static' || '' }}
-        run: cargo build --release --locked -p oxide-cli --target ${{ matrix.target }}
+        run: cargo build --release --locked -p verdigris-cli --target ${{ matrix.target }}
 
       - name: Smoke test
         if: ${{ !matrix.cross }}
         shell: bash
         run: |
-          out=$("target/${{ matrix.target }}/release/oxide-cli" tree . 1)
+          out=$("target/${{ matrix.target }}/release/verdigris-cli" tree . 1)
           echo "$out"
           grep -qx 'crates/' <<<"$out"
 
       - name: Package
         shell: bash
         run: |
-          name="oxide-cli-$TAG-${{ matrix.target }}"
+          name="verdigris-cli-$TAG-${{ matrix.target }}"
           mkdir "$name"
           cp README.md LICENSE-APACHE LICENSE-MIT "$name/"
           if [[ "${{ matrix.target }}" == *windows* ]]; then
-            cp "target/${{ matrix.target }}/release/oxide-cli.exe" "$name/"
+            cp "target/${{ matrix.target }}/release/verdigris-cli.exe" "$name/"
             archive="$name.zip"
             7z a -bso0 "$archive" "$name"
           else
-            cp "target/${{ matrix.target }}/release/oxide-cli" "$name/"
+            cp "target/${{ matrix.target }}/release/verdigris-cli" "$name/"
             archive="$name.tar.gz"
             tar -czf "$archive" "$name"
           fi
@@ -122,21 +122,21 @@ jobs:
         shell: bash
         env:
           RUSTFLAGS: ${{ contains(matrix.target, 'windows') && '-C target-feature=+crt-static' || '' }}
-        run: cargo build --release --locked -p oxide-ui --target ${{ matrix.target }}
+        run: cargo build --release --locked -p verdigris-ui --target ${{ matrix.target }}
 
       # LIMIT: a bare binary; no .app bundle, .desktop entry or installer yet.
       - name: Package
         shell: bash
         run: |
-          name="oxide-$TAG-${{ matrix.target }}"
+          name="verdigris-$TAG-${{ matrix.target }}"
           mkdir "$name"
           cp README.md LICENSE-APACHE LICENSE-MIT "$name/"
           if [[ "${{ matrix.target }}" == *windows* ]]; then
-            cp "target/${{ matrix.target }}/release/oxide.exe" "$name/"
+            cp "target/${{ matrix.target }}/release/verdigris.exe" "$name/"
             archive="$name.zip"
             7z a -bso0 "$archive" "$name"
           else
-            cp "target/${{ matrix.target }}/release/oxide" "$name/"
+            cp "target/${{ matrix.target }}/release/verdigris" "$name/"
             archive="$name.tar.gz"
             tar -czf "$archive" "$name"
           fi

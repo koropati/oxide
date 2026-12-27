@@ -1,6 +1,6 @@
 [package]
-name = "oxide-fs"
-description = "Local disk adapter for the Oxide FileSystem port (atomic saves, gitignore-aware listing)."
+name = "verdigris-fs"
+description = "Local disk adapter for the Verdigris FileSystem port (atomic saves, gitignore-aware listing)."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -8,7 +8,7 @@ rust-version.workspace = true
 
 [dependencies]
 ignore.workspace = true
-oxide-application.workspace = true
+verdigris-application.workspace = true
 
 [lints]
 workspace = true

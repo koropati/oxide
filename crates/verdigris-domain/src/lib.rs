@@ -1,4 +1,4 @@
-//! Oxide core domain. Pure logic: no IO, no UI, no async runtime.
+//! Verdigris core domain. Pure logic: no IO, no UI, no async runtime.
 //!
 //! All offsets are **char indices** (Unicode scalar values), matching `ropey`.
 

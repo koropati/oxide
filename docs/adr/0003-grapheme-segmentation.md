@@ -11,7 +11,7 @@ Aturan dependency di domain: hanya crate murni, dan crate baru wajib lewat ADR.
 
 ## Keputusan
 
-- `oxide-domain` bergantung pada `unicode-segmentation 1.14.0` (MIT/Apache-2.0, tanpa IO, tanpa dependensi transitif).
+- `verdigris-domain` bergantung pada `unicode-segmentation 1.14.0` (MIT/Apache-2.0, tanpa IO, tanpa dependensi transitif).
 - `Buffer::prev_boundary`/`next_boundary` memakai `GraphemeCursor` lintas chunk rope, mengikuti contoh resmi `ropey-1.6.1/examples/graphemes_step.rs`, tapi tanpa `unreachable!()`: kasus yang tidak terduga mundur ke langkah satu char.
 - `\r\n` adalah satu grapheme menurut UAX #29 (aturan GB3), sehingga penanganan khusus CRLF yang lama tidak diperlukan lagi.
 - Klasifikasi kata (Ctrl+←/→) memakai daftar default `editor.wordSeparators` VS Code (`USUAL_WORD_SEPARATORS` di `src/vs/editor/common/core/wordHelper.ts`). Selain whitespace dan separator itu, semuanya karakter kata, termasuk tanda diakritik gabungan, CJK, dan emoji.

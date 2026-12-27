@@ -6,9 +6,9 @@
 
 ## Konteks
 
-Oxide butuh UI lintas platform (Linux X11/Wayland, Windows, macOS) dengan target startup <150 ms, RAM idle <80 MB, CPU idle ~0%, latensi ketik <16 ms, dan **tidak membebani GPU**. UI hanya bergantung pada `oxide-application`, sehingga framework bisa diganti tanpa menyentuh domain.
+Verdigris butuh UI lintas platform (Linux X11/Wayland, Windows, macOS) dengan target startup <150 ms, RAM idle <80 MB, CPU idle ~0%, latensi ketik <16 ms, dan **tidak membebani GPU**. UI hanya bergantung pada `verdigris-application`, sehingga framework bisa diganti tanpa menyentuh domain.
 
-Kandidat awal: gpui 0.3.0 (framework Zed), iced 0.14.0, egui 0.38.1. egui dicoret di awal karena lemah untuk editor kode besar dan layout kompleks. gpui dan iced masing-masing dibuat spike dengan fitur identik: satu file, baris tervirtualisasi, multi-cursor, seleksi, ketik, undo/redo, simpan, status bar, semua edit lewat `oxide_application::execute`. Keduanya diukur dengan `scripts/measure_ui.py` dan mode `--bench-scroll` / `--bench-type` (satu baris di-scroll atau satu karakter diketik per frame, layar penuh).
+Kandidat awal: gpui 0.3.0 (framework Zed), iced 0.14.0, egui 0.38.1. egui dicoret di awal karena lemah untuk editor kode besar dan layout kompleks. gpui dan iced masing-masing dibuat spike dengan fitur identik: satu file, baris tervirtualisasi, multi-cursor, seleksi, ketik, undo/redo, simpan, status bar, semua edit lewat `verdigris_application::execute`. Keduanya diukur dengan `scripts/measure_ui.py` dan mode `--bench-scroll` / `--bench-type` (satu baris di-scroll atau satu karakter diketik per frame, layar penuh).
 
 ## Hasil
 
@@ -59,9 +59,9 @@ Alasan:
 - **Operasi scroll widget tidak memicu redraw** di iced 0.14 (`Action::Widget` di `iced_winit` tidak meminta redraw). Editor merantaikan pesan no-op setelah scroll (`redraw_after`).
 - **IME belum ada**: input masih teks yang sudah di-commit; preedit CJK harus disambungkan ke input method iced sebelum Fase 2 selesai.
 - **macOS belum diukur di mesin fisik.** Angka macOS di atas dari VM dengan GPU virtual.
-- iced dikompilasi dengan MSRV-nya sendiri; `oxide-ui` dikecualikan dari job MSRV 1.88 crate inti.
+- iced dikompilasi dengan MSRV-nya sendiri; `verdigris-ui` dikecualikan dari job MSRV 1.88 crate inti.
 
 ## Alternatif yang ditolak
 
-- **gpui 0.3.0**: rendering GPU dan teks yang matang, tapi gagal di target utama Oxide pada Linux hybrid (startup ~2 s, 150 MiB, membangunkan GPU diskrit), API pre-1.0 yang sering berubah, dan tanpa MSRV. Kode spike-nya dihapus; hasil di atas tetap jadi rujukan.
+- **gpui 0.3.0**: rendering GPU dan teks yang matang, tapi gagal di target utama Verdigris pada Linux hybrid (startup ~2 s, 150 MiB, membangunkan GPU diskrit), API pre-1.0 yang sering berubah, dan tanpa MSRV. Kode spike-nya dihapus; hasil di atas tetap jadi rujukan.
 - **egui**: immediate mode cocok untuk panel tool, lemah untuk editor kode besar dan layout ala VS Code.
