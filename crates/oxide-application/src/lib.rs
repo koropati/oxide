@@ -5,7 +5,7 @@ mod files;
 
 use std::ops::Range;
 
-pub use files::{FileError, FileSystem, open, save};
+pub use files::{DirEntry, FileError, FileSystem, list_dir, open, save};
 use oxide_domain::{Buffer, Edit, Result, Transaction, UndoGroup};
 pub use oxide_domain::{Document, DomainError, LineCol, LineEnding, Selection, Selections};
 

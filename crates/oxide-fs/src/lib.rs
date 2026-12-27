@@ -1,11 +1,16 @@
 //! Local disk implementation of [`oxide_application::FileSystem`].
 
+use std::collections::HashSet;
+use std::ffi::OsStr;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use oxide_application::FileSystem;
+use oxide_application::{DirEntry, FileSystem};
+
+/// Never listed: VS Code's default `files.exclude`.
+const ALWAYS_HIDDEN: [&str; 6] = [".git", ".svn", ".hg", ".jj", ".DS_Store", "Thumbs.db"];
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct LocalFs;
@@ -13,6 +18,29 @@ pub struct LocalFs;
 impl FileSystem for LocalFs {
     fn read(&self, path: &Path) -> io::Result<Vec<u8>> {
         fs::read(path)
+    }
+
+    fn list_dir(&self, dir: &Path) -> io::Result<Vec<DirEntry>> {
+        // read_dir first: its io::Error keeps the real kind (NotFound, PermissionDenied).
+        let children = fs::read_dir(dir)?;
+        let kept = Self::not_ignored(dir)?;
+        let mut entries = Vec::new();
+        for entry in children {
+            let path = entry?.path();
+            if path
+                .file_name()
+                .is_some_and(|n| ALWAYS_HIDDEN.iter().any(|h| n == OsStr::new(h)))
+            {
+                continue;
+            }
+            // is_dir() follows symlinks, so a link to a folder expands like a folder.
+            entries.push(DirEntry {
+                is_dir: path.is_dir(),
+                ignored: !kept.contains(&path),
+                path,
+            });
+        }
+        Ok(entries)
     }
 
     /// Write a sibling temp file, fsync it, then rename it over the target.
@@ -54,6 +82,25 @@ impl FileSystem for LocalFs {
             let _ = fs::remove_file(&tmp); // Best effort; the original error matters more.
         }
         result
+    }
+}
+
+impl LocalFs {
+    /// Children of `dir` that survive `.gitignore`, `.ignore`, `.git/info/exclude`
+    /// and the global git excludes (ripgrep's rules; gitignore only inside a repo).
+    fn not_ignored(dir: &Path) -> io::Result<HashSet<PathBuf>> {
+        let walk = ignore::WalkBuilder::new(dir)
+            .max_depth(Some(1))
+            .hidden(false)
+            .build();
+        let mut kept = HashSet::new();
+        for entry in walk {
+            let entry = entry.map_err(io::Error::other)?;
+            if entry.depth() == 1 {
+                kept.insert(entry.into_path());
+            }
+        }
+        Ok(kept)
     }
 }
 
@@ -131,6 +178,57 @@ mod tests {
         // cleanup so TempDir can delete it on Windows
         perms.set_readonly(false);
         fs::set_permissions(&path, perms).unwrap();
+    }
+
+    #[test]
+    fn lists_children_flagging_gitignored_and_hiding_vcs() {
+        let dir = TempDir::new("list");
+        for d in [".git", "src", "target"] {
+            fs::create_dir(dir.0.join(d)).unwrap();
+        }
+        for (f, body) in [
+            (".gitignore", "target/\n*.log\n"),
+            ("main.rs", ""),
+            ("debug.log", ""),
+            (".env", ""),
+        ] {
+            fs::write(dir.0.join(f), body).unwrap();
+        }
+        fs::write(dir.0.join("src/lib.rs"), "").unwrap();
+
+        let mut got: Vec<(String, bool, bool)> = LocalFs
+            .list_dir(&dir.0)
+            .unwrap()
+            .into_iter()
+            .map(|e| (e.name().into_owned(), e.is_dir, e.ignored))
+            .collect();
+        got.sort();
+        let expected = [
+            (".env", false, false), // dotfiles are shown
+            (".gitignore", false, false),
+            ("debug.log", false, true),
+            ("main.rs", false, false),
+            ("src", true, false),
+            ("target", true, true),
+        ];
+        assert_eq!(got, expected.map(|(n, d, i)| (n.to_string(), d, i)));
+    }
+
+    #[test]
+    fn gitignore_needs_a_repo_and_missing_dir_errors() {
+        let dir = TempDir::new("norepo");
+        fs::write(dir.0.join(".gitignore"), "*.log\n").unwrap();
+        fs::write(dir.0.join("a.log"), "").unwrap();
+        let a_log = LocalFs
+            .list_dir(&dir.0)
+            .unwrap()
+            .into_iter()
+            .find(|e| e.name() == "a.log")
+            .unwrap();
+        assert!(!a_log.ignored); // like git: .gitignore outside a repository does nothing
+
+        let err = LocalFs.list_dir(&dir.0.join("missing")).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
     }
 
     #[test]
