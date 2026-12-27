@@ -30,7 +30,8 @@ Clean Architecture, enforced by the crate graph:
 | `verdigris-cli` | Presentation: headless runner | `verdigris-application`, `verdigris-fs` |
 | `verdigris-syntax` | Infrastructure: syntax highlighting adapter | `verdigris-application`, `tree-sitter` |
 | `verdigris-git` | Infrastructure: version control adapter that runs the system `git` | `verdigris-application` |
-| `verdigris-ui` | Presentation: desktop editor (iced, CPU renderer) | `verdigris-application`, `verdigris-fs`, `verdigris-syntax`, `verdigris-git`, `iced` |
+| `verdigris-lsp` | Infrastructure: Language Server Protocol client over stdio | `verdigris-application`, `serde_json` |
+| `verdigris-ui` | Presentation: desktop editor (iced, CPU renderer) | `verdigris-application`, `verdigris-fs`, `verdigris-syntax`, `verdigris-git`, `verdigris-lsp`, `iced` |
 
 Infrastructure adapters (filesystem, LSP, DAP, extensions, AI providers) implement
 ports defined in the application layer. Decisions are recorded in [docs/adr](docs/adr).
@@ -49,6 +50,20 @@ the headless runner (`verdigris-cli`):
 
 Each archive has a `.sha256` file next to it. macOS binaries are not notarized, so Gatekeeper
 may block the first run; `xattr -d com.apple.quarantine verdigris-cli` clears that.
+
+### Language servers
+
+Diagnostics and Go to Definition (F12) come from the language server for the file, started the
+first time such a file is opened. Install the ones you need and keep them on `PATH`:
+
+| Files | Server | Override |
+|---|---|---|
+| Rust | `rust-analyzer` (also install the `rust-src` component or package) | `VERDIGRIS_LSP_RUST` |
+| Python | `pyright-langserver` (from `pyright`) | `VERDIGRIS_LSP_PYTHON` |
+| TypeScript, JavaScript | `typescript-language-server` | `VERDIGRIS_LSP_TYPESCRIPT` |
+| Shell | `bash-language-server` | `VERDIGRIS_LSP_BASH` |
+
+The override variables take the full path of a server program.
 
 ## Build & test
 

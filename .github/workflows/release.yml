@@ -47,7 +47,7 @@ jobs:
       # a failing core test stops the upload. UI crates are not part of the CLI.
       - name: Test core crates
         if: ${{ !matrix.cross }}
-        run: cargo test --locked -p verdigris-domain -p verdigris-application -p verdigris-fs -p verdigris-cli
+        run: cargo test --locked -p verdigris-domain -p verdigris-application -p verdigris-fs -p verdigris-cli -p verdigris-lsp
 
       - name: Build
         shell: bash

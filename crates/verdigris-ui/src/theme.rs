@@ -75,6 +75,9 @@ pub mod glyph {
     pub const CHECK: char = '\u{eab2}';
     pub const REFRESH: char = '\u{eb37}';
     pub const DIFF: char = '\u{eae1}';
+    pub const ERROR: char = '\u{ea87}';
+    pub const WARNING: char = '\u{ea6c}';
+    pub const INFO: char = '\u{ea74}';
     pub const GO_TO_FILE: char = '\u{ea94}';
 }
 
@@ -137,6 +140,34 @@ pub fn token_color(kind: verdigris_application::TokenKind) -> Color {
 }
 
 /// gitDecoration.*ResourceForeground defaults from VS Code's git extension.
+/// editorError/Warning/Info.foreground (also the Problems panel icons).
+pub const ERROR: Color = rgb(0xf14c4c);
+pub const WARNING: Color = rgb(0xcca700);
+pub const INFO: Color = rgb(0x59a4f9);
+
+/// A 2px line in the severity's color (editorError/Warning/Info.foreground) at
+/// the bottom of a text span: a gradient, so the text keeps its own color.
+// LIMIT: straight, not wavy like VS Code's squiggles.
+pub fn squiggle(severity: verdigris_application::Severity) -> Background {
+    use verdigris_application::Severity as S;
+    let color = match severity {
+        S::Error => ERROR,
+        S::Warning => WARNING,
+        S::Information | S::Hint => INFO,
+    };
+    let clear = Color::TRANSPARENT;
+    // Pointing down: offset 0 is the top of the line, 1 the bottom.
+    Background::Gradient(iced::Gradient::Linear(
+        iced::gradient::Linear::new(iced::Radians(std::f32::consts::PI))
+            .add_stop(0.0, clear)
+            .add_stop(0.86, clear)
+            .add_stop(0.86, color)
+            .add_stop(0.96, color)
+            .add_stop(0.96, clear)
+            .add_stop(1.0, clear),
+    ))
+}
+
 /// diffEditor.insertedLineBackground / removedLineBackground (VS Code defaults).
 pub const DIFF_INSERTED: Color = Color::from_rgba8(155, 185, 85, 0.2);
 pub const DIFF_REMOVED: Color = Color::from_rgba8(255, 0, 0, 0.2);

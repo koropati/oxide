@@ -53,8 +53,9 @@ Legenda: ✅ selesai · ⏳ berikutnya · ☐ belum
 
 ## Fase 3 — LSP & DAP
 
-- ☐ `verdigris-lsp`: spawn lazy per bahasa, sinkronisasi dokumen inkremental, konversi posisi UTF-16/UTF-8 ↔ char
-- ☐ Completion, diagnostics, hover, go-to-definition, references, rename, format
+- ✅ `verdigris-lsp` ([ADR-0006](adr/0006-lsp-client.md)): spawn lazy per server (rust-analyzer, pyright, typescript-language-server, bash-language-server; override lewat `VERDIGRIS_LSP_*`), handshake tanpa memblok UI, encoding posisi utf-32/utf-16 ↔ char, sinkronisasi teks penuh per versi
+- ✅ Diagnostics: garis bawah berwarna per severity, panel Problems (klik untuk lompat), jumlah error/warning di status bar; Go to Definition (F12)
+- ☐ Sinkronisasi inkremental; hover, completion, references, rename, format, code action
 - ☐ `verdigris-dap`: launch/attach, breakpoint, step, stack/variables, debug console
 - ☐ Konfigurasi server dari `settings.json` / `launch.json` gaya VS Code
 

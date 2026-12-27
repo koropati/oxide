@@ -2,6 +2,7 @@
 //! through [`execute`]; they never build transactions themselves.
 
 mod files;
+mod language;
 mod line_diff;
 mod search;
 mod syntax;
@@ -11,6 +12,9 @@ mod workspace;
 use std::ops::Range;
 
 pub use files::{DirEntry, FileError, FileSystem, list_dir, open, save, workspace_files};
+pub use language::{
+    Diagnostic, LanguageClient, LanguageEvent, Location, Severity, problem_counts, problems,
+};
 pub use line_diff::{
     DiffLine, DiffLineKind, LineChange, LineChangeKind, line_changes, quick_diff, unified_diff,
 };
