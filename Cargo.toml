@@ -16,7 +16,7 @@ verdigris-fs = { path = "crates/verdigris-fs" }
 # Disabling defaults also drops simd, so it is re-enabled explicitly.
 criterion = { version = "0.8.2", default-features = false, features = ["cargo_bench_support"] }
 # CPU renderer only (tiny-skia): never loads a GPU driver (ADR-0001).
-iced = { version = "0.14.0", default-features = false, features = ["tiny-skia", "crisp", "thread-pool", "x11", "wayland"] }
+iced = { version = "0.14.0", default-features = false, features = ["tiny-skia", "crisp", "thread-pool", "x11", "wayland", "advanced"] }
 ignore = "0.4.35"
 ropey = { version = "1.6.1", default-features = false, features = ["cr_lines", "simd"] }
 thiserror = "2.0.24"

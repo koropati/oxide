@@ -1,12 +1,14 @@
 //! The text area: key-to-command mapping and the virtualized line view.
 
+use iced::keyboard::Modifiers as KeyModifiers;
 use iced::keyboard::{Key, Modifiers, key::Named};
 use iced::widget::scrollable::Viewport;
 use iced::widget::text::{LineHeight, Wrapping};
 use iced::widget::{Space, column, container, row, scrollable, text};
-use iced::{Border, Element, Font, Length};
+use iced::{Border, Element, Font, Length, Point, Size};
 use verdigris_application::{Command, Document, LineCol, Motion};
 
+use crate::click_area::ClickArea;
 use crate::theme::{self, filled};
 
 pub const LINE_HEIGHT: f32 = 19.0;
@@ -79,6 +81,58 @@ pub fn key_command(key: &Key, m: Modifiers, text: Option<&str>) -> Option<Comman
     }
 }
 
+/// Width of one monospace cell, measured with the font the system actually
+/// resolves `Font::MONOSPACE` to (DejaVu Sans Mono, Menlo, Consolas...).
+pub fn measure_char_width() -> f32 {
+    use iced::advanced::text::{self as adv, Paragraph as _};
+    let paragraph = iced::advanced::graphics::text::Paragraph::with_text(adv::Text {
+        content: "0123456789",
+        bounds: Size::INFINITE,
+        size: FONT_SIZE.into(),
+        line_height: LineHeight::Absolute(LINE_HEIGHT.into()),
+        font: Font::MONOSPACE,
+        align_x: adv::Alignment::Default,
+        align_y: iced::alignment::Vertical::Top,
+        shaping: adv::Shaping::Basic,
+        wrapping: Wrapping::None,
+    });
+    (paragraph.min_bounds().width / 10.0).max(1.0)
+}
+
+/// Columns of the line-number gutter (number plus padding), as drawn by `view`.
+fn gutter_cols(lines: usize) -> usize {
+    lines.to_string().len().max(3) + 4
+}
+
+/// Char index on a line for a visual column, counting tabs as 4 cells like the renderer.
+// LIMIT: wide (CJK) and combining chars count as one cell; use display widths with the goal column fix.
+pub fn col_for_visual(line: &str, visual: usize) -> usize {
+    let mut cells = 0;
+    for (i, c) in line.chars().enumerate() {
+        if cells >= visual {
+            return i;
+        }
+        cells += if c == '\t' { 4 } else { 1 };
+    }
+    line.chars().count()
+}
+
+/// Document offset under a point in the text area's coordinates (as reported
+/// by `ClickArea`): rows from `LINE_HEIGHT`, columns from the measured cell width,
+/// rounded to the nearest char boundary. Points past the end clamp.
+pub fn offset_at(doc: &Document, p: Point, char_width: f32) -> usize {
+    let buffer = doc.buffer();
+    let line =
+        ((p.y / LINE_HEIGHT).floor().max(0.0) as usize).min(buffer.len_lines().saturating_sub(1));
+    let visual = (p.x / char_width - gutter_cols(buffer.len_lines()) as f32)
+        .round()
+        .max(0.0) as usize;
+    buffer.char_at(LineCol {
+        line,
+        col: col_for_visual(&buffer.line_text(line), visual),
+    })
+}
+
 /// Scroll offset to keep `line` visible, scrolling as little as possible;
 /// `None` when it already is.
 pub fn scroll_target(line: usize, top: f32, height: f32) -> Option<f32> {
@@ -99,11 +153,13 @@ pub fn view<'a, M: Clone + 'a>(
     top: f32,
     height: f32,
     on_scroll: impl Fn(Viewport) -> M + 'a,
+    on_press: impl Fn(Point, KeyModifiers) -> M + 'a,
+    on_drag: impl Fn(Point) -> M + 'a,
 ) -> Element<'a, M> {
     let lines = doc.buffer().len_lines();
     let first = ((top / LINE_HEIGHT).floor() as usize).min(lines);
     let last = (first + (height / LINE_HEIGHT).ceil() as usize + 2).min(lines);
-    let gutter = lines.to_string().len().max(3);
+    let gutter = gutter_cols(lines) - 4;
     let cursor_lines: Vec<usize> = doc
         .selections()
         .iter()
@@ -135,6 +191,7 @@ pub fn view<'a, M: Clone + 'a>(
         })),
         Space::new().height((lines - last) as f32 * LINE_HEIGHT),
     ];
+    let body = ClickArea::new(body, on_press, on_drag);
     container(
         scrollable(body)
             .id(SCROLL_ID)
@@ -259,6 +316,41 @@ mod tests {
                 extend: false
             })
         );
+    }
+
+    #[test]
+    fn monospace_cell_width_is_measured() {
+        // 14 px monospace fonts are ~7-9 px wide; 0 or a proportional fallback would break clicks.
+        let w = measure_char_width();
+        assert!((5.0..12.0).contains(&w), "measured {w}");
+    }
+
+    #[test]
+    fn visual_columns_map_to_chars_with_tabs() {
+        assert_eq!(col_for_visual("abc", 0), 0);
+        assert_eq!(col_for_visual("abc", 2), 2);
+        assert_eq!(col_for_visual("abc", 9), 3); // past the end
+        assert_eq!(col_for_visual("\tx", 2), 1); // inside a tab: after it
+        assert_eq!(col_for_visual("\tx", 4), 1);
+        assert_eq!(col_for_visual("\tx", 5), 2);
+    }
+
+    #[test]
+    fn points_map_to_offsets() {
+        let doc = Document::new("fn main() {\n    x\n}");
+        let cell = 10.0;
+        let x = |col: f32| (gutter_cols(3) as f32 + col) * cell;
+        assert_eq!(offset_at(&doc, Point::new(x(3.0), 5.0), cell), 3); // line 0, col 3
+        assert_eq!(offset_at(&doc, Point::new(x(3.4), 5.0), cell), 3); // rounds to nearest boundary
+        assert_eq!(
+            offset_at(&doc, Point::new(x(99.0), LINE_HEIGHT + 1.0), cell),
+            17
+        ); // past line end
+        assert_eq!(
+            offset_at(&doc, Point::new(0.0, LINE_HEIGHT * 50.0), cell),
+            18
+        ); // below last line: its start
+        assert_eq!(offset_at(&doc, Point::new(-5.0, -5.0), cell), 0);
     }
 
     #[test]
