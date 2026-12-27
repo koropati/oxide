@@ -6,7 +6,8 @@ Goals: cold start under 150 ms, idle memory under 80 MB, no GPU work while idle,
 first-class LSP/DAP, realistic VS Code extension compatibility, and an integrated
 AI coding agent sidebar.
 
-> **Status: pre-alpha.** The core text engine and a headless runner exist; there is no GUI yet.
+> **Status: pre-alpha.** The core text engine and a headless runner exist; the GUI is an early spike
+> (`cargo run --release -p oxide-ui -- <file>`).
 > See the [roadmap](docs/ROADMAP.md).
 
 ## Architecture
@@ -19,6 +20,7 @@ Clean Architecture, enforced by the crate graph:
 | `oxide-application` | Use cases: `Command` + `execute()`, `open`/`save`, `FileSystem` port | `oxide-domain`, `thiserror` |
 | `oxide-fs` | Infrastructure: local disk adapter with atomic saves and gitignore-aware listing | `oxide-application`, `ignore` |
 | `oxide-cli` | Presentation: headless runner | `oxide-application`, `oxide-fs` |
+| `oxide-ui` | Presentation: desktop editor (gpui), early spike | `oxide-application`, `oxide-fs`, `gpui` |
 
 Infrastructure adapters (filesystem, LSP, DAP, extensions, AI providers) implement
 ports defined in the application layer. Decisions are recorded in [docs/adr](docs/adr).

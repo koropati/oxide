@@ -154,6 +154,14 @@ impl Buffer {
         n
     }
 
+    /// Text of one line without its line break; empty past the last line.
+    pub fn line_text(&self, line: usize) -> String {
+        match self.rope.get_line(line) {
+            Some(s) => s.slice(..self.line_len(line)).to_string(),
+            None => String::new(),
+        }
+    }
+
     /// One line up or down, aiming for column `goal`. Up on the first line goes to
     /// the document start, down on the last line to the document end.
     // LIMIT: goal is a char column, so tabs and wide (CJK) chars drift; switch to
@@ -345,6 +353,13 @@ mod tests {
         assert_eq!(b.line_col(99), LineCol { line: 3, col: 5 });
         assert_eq!(Buffer::from_text("x\n").len_lines(), 2);
         assert_eq!(Buffer::default().len_lines(), 1);
+    }
+
+    #[test]
+    fn line_text_strips_line_breaks() {
+        let b = Buffer::from_text("a\r\nbé\rc\n");
+        let lines: Vec<String> = (0..5).map(|l| b.line_text(l)).collect();
+        assert_eq!(lines, ["a", "bé", "c", "", ""]);
     }
 
     #[test]
