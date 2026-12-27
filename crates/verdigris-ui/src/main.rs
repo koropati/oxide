@@ -1,8 +1,8 @@
 #![cfg_attr(windows, windows_subsystem = "windows")] // no console window behind the editor
-//! Oxide desktop editor (ADR-0001): iced with the CPU renderer (tiny-skia), so
-//! no GPU driver is ever loaded. Edits go through `oxide_application` only.
+//! Verdigris desktop editor (ADR-0001): iced with the CPU renderer (tiny-skia), so
+//! no GPU driver is ever loaded. Edits go through `verdigris_application` only.
 //!
-//! `oxide [--measure] [--screenshot OUT.ppm] [--bench-scroll FRAMES] [file]`
+//! `verdigris [--measure] [--screenshot OUT.ppm] [--bench-scroll FRAMES] [file]`
 //! - `--measure`: print `first-frame-ms <n>` to stdout
 //! - `--screenshot`: save this window's first frame as PPM, then exit
 //! - `--bench-scroll N` / `--bench-type N`: fullscreen window; each frame scrolls one line
@@ -17,11 +17,15 @@ use iced::widget::scrollable::Viewport;
 use iced::widget::text::{LineHeight, Wrapping};
 use iced::widget::{Space, column, container, row, scrollable, text};
 use iced::{Background, Color, Element, Font, Length, Size, Subscription, Task, Theme, window};
-use oxide_application::{
+use verdigris_application::{
     Command, Document, LineCol, LineEnding, Motion, copy_text, cut, execute, open, save,
 };
-use oxide_fs::LocalFs;
+use verdigris_fs::LocalFs;
 
+/// Window icon: docs/brand/verdigris-icon.svg rendered to raw 64x64 RGBA
+/// (`rsvg-convert -w 64 -h 64 … | magick png:- -depth 8 rgba:icon-64.rgba`),
+/// so no image decoder is linked.
+const ICON_RGBA: &[u8] = include_bytes!("../assets/icon-64.rgba");
 const LINE_HEIGHT: f32 = 20.0;
 const FONT_SIZE: f32 = 14.0;
 const SCROLL_ID: &str = "editor";
@@ -317,7 +321,7 @@ impl Editor {
                 Ok(()) => format!("saved {}", path.display()),
                 Err(e) => e.to_string(),
             },
-            None => "no file to save to (start with `oxide <file>`)".into(),
+            None => "no file to save to (start with `verdigris <file>`)".into(),
         };
     }
 
@@ -524,6 +528,7 @@ fn main() -> iced::Result {
     let window = window::Settings {
         size: Size::new(1000.0, 700.0),
         fullscreen: config.bench_frames > 0,
+        icon: window::icon::from_rgba(ICON_RGBA.to_vec(), 64, 64).ok(),
         ..Default::default()
     };
     iced::application(
@@ -531,7 +536,7 @@ fn main() -> iced::Result {
         Editor::update,
         Editor::view,
     )
-    .title("Oxide")
+    .title("Verdigris")
     .subscription(Editor::subscription)
     .theme(Theme::Dark)
     .window(window)

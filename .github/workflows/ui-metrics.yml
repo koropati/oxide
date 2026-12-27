@@ -27,7 +27,7 @@ jobs:
       # system libraries and tiny-skia needs no GPU stack.
       - if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y xvfb fonts-dejavu-core
-      - run: cargo build --release --locked -p oxide-ui
+      - run: cargo build --release --locked -p verdigris-ui
       # A non-system Python: Ubuntu's and Homebrew's refuse pip installs (PEP 668).
       - uses: actions/setup-python@v7
         with:
@@ -42,7 +42,7 @@ jobs:
         run: |
           ext=""
           [[ "$RUNNER_OS" == Windows ]] && ext=.exe
-          for bin in oxide; do
+          for bin in verdigris; do
             run=(python -u scripts/measure_ui.py "target/release/$bin$ext" sample.rs --idle 15 --runs 3 --bench 300)
             # Force X11 under Xvfb; there is no Wayland compositor on the runner.
             [[ "$RUNNER_OS" == Linux ]] && run=(env -u WAYLAND_DISPLAY xvfb-run -a -s "-screen 0 1920x1080x24" "${run[@]}")

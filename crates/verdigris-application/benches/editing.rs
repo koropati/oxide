@@ -1,11 +1,11 @@
 //! Fase 1 exit benchmarks: 100 MB documents and 10k cursors, through the same
-//! use cases the UI will call. Run: `cargo bench -p oxide-application`.
+//! use cases the UI will call. Run: `cargo bench -p verdigris-application`.
 #![allow(clippy::unwrap_used)] // bench harness, not production code
 
 use std::hint::black_box;
 
 use criterion::{BatchSize, Criterion, Throughput, criterion_group, criterion_main};
-use oxide_application::{Command, Document, LineCol, Motion, Selection, Selections, execute};
+use verdigris_application::{Command, Document, LineCol, Motion, Selection, Selections, execute};
 
 const BIG: usize = 100 * 1024 * 1024;
 const CURSORS: usize = 10_000;

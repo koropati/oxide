@@ -1,4 +1,4 @@
-"""Measure the Oxide editor: time to first frame, idle memory, idle CPU.
+"""Measure the Verdigris editor: time to first frame, idle memory, idle CPU.
 
 Usage: python scripts/measure_ui.py <binary> [file] [--idle SECONDS] [--runs N] [--bench FRAMES]
 

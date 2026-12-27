@@ -5,7 +5,7 @@ Tanggal: 2026-12-27. Mesin: Intel Core i7-13650HX (20 thread), RAM 11 GiB, Linux
 ## Cara menjalankan
 
 ```sh
-cargo bench -p oxide-application --bench editing
+cargo bench -p verdigris-application --bench editing
 ```
 
 Corpus: baris mirip kode (indentasi, non-ASCII, emoji), diulang sampai 100 MiB (1,39 juta baris).
@@ -34,7 +34,7 @@ Mengetik dengan 10k cursor awalnya 140 ms, sedangkan undo edit yang sama hanya 2
 
 ## Memori dan waktu CLI pada file 100 MiB
 
-Diukur dengan `ru_maxrss` dari `wait4` (puncak RSS proses), 3 kali per skenario, binary `oxide-cli` release.
+Diukur dengan `ru_maxrss` dari `wait4` (puncak RSS proses), 3 kali per skenario, binary `verdigris-cli` release.
 
 | Skenario | Wall time | Puncak RSS |
 |---|---|---|

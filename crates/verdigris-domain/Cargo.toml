@@ -1,6 +1,6 @@
 [package]
-name = "oxide-domain"
-description = "Oxide core domain: text buffer, selections, transactions, history. No IO, no UI."
+name = "verdigris-domain"
+description = "Verdigris core domain: text buffer, selections, transactions, history. No IO, no UI."
 version.workspace = true
 edition.workspace = true
 license.workspace = true

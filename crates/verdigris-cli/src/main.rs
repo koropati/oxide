@@ -1,17 +1,17 @@
-//! Headless runner: `oxide-cli <file> <script-file>` opens the file, applies the script,
-//! and prints the edited text to stdout; `oxide-cli tree <dir>` prints the project tree.
-//! Drives the editor only through `oxide_application` use cases, like the UI will.
+//! Headless runner: `verdigris-cli <file> <script-file>` opens the file, applies the script,
+//! and prints the edited text to stdout; `verdigris-cli tree <dir>` prints the project tree.
+//! Drives the editor only through `verdigris_application` use cases, like the UI will.
 
 use std::path::Path;
 use std::process::ExitCode;
 
-use oxide_application::{Command, Document, LineCol, Motion, execute, list_dir, open, save};
-use oxide_fs::LocalFs;
+use verdigris_application::{Command, Document, LineCol, Motion, execute, list_dir, open, save};
+use verdigris_fs::LocalFs;
 
 const DEFAULT_TREE_DEPTH: usize = 3;
 
-const USAGE: &str = "usage: oxide-cli <file> <script-file>
-       oxide-cli tree <dir> [depth]   print the project tree (default depth 3; a file
+const USAGE: &str = "usage: verdigris-cli <file> <script-file>
+       verdigris-cli tree <dir> [depth]   print the project tree (default depth 3; a file
                                       named `tree` can still be edited as ./tree)
 
 Script: one command per line; blank lines and lines starting with '#' are ignored.
@@ -78,7 +78,7 @@ fn tree_level(
     depth: usize,
     level: usize,
     out: &mut String,
-) -> Result<(), oxide_application::FileError> {
+) -> Result<(), verdigris_application::FileError> {
     let indent = "  ".repeat(level);
     for e in list_dir(&LocalFs, dir)? {
         let slash = if e.is_dir { "/" } else { "" };

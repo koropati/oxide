@@ -1,4 +1,4 @@
-# Oxide Roadmap
+# Verdigris Roadmap
 
 Setiap fase dikerjakan vertikal (end-to-end dan teruji). Sebuah fase hanya ditutup bila `cargo fmt --check`, `cargo clippy -D warnings`, dan `cargo test --workspace` bersih serta kriteria keluarnya terpenuhi.
 Legenda: ✅ selesai · ⏳ berikutnya · ☐ belum
@@ -6,10 +6,10 @@ Legenda: ✅ selesai · ⏳ berikutnya · ☐ belum
 ## Fase 0 — Workspace & skeleton Clean Architecture
 
 - ✅ Cargo workspace (`crates/*`), lint workspace (`unwrap`/`expect`/`panic` deny, `unsafe` forbid)
-- ✅ `oxide-domain`: `Buffer` (ropey), `Edit`/`Transaction` atomik + inverse, `Selection`/`Selections` multi-cursor, `Document` dengan undo/redo
-- ✅ `oxide-application`: `Command` + `execute()` (insert, backspace, delete, move ±extend, set/add cursor, undo, redo)
+- ✅ `verdigris-domain`: `Buffer` (ropey), `Edit`/`Transaction` atomik + inverse, `Selection`/`Selections` multi-cursor, `Document` dengan undo/redo
+- ✅ `verdigris-application`: `Command` + `execute()` (insert, backspace, delete, move ±extend, set/add cursor, undo, redo)
 - ✅ ADR-0001 pilihan framework UI
-- ✅ `oxide-cli`: headless runner `oxide-cli <file> <script>` (format skrip: `oxide-cli` tanpa argumen), dengan integration test yang menjalankan binary sungguhan
+- ✅ `verdigris-cli`: headless runner `verdigris-cli <file> <script>` (format skrip: `verdigris-cli` tanpa argumen), dengan integration test yang menjalankan binary sungguhan
 - ✅ CI matrix GitHub Actions (`.github/workflows/ci.yml`): Linux, Windows, macOS + MSRV 1.88, hijau di run pertama
 
 **Keluar bila**: CLI headless lulus integration test di ketiga OS lewat CI.
@@ -20,7 +20,7 @@ Legenda: ✅ selesai · ⏳ berikutnya · ☐ belum
 - ✅ Navigasi baris/kolom (up/down dengan kolom "sticky" per cursor), word movement & hapus per kata, smart Home/End, select all/line, CLI `goto <line>:<col>`. Line break = `\n`/`\r\n`/`\r` persis LSP (ropey `cr_lines`, tanpa `unicode_lines`)
 - ✅ Grapheme cluster (`unicode-segmentation`, ADR-0003) menggantikan langkah per-char: emoji, bendera, tanda diakritik, dan `\r\n` bergerak/terhapus sebagai satu unit; batas kata mengikuti `wordSeparators` VS Code
 - ✅ Undo grouping: ketikan (`Command::Type`) dan backspace/delete berurutan jadi satu langkah undo sampai cursor bergerak atau ada edit lain; paste (`InsertText`) dan hapus seleksi selalu langkah sendiri
-- ✅ Port `FileSystem` di application + adapter `oxide-fs` (sinkron, dijalankan di luar UI thread; lihat ADR-0002): buka/simpan UTF-8 ± BOM, deteksi line ending + `InsertNewline`, save atomik (temp + fsync + rename, symlink diikuti, permission dipertahankan, file read-only ditolak), CLI `save`
+- ✅ Port `FileSystem` di application + adapter `verdigris-fs` (sinkron, dijalankan di luar UI thread; lihat ADR-0002): buka/simpan UTF-8 ± BOM, deteksi line ending + `InsertNewline`, save atomik (temp + fsync + rename, symlink diikuti, permission dipertahankan, file read-only ditolak), CLI `save`
 - ☐ Encoding non-UTF-8 (UTF-16, legacy) via `encoding_rs`: saat ini ditolak dengan error, bukan dirusak
 - ✅ Project tree: `list_dir` lazy satu level per folder, urut folder dulu lalu nama (case-insensitive); entri gitignore (`.gitignore`, `.ignore`, `.git/info/exclude`, global excludes via crate `ignore`) tetap tampil dengan tanda `ignored` seperti VS Code; `.git`/`.svn`/`.hg`/`.jj`/`.DS_Store`/`Thumbs.db` disembunyikan (default `files.exclude` VS Code); CLI `tree <dir> [depth]`
 - ☐ File watcher (`notify`): dipindah ke Fase 2, karena konsumen pertamanya adalah panel file tree di UI
@@ -31,10 +31,10 @@ Legenda: ✅ selesai · ⏳ berikutnya · ☐ belum
 
 ## Fase 2 — UI lintas platform
 
-- ✅ Spike gpui (`oxide-ui`): jalan di 3 OS dan diukur (workflow `ui-metrics`, hasil di ADR-0001). Gerbang belum lulus di Linux laptop hybrid (GPU diskrit dibangunkan, ~2 s / 150 MiB)
+- ✅ Spike gpui (`verdigris-ui`): jalan di 3 OS dan diukur (workflow `ui-metrics`, hasil di ADR-0001). Gerbang belum lulus di Linux laptop hybrid (GPU diskrit dibangunkan, ~2 s / 150 MiB)
 - ✅ Spike pembanding iced + `tiny-skia` (renderer CPU); ADR-0001 **Accepted: iced**, startup 54–63 ms, RAM idle 27 MiB, tanpa driver GPU. Spike gpui dihapus
 - ☐ Renderer wgpu opsional (`ICED_BACKEND=wgpu`) untuk layar 4K/Retina, setelah diukur di perangkat fisik
-- ⏳ `oxide-ui` (iced): ✅ window, editor view tervirtualisasi, cursor & selection, scroll mengikuti cursor; ✅ clipboard (copy/cut baris penuh tanpa seleksi, paste sebagai satu langkah undo); ☐ mouse (klik, drag, Alt+klik), IME, buka/simpan di background
+- ⏳ `verdigris-ui` (iced): ✅ window, editor view tervirtualisasi, cursor & selection, scroll mengikuti cursor; ✅ clipboard (copy/cut baris penuh tanpa seleksi, paste sebagai satu langkah undo); ☐ mouse (klik, drag, Alt+klik), IME, buka/simpan di background
 - ☐ Tab bar, status bar, command palette, file tree panel (+ file watcher `notify`, debounce, rename-atomik)
 - ☐ Syntax highlighting `tree-sitter` (incremental parse, grammar di-load lazy)
 - ☐ Loader tema JSON VS Code (JSONC) dan keymap VS Code (`key`/`mac`/`when` subset)
@@ -43,16 +43,16 @@ Legenda: ✅ selesai · ⏳ berikutnya · ☐ belum
 
 ## Fase 3 — LSP & DAP
 
-- ☐ `oxide-lsp`: spawn lazy per bahasa, sinkronisasi dokumen inkremental, konversi posisi UTF-16/UTF-8 ↔ char
+- ☐ `verdigris-lsp`: spawn lazy per bahasa, sinkronisasi dokumen inkremental, konversi posisi UTF-16/UTF-8 ↔ char
 - ☐ Completion, diagnostics, hover, go-to-definition, references, rename, format
-- ☐ `oxide-dap`: launch/attach, breakpoint, step, stack/variables, debug console
+- ☐ `verdigris-dap`: launch/attach, breakpoint, step, stack/variables, debug console
 - ☐ Konfigurasi server dari `settings.json` / `launch.json` gaya VS Code
 
 **Keluar bila**: rust-analyzer & debug (CodeLLDB atau debugpy) bekerja end-to-end di 3 OS.
 
 ## Fase 4 — AI Agent sidebar
 
-- ☐ `oxide-ai`: port `LlmProvider`; adapter OpenAI-compatible, Anthropic, dan lokal (endpoint OpenAI-compatible)
+- ☐ `verdigris-ai`: port `LlmProvider`; adapter OpenAI-compatible, Anthropic, dan lokal (endpoint OpenAI-compatible)
 - ☐ Streaming SSE dengan cancel; UI chat di sidebar
 - ☐ Tool calling: read_file, search, write_file (sebagai diff), run_terminal, semuanya dengan konfirmasi user
 - ☐ Diff preview → apply sebagai `Transaction` (bisa di-undo)
@@ -64,7 +64,7 @@ Legenda: ✅ selesai · ⏳ berikutnya · ☐ belum
 ## Fase 5 — Plugin & VS Code extension bridge
 
 - ☐ Layer 1 lengkap: snippets, TextMate grammar fallback, `package.json` contributes (deklaratif)
-- ☐ Layer 2: runtime WASM (`wasmtime`, component model/WIT) dengan API Oxide yang ter-sandbox dan berbasis capability
+- ☐ Layer 2: runtime WASM (`wasmtime`, component model/WIT) dengan API Verdigris yang ter-sandbox dan berbasis capability
 - ☐ Layer 3: sidecar Node.js Extension Host opsional (JSON-RPC via stdio), shim subset API `vscode`, di-spawn hanya saat ekstensi JS aktif, dengan daftar API yang didukung terdokumentasi
 - ☐ Install `.vsix` (unzip + baca manifest); ekstensi yang memakai API di luar subset ditolak dengan pesan jelas
 

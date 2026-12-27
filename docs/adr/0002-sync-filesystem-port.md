@@ -11,10 +11,10 @@ Dokumentasi `tokio::fs` sendiri menyatakan bahwa kebanyakan OS tidak punya API f
 
 ## Keputusan
 
-- `oxide_application::FileSystem` adalah trait **sinkron**: `read(&Path) -> io::Result<Vec<u8>>` dan `write_atomic(&Path, &[u8]) -> io::Result<()>`.
+- `verdigris_application::FileSystem` adalah trait **sinkron**: `read(&Path) -> io::Result<Vec<u8>>` dan `write_atomic(&Path, &[u8]) -> io::Result<()>`.
 - Use case `open`/`save` juga sinkron. Presentation (UI) memanggilnya dari background executor/thread miliknya, jadi UI thread tidak pernah menunggu disk.
-- Adapter `oxide-fs` hanya memakai `std`, tanpa tokio.
-- `oxide-application` boleh bergantung pada `thiserror` (crate murni) untuk `FileError`.
+- Adapter `verdigris-fs` hanya memakai `std`, tanpa tokio.
+- `verdigris-application` boleh bergantung pada `thiserror` (crate murni) untuk `FileError`.
 
 ## Konsekuensi
 

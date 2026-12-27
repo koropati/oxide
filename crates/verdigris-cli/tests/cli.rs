@@ -5,13 +5,13 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 fn temp_file(name: &str, contents: impl AsRef<[u8]>) -> PathBuf {
-    let path = std::env::temp_dir().join(format!("oxide-cli-{}-{name}", std::process::id()));
+    let path = std::env::temp_dir().join(format!("verdigris-cli-{}-{name}", std::process::id()));
     std::fs::write(&path, contents).unwrap();
     path
 }
 
-fn oxide(args: &[&Path]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_oxide-cli"))
+fn verdigris(args: &[&Path]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_verdigris-cli"))
         .args(args)
         .output()
         .unwrap()
@@ -21,7 +21,7 @@ fn oxide(args: &[&Path]) -> Output {
 fn edits_crlf_file_and_prints_result() {
     let input = temp_file("crlf.txt", "one\r\ntwo\r\n");
     let script = temp_file("crlf.oxs", "goto 5\nbackspace\ninsert  +\n");
-    let out = oxide(&[&input, &script]);
+    let out = verdigris(&[&input, &script]);
     assert!(
         out.status.success(),
         "stderr: {}",
@@ -35,7 +35,7 @@ fn edits_crlf_file_and_prints_result() {
 fn save_keeps_bom_and_crlf_byte_exact() {
     let file = temp_file("save.txt", b"\xEF\xBB\xBFa\r\nb");
     let script = temp_file("save.oxs", "goto 4\nnewline\ninsert c\nsave\n");
-    let out = oxide(&[&file, &script]);
+    let out = verdigris(&[&file, &script]);
     assert!(
         out.status.success(),
         "stderr: {}",
@@ -48,7 +48,7 @@ fn save_keeps_bom_and_crlf_byte_exact() {
 fn non_utf8_file_is_refused_not_mangled() {
     let file = temp_file("latin1.txt", b"caf\xE9");
     let script = temp_file("latin1.oxs", "save\n");
-    let out = oxide(&[&file, &script]);
+    let out = verdigris(&[&file, &script]);
     assert_eq!(out.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&out.stderr).contains("not valid UTF-8 (invalid byte at 3)"));
     assert_eq!(std::fs::read(&file).unwrap(), b"caf\xE9");
@@ -58,14 +58,14 @@ fn non_utf8_file_is_refused_not_mangled() {
 fn bad_script_fails_with_line_number() {
     let input = temp_file("bad.txt", "x");
     let script = temp_file("bad.oxs", "right\nexplode\n");
-    let out = oxide(&[&input, &script]);
+    let out = verdigris(&[&input, &script]);
     assert_eq!(out.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&out.stderr).contains("line 2: unknown command `explode`"));
 }
 
 #[test]
 fn tree_lists_lazily_with_gitignore_flags() {
-    let root = std::env::temp_dir().join(format!("oxide-cli-{}-tree", std::process::id()));
+    let root = std::env::temp_dir().join(format!("verdigris-cli-{}-tree", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     for d in [".git", "src/deep/deeper", "target/debug"] {
         std::fs::create_dir_all(root.join(d)).unwrap();
@@ -79,7 +79,7 @@ fn tree_lists_lazily_with_gitignore_flags() {
         std::fs::write(root.join(f), body).unwrap();
     }
 
-    let out = oxide(&[Path::new("tree"), &root, Path::new("3")]);
+    let out = verdigris(&[Path::new("tree"), &root, Path::new("3")]);
     assert!(
         out.status.success(),
         "stderr: {}",
@@ -89,14 +89,14 @@ fn tree_lists_lazily_with_gitignore_flags() {
         "src/\n  deep/\n    deeper/\n  main.rs\ntarget/  (ignored)\n.gitignore\nREADME.md\n";
     assert_eq!(String::from_utf8(out.stdout).unwrap(), expected);
 
-    let out = oxide(&[Path::new("tree"), &root, Path::new("0")]);
+    let out = verdigris(&[Path::new("tree"), &root, Path::new("0")]);
     assert_eq!(out.status.code(), Some(2)); // depth must be at least 1
     let _ = std::fs::remove_dir_all(&root);
 }
 
 #[test]
 fn missing_args_print_usage() {
-    let out = oxide(&[]);
+    let out = verdigris(&[]);
     assert_eq!(out.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&out.stderr).starts_with("usage:"));
 }

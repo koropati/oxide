@@ -1,19 +1,19 @@
 [package]
-name = "oxide-ui"
-description = "Oxide desktop editor (iced, CPU renderer by default; ADR-0001)."
+name = "verdigris-ui"
+description = "Verdigris desktop editor (iced, CPU renderer by default; ADR-0001)."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish = false
 
 [[bin]]
-name = "oxide"
+name = "verdigris"
 path = "src/main.rs"
 
 [dependencies]
 iced.workspace = true
-oxide-application.workspace = true
-oxide-fs.workspace = true
+verdigris-application.workspace = true
+verdigris-fs.workspace = true
 
 [lints]
 workspace = true
