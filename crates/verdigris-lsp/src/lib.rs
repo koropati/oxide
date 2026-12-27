@@ -15,7 +15,7 @@ use std::thread;
 use serde_json::{Value, json};
 use verdigris_application::{
     CompletionItem, CompletionKind, Completions, Diagnostic, LanguageClient, LanguageEvent,
-    LineCol, Location, Severity,
+    LineCol, Location, Severity, SignatureHelp, TextEdit,
 };
 
 pub use protocol::{Encoding, path_to_uri, uri_to_path};
@@ -109,6 +109,11 @@ enum Pending {
     Definition,
     Completion(PathBuf),
     Hover,
+    Signature,
+    /// `TextEdit[]` for this document.
+    Format(PathBuf),
+    /// A `WorkspaceEdit`.
+    Rename,
 }
 
 #[derive(Default)]
@@ -211,6 +216,12 @@ impl LspClient {
                         // Plain insert texts: no snippet placeholders to walk through yet.
                         "completion": {"completionItem": {"snippetSupport": false}},
                         "hover": {"contentFormat": ["markdown", "plaintext"]},
+                        // String parameter labels (no offsets), found in the signature by text.
+                        "signatureHelp": {"signatureInformation": {
+                            "documentationFormat": ["markdown", "plaintext"],
+                        }},
+                        "formatting": {},
+                        "rename": {},
                     },
                 },
             },
@@ -344,27 +355,50 @@ impl LanguageClient for LspClient {
     fn hover(&mut self, path: &Path, pos: LineCol) -> u64 {
         self.request("textDocument/hover", path, pos, Pending::Hover)
     }
+
+    fn signature_help(&mut self, path: &Path, pos: LineCol) -> u64 {
+        self.request("textDocument/signatureHelp", path, pos, Pending::Signature)
+    }
+
+    fn format(&mut self, path: &Path, tab_size: usize, spaces: bool) -> u64 {
+        let params = json!({
+            "textDocument": {"uri": path_to_uri(path)},
+            "options": {"tabSize": tab_size, "insertSpaces": spaces},
+        });
+        let kind = Pending::Format(path.to_path_buf());
+        self.send_request("textDocument/formatting", params, kind)
+    }
+
+    fn rename(&mut self, path: &Path, pos: LineCol, new_name: &str) -> u64 {
+        let mut params = self.position_params(path, pos);
+        params["newName"] = json!(new_name);
+        self.send_request("textDocument/rename", params, Pending::Rename)
+    }
 }
 
 impl LspClient {
     /// A request about one position in a document.
     fn request(&mut self, method: &str, path: &Path, pos: LineCol, kind: Pending) -> u64 {
-        let id = self.next_id;
-        self.next_id += 1;
+        let params = self.position_params(path, pos);
+        self.send_request(method, params, kind)
+    }
+
+    fn position_params(&self, path: &Path, pos: LineCol) -> Value {
         let encoding = self.shared.encoding();
         let character = self.shared.with_text(path, |text| {
             let lines = protocol::lines(text);
             encoding.to_protocol(lines.get(pos.line).copied().unwrap_or(""), pos.col)
         });
-        let message = json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "method": method,
-            "params": {
-                "textDocument": {"uri": path_to_uri(path)},
-                "position": {"line": pos.line, "character": character},
-            },
-        });
+        json!({
+            "textDocument": {"uri": path_to_uri(path)},
+            "position": {"line": pos.line, "character": character},
+        })
+    }
+
+    fn send_request(&mut self, method: &str, params: Value, kind: Pending) -> u64 {
+        let id = self.next_id;
+        self.next_id += 1;
+        let message = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
         if let Ok(mut pending) = self.shared.pending.lock() {
             pending.insert(id, (kind, message.clone(), 1));
         }
@@ -441,7 +475,13 @@ impl Reader {
             let _ = self.replies.send(request);
             return;
         }
-        // Other errors count as an empty answer.
+        // Errors of edits are worth a message; other errors count as an empty answer.
+        if let Some(message) = m["error"]["message"].as_str()
+            && matches!(kind, Pending::Format(_) | Pending::Rename)
+        {
+            (self.on_event)(LanguageEvent::Failed(id, message.to_string()));
+            return;
+        }
         let result = &m["result"];
         let event = match kind {
             Pending::Definition => LanguageEvent::Definition(id, self.locations(result)),
@@ -449,8 +489,56 @@ impl Reader {
                 LanguageEvent::Completion(id, self.completions(&path, result))
             }
             Pending::Hover => LanguageEvent::Hover(id, hover_text(result)),
+            Pending::Signature => LanguageEvent::Signature(id, signature(result)),
+            Pending::Format(path) => {
+                let edits = result.as_array().map_or(&[][..], Vec::as_slice);
+                let edits = self.text_edits(&path, edits);
+                LanguageEvent::Edits(id, vec![(path, edits)])
+            }
+            Pending::Rename => LanguageEvent::Edits(id, self.workspace_edit(result)),
         };
         (self.on_event)(event);
+    }
+
+    fn text_edits(&self, path: &Path, edits: &[Value]) -> Vec<TextEdit> {
+        let encoding = self.shared.encoding();
+        self.shared.with_text(path, |text| {
+            let lines = protocol::lines(text);
+            edits
+                .iter()
+                .filter_map(|e| {
+                    let at = |p: &Value| point(&lines, encoding, p);
+                    Some(TextEdit {
+                        range: at(&e["range"]["start"])?..at(&e["range"]["end"])?,
+                        text: e["newText"].as_str()?.to_string(),
+                    })
+                })
+                .collect()
+        })
+    }
+
+    /// `changes` (uri → edits) or `documentChanges` (text document edits).
+    // LIMIT: file creates, renames and deletes in `documentChanges` are skipped.
+    fn workspace_edit(&self, edit: &Value) -> Vec<(PathBuf, Vec<TextEdit>)> {
+        let mut files: Vec<(PathBuf, Vec<TextEdit>)> = Vec::new();
+        let mut add = |uri: Option<&str>, edits: &Value| {
+            let Some(path) = uri.and_then(uri_to_path) else {
+                return;
+            };
+            let edits = self.text_edits(&path, edits.as_array().map_or(&[][..], Vec::as_slice));
+            files.push((path, edits));
+        };
+        if let Some(changes) = edit["changes"].as_object() {
+            for (uri, edits) in changes {
+                add(Some(uri), edits);
+            }
+        }
+        for change in edit["documentChanges"].as_array().into_iter().flatten() {
+            if change.get("edits").is_some() {
+                add(change["textDocument"]["uri"].as_str(), &change["edits"]);
+            }
+        }
+        files
     }
 
     /// `CompletionList` or `CompletionItem[]`.
@@ -629,6 +717,33 @@ fn plain_snippet(s: &str) -> String {
         }
     }
     out
+}
+
+/// The active signature, with its active parameter found by its label text.
+fn signature(help: &Value) -> Option<SignatureHelp> {
+    let signatures = help["signatures"].as_array()?;
+    let index = help["activeSignature"].as_u64().unwrap_or(0) as usize;
+    let sig = signatures.get(index).or(signatures.first())?;
+    let label = sig["label"].as_str()?.to_string();
+    let param = sig["activeParameter"]
+        .as_u64()
+        .or(help["activeParameter"].as_u64())
+        .unwrap_or(0) as usize;
+    let active = sig["parameters"][param]["label"].as_str().and_then(|p| {
+        let byte = label.find(p)?;
+        let start = label[..byte].chars().count();
+        Some(start..start + p.chars().count())
+    });
+    let documentation = match &sig["documentation"] {
+        Value::String(s) => Some(s.clone()),
+        doc => doc["value"].as_str().map(str::to_string),
+    }
+    .filter(|d| !d.trim().is_empty());
+    Some(SignatureHelp {
+        label,
+        active,
+        documentation,
+    })
 }
 
 /// Hover `contents`: MarkupContent, a MarkedString, or a list of them.
@@ -837,8 +952,34 @@ mod tests {
                 labels = Some(list.items.into_iter().map(|c| c.label).collect::<Vec<_>>());
             }
         }
+        // Rename, format and signature help on a fresh text.
+        let text3 = "fn target(n: u32) {}\nfn main() {  target(1); target(2 ) }\n";
+        client.did_change(&file, 3, text3.into());
+        let ids = [
+            client.rename(&file, LineCol { line: 0, col: 3 }, "aim"),
+            client.format(&file, 4, true),
+            client.signature_help(&file, LineCol { line: 1, col: 32 }),
+        ];
+        let (mut renamed, mut formatted, mut signature) = (None, None, None);
+        while (renamed.is_none() || formatted.is_none() || signature.is_none())
+            && std::time::Instant::now() < deadline
+        {
+            match rx.recv_timeout(std::time::Duration::from_secs(1)) {
+                Ok(LanguageEvent::Edits(i, files)) if i == ids[0] => renamed = Some(files),
+                Ok(LanguageEvent::Edits(i, files)) if i == ids[1] => formatted = Some(files),
+                Ok(LanguageEvent::Signature(i, help)) if i == ids[2] => signature = Some(help),
+                Ok(LanguageEvent::Failed(i, why)) if ids.contains(&i) => panic!("{why}"),
+                _ => {}
+            }
+        }
         drop(client);
         let _ = std::fs::remove_dir_all(&dir);
+        let renamed = renamed.expect("rename");
+        assert_eq!(renamed[0].1.len(), 3, "{renamed:?}"); // the definition and two calls
+        assert!(renamed[0].1.iter().all(|e| e.text == "aim"));
+        assert!(!formatted.expect("format")[0].1.is_empty());
+        let signature = signature.expect("signature").expect("some signature");
+        assert!(signature.label.contains("n: u32"), "{signature:?}");
         assert!(
             hover
                 .clone()
@@ -916,6 +1057,74 @@ mod tests {
         assert!(events.try_recv().is_err());
         r.handle(json!({"jsonrpc": "2.0", "id": 5, "result": null}));
         assert_eq!(events.recv().unwrap(), LanguageEvent::Hover(5, None));
+    }
+
+    #[test]
+    fn edits_signatures_and_failures() {
+        let (mut r, events, _) = reader();
+        let a = PathBuf::from("/p/a.rs");
+        r.shared
+            .texts
+            .lock()
+            .unwrap()
+            .insert(a.clone(), "let 😀x = 1;\n".into());
+        let pend = |r: &Reader, id, kind| {
+            r.shared
+                .pending
+                .lock()
+                .unwrap()
+                .insert(id, (kind, Value::Null, 1));
+        };
+        // Rename through `changes`; UTF-16 columns (the emoji is 2 units).
+        pend(&r, 1, Pending::Rename);
+        r.handle(
+            json!({"jsonrpc": "2.0", "id": 1, "result": {"changes": {"file:///p/a.rs": [
+            {"range": {"start": {"line": 0, "character": 6}, "end": {"line": 0, "character": 7}},
+             "newText": "y"}]}}}),
+        );
+        let LanguageEvent::Edits(1, files) = events.recv().unwrap() else {
+            unreachable!()
+        };
+        assert_eq!(files[0].0, a);
+        assert_eq!(
+            files[0].1,
+            [TextEdit {
+                range: LineCol { line: 0, col: 5 }..LineCol { line: 0, col: 6 },
+                text: "y".into()
+            }]
+        );
+        // Formatting answers plain TextEdit[]; failures carry the server's message.
+        pend(&r, 2, Pending::Format(a.clone()));
+        r.handle(json!({"jsonrpc": "2.0", "id": 2, "result": null}));
+        assert_eq!(
+            events.recv().unwrap(),
+            LanguageEvent::Edits(2, vec![(a, vec![])])
+        );
+        pend(&r, 3, Pending::Rename);
+        r.handle(json!({"jsonrpc": "2.0", "id": 3, "error": {"code": -32602, "message": "No references found"}}));
+        assert_eq!(
+            events.recv().unwrap(),
+            LanguageEvent::Failed(3, "No references found".into())
+        );
+        pend(&r, 4, Pending::Signature);
+        r.handle(
+            json!({"jsonrpc": "2.0", "id": 4, "result": {"signatures": [{
+            "label": "fn scale(&mut self, by: f64)",
+            "parameters": [{"label": "&mut self"}, {"label": "by: f64"}],
+            "documentation": {"kind": "markdown", "value": "Scales it."}}],
+            "activeParameter": 1}}),
+        );
+        assert_eq!(
+            events.recv().unwrap(),
+            LanguageEvent::Signature(
+                4,
+                Some(SignatureHelp {
+                    label: "fn scale(&mut self, by: f64)".into(),
+                    active: Some(20..27),
+                    documentation: Some("Scales it.".into()),
+                })
+            )
+        );
     }
 
     #[test]

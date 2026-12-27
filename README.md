@@ -53,8 +53,9 @@ may block the first run; `xattr -d com.apple.quarantine verdigris-cli` clears th
 
 ### Language servers
 
-Diagnostics and Go to Definition (F12) come from the language server for the file, started the
-first time such a file is opened. Install the ones you need and keep them on `PATH`:
+Diagnostics, completion, hover, signature help, Go to Definition (F12), Rename Symbol (F2) and
+Format Document (Shift+Alt+F) come from the language server for the file, started the first time
+such a file is opened. Install the ones you need and keep them on `PATH`:
 
 | Files | Server | Override |
 |---|---|---|

@@ -45,13 +45,25 @@ Angka absolut sesi ini lebih tinggi dari ADR sebelumnya karena kondisi mesin; pe
 
 Tanpa server, scroll, ketik, frame pertama, RAM (37 MiB), dan CPU idle (0%) tidak berubah dibanding build sebelumnya, diukur interleaved.
 
+## Tambahan: format, rename, dan signature help (2026-12-28)
+
+- **Port**:
+  - `format`, `rename`, dan `signature_help` mengembalikan id.
+  - Jawaban berupa `LanguageEvent::Edits(id, [(file, [TextEdit])])` untuk format dan rename, serta `Signature(id, Option<SignatureHelp>)`.
+  - Error dari format dan rename menjadi `Failed(id, pesan)`, misalnya "No references found", lalu ditampilkan ke pengguna.
+- **Penerapan edit**: `apply_text_edits` di application mengubah `TextEdit` dari server menjadi satu `Transaction`, sehingga satu format atau rename per file menjadi satu langkah undo. Posisi setelah baris terakhir berarti akhir dokumen; formatter sering mengirim `{line: N, character: 0}`.
+- **Format** (Shift+Alt+F, atau Ctrl+Shift+I seperti VS Code di Linux): hasilnya hanya diterapkan bila dokumen belum berubah sejak diminta.
+- **Rename** (F2): kotak input muncul di bawah simbol. `WorkspaceEdit` diterima dalam bentuk `changes` maupun `documentChanges` (operasi buat, ganti nama, atau hapus file dilewati). File yang belum terbuka dibuka sebagai tab yang belum disimpan, supaya setiap perubahan bisa diperiksa dan di-undo.
+- **Signature help**: diminta saat mengetik `(` atau `,`, dan ditutup oleh `)`, Esc, atau klik. Client tidak mengklaim `labelOffsetSupport`, jadi label parameter berupa teks dan posisinya dicari di dalam signature, tanpa perlu konversi offset.
+
 ## Konsekuensi
 
 - Teks penuh per perubahan. Upgrade: sinkronisasi inkremental (range dari `Transaction`) bila file besar terasa lambat.
 - Garis bawah diagnostics lurus, belum bergelombang. Hint tidak ditandai.
 - Completion hanya untuk kursor utama. Belum ada panel dokumentasi di samping daftar, belum ada sesi snippet (tab-stop), dan belum ada `completionItem/resolve`.
 - Hover belum memformat markdown (tebal, tautan, daftar) dan belum berwarna sintaks. Kartu hover tertutup begitu mouse bergerak, termasuk saat bergerak ke arah kartu itu sendiri.
-- Belum ada references, rename, format, code action, signature help, atau inlay hint.
+- Belum ada find references, code action, atau inlay hint. Format selalu memakai 4 spasi.
+- Rename tidak memakai `prepareRename`. Server yang menolak rename membalas lewat `Failed`.
 - Belum ada `settings.json`. Server dipilih dari tabel bawaan dan env var.
 - Saat aplikasi ditutup, server di-kill, bukan lewat `shutdown`/`exit`. rust-analyzer juga keluar sendiri bila stdin tertutup.
 - rust-analyzer butuh source library standar (`rust-src`) untuk analisis std. Tanpa itu, sebagian diagnostics tetap muncul tapi ada peringatan sysroot.

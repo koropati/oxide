@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
-use verdigris_domain::{Document, LineCol};
+use verdigris_domain::{Document, DomainError, Edit, LineCol, Transaction};
 
 use crate::fuzzy_match;
 
@@ -71,6 +71,22 @@ pub struct Completions {
     pub items: Vec<CompletionItem>,
 }
 
+/// Replace `range` with `text` (LSP's TextEdit, in char positions).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TextEdit {
+    pub range: Range<LineCol>,
+    pub text: String,
+}
+
+/// The signature around the cursor while typing a call's arguments.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SignatureHelp {
+    pub label: String,
+    /// Char range of the active parameter within `label`.
+    pub active: Option<Range<usize>>,
+    pub documentation: Option<String>,
+}
+
 /// What a language server reports back.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LanguageEvent {
@@ -81,6 +97,11 @@ pub enum LanguageEvent {
     Completion(u64, Completions),
     /// Markdown (or plain text); `None` when there is nothing to show.
     Hover(u64, Option<String>),
+    /// Edits per file, answering formatting or rename.
+    Edits(u64, Vec<(PathBuf, Vec<TextEdit>)>),
+    Signature(u64, Option<SignatureHelp>),
+    /// A request failed with a message worth showing (e.g. "cannot rename").
+    Failed(u64, String),
     /// A message for the Output panel.
     Log(String),
     /// The server stopped; carries the reason.
@@ -97,6 +118,28 @@ pub trait LanguageClient {
     fn definition(&mut self, path: &Path, pos: LineCol) -> u64;
     fn completion(&mut self, path: &Path, pos: LineCol) -> u64;
     fn hover(&mut self, path: &Path, pos: LineCol) -> u64;
+    fn signature_help(&mut self, path: &Path, pos: LineCol) -> u64;
+    /// Format the whole document with this indentation.
+    fn format(&mut self, path: &Path, tab_size: usize, spaces: bool) -> u64;
+    fn rename(&mut self, path: &Path, pos: LineCol, new_name: &str) -> u64;
+}
+
+/// Apply a server's edits (all relative to the current text) as one undo
+/// step. A position past the last line means the end of the document.
+pub fn apply_text_edits(doc: &mut Document, edits: &[TextEdit]) -> Result<(), DomainError> {
+    let buffer = doc.buffer();
+    let offset = |lc: LineCol| {
+        if lc.line >= buffer.len_lines() {
+            buffer.len_chars()
+        } else {
+            buffer.char_at(lc)
+        }
+    };
+    let edits = edits
+        .iter()
+        .map(|e| Edit::replace(offset(e.range.start)..offset(e.range.end), e.text.as_str()))
+        .collect();
+    doc.apply(Transaction::new(edits)?)
 }
 
 fn is_word(c: char) -> bool {
@@ -247,6 +290,46 @@ mod tests {
         .unwrap();
         assert!(triggers_completion(&doc, ":"));
         assert!(!triggers_completion(&Document::new("a"), ":"));
+    }
+
+    #[test]
+    fn server_edits_apply_as_one_step() {
+        let lc = |line, col| LineCol { line, col };
+        let mut doc = Document::new("fn  main( ){\nlet x=1;}\n");
+        let edits = [
+            TextEdit {
+                range: lc(0, 2)..lc(0, 4),
+                text: " ".into(),
+            },
+            TextEdit {
+                range: lc(0, 8)..lc(0, 11),
+                text: "() ".into(),
+            },
+            TextEdit {
+                range: lc(0, 11)..lc(1, 0),
+                text: "{\n    ".into(),
+            },
+            // Past the last line: the end of the document.
+            TextEdit {
+                range: lc(1, 8)..lc(9, 0),
+                text: "\n}\n".into(),
+            },
+        ];
+        apply_text_edits(&mut doc, &edits).unwrap();
+        assert_eq!(doc.buffer().to_string(), "fn main() {\n    let x=1;\n}\n");
+        crate::execute(&mut doc, crate::Command::Undo).unwrap();
+        assert_eq!(doc.buffer().to_string(), "fn  main( ){\nlet x=1;}\n");
+        let overlapping = [
+            TextEdit {
+                range: lc(0, 0)..lc(0, 5),
+                text: String::new(),
+            },
+            TextEdit {
+                range: lc(0, 3)..lc(0, 6),
+                text: String::new(),
+            },
+        ];
+        assert!(apply_text_edits(&mut doc, &overlapping).is_err());
     }
 
     #[test]
