@@ -59,6 +59,8 @@ pub struct Document {
     bom: bool,
     /// Group the last revision belongs to, while it can still absorb more edits.
     open_group: Option<UndoGroup>,
+    /// Bumped by every text change (edit, undo, redo); compare to detect unsaved work.
+    version: u64,
 }
 
 impl Document {
@@ -71,6 +73,7 @@ impl Document {
             line_ending: LineEnding::detect(text).unwrap_or(LineEnding::NATIVE),
             bom: false,
             open_group: None,
+            version: 0,
         }
     }
 
@@ -100,6 +103,13 @@ impl Document {
         } else {
             text.into_bytes()
         }
+    }
+
+    /// Changes whenever the text changes. Equal versions mean equal text; the
+    /// reverse doesn't hold (undoing back to a saved state still reads as changed).
+    // LIMIT: undo-to-saved still looks dirty; track the saved revision instead if users mind.
+    pub fn version(&self) -> u64 {
+        self.version
     }
 
     pub fn line_ending(&self) -> LineEnding {
@@ -157,6 +167,7 @@ impl Document {
         }
         self.redo.clear();
         self.open_group = group;
+        self.version += 1;
         Ok(())
     }
 
@@ -175,6 +186,7 @@ impl Document {
         self.selections = rev.before.clone();
         self.open_group = None;
         self.redo.extend(self.undo.pop());
+        self.version += 1;
         Ok(true)
     }
 
@@ -191,6 +203,7 @@ impl Document {
         self.selections = rev.after.clone();
         self.open_group = None;
         self.undo.extend(self.redo.pop());
+        self.version += 1;
         Ok(true)
     }
 }
@@ -285,6 +298,21 @@ mod tests {
         assert_eq!(d.buffer().to_string(), "aPASTE");
         d.undo().unwrap();
         assert_eq!(d.buffer().to_string(), "a");
+    }
+
+    #[test]
+    fn version_tracks_text_changes_only() {
+        let mut d = Document::new("a");
+        assert_eq!(d.version(), 0);
+        d.set_selections(Selections::single(Selection::cursor(1)))
+            .unwrap();
+        d.apply(Transaction::new(vec![]).unwrap()).unwrap(); // no-op edit
+        assert_eq!(d.version(), 0);
+        d.apply(Transaction::new(vec![Edit::insert(1, "b")]).unwrap())
+            .unwrap();
+        d.undo().unwrap();
+        d.redo().unwrap();
+        assert_eq!(d.version(), 3);
     }
 
     #[test]
