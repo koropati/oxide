@@ -90,3 +90,7 @@ Saves are atomic and keep the file's BOM and line endings byte for byte.
 ## License
 
 Licensed under either of [Apache License 2.0](LICENSE-APACHE) or [MIT](LICENSE-MIT), at your option.
+
+The editor's icons are [Codicons](https://github.com/microsoft/vscode-codicons) by Microsoft, used
+unmodified under [CC BY 4.0](crates/verdigris-ui/assets/CODICONS-LICENSE.md). The default colors follow
+VS Code's "Dark Modern" theme.

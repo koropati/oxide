@@ -1,0 +1,94 @@
+//! VS Code "Dark Modern" look. Colors come from the VS Code sources, not guesses:
+//! extensions/theme-defaults/themes/dark_modern.json (and the dark_plus/dark_vs
+//! files it includes), with unset keys taken from the defaults registered in
+//! src/vs/platform/theme/common/colors/*.ts.
+
+use iced::widget::{button, container, text};
+use iced::{Background, Border, Color, Font};
+
+const fn rgb(hex: u32) -> Color {
+    Color::from_rgb8((hex >> 16) as u8, (hex >> 8) as u8, hex as u8)
+}
+
+/// titleBar / activityBar / sideBar / panel / statusBar / inactive tab background.
+pub const CHROME: Color = rgb(0x181818);
+/// titleBar.border, sideBar.border, panel.border, tab.border, statusBar.border.
+pub const BORDER: Color = rgb(0x2b2b2b);
+pub const EDITOR_BG: Color = rgb(0x1f1f1f);
+pub const FG: Color = rgb(0xcccccc);
+pub const TAB_ACTIVE_FG: Color = rgb(0xffffff);
+pub const TAB_INACTIVE_FG: Color = rgb(0x9d9d9d);
+pub const ACTIVITY_FG: Color = rgb(0xd7d7d7);
+pub const ACTIVITY_INACTIVE_FG: Color = rgb(0x868686);
+/// focusBorder, activityBar.activeBorder, tab.activeBorderTop, panelTitle.activeBorder.
+pub const ACCENT: Color = rgb(0x0078d4);
+pub const LINE_NUMBER: Color = rgb(0x6e7681);
+pub const LINE_NUMBER_ACTIVE: Color = rgb(0xcccccc);
+pub const LINE_HIGHLIGHT_BORDER: Color = rgb(0x282828);
+pub const SELECTION: Color = rgb(0x264f78);
+pub const CURSOR: Color = rgb(0xaeafad);
+pub const LIST_ACTIVE: Color = rgb(0x04395e);
+pub const LIST_HOVER: Color = rgb(0x2a2d2e);
+pub const LIST_HIGHLIGHT: Color = rgb(0x2aaaff);
+pub const INPUT_BG: Color = rgb(0x313131);
+pub const INPUT_BORDER: Color = rgb(0x3c3c3c);
+pub const QUICK_INPUT_BG: Color = rgb(0x222222);
+pub const WIDGET_BORDER: Color = rgb(0x313131);
+pub const MENU_BG: Color = rgb(0x1f1f1f);
+/// editor.findMatchHighlightBackground (#EA5C0055).
+pub const FIND_MATCH: Color = Color::from_rgba8(0xea, 0x5c, 0x00, 0x55 as f32 / 255.0);
+pub const DESCRIPTION_FG: Color = rgb(0x9d9d9d);
+
+/// Codicons (CC BY 4.0, see assets/CODICONS-LICENSE.md), loaded in `main`.
+pub const ICON_FONT: Font = Font::with_name("codicon");
+
+/// Code points from @vscode/codicons 0.0.46-24 (dist/codicon.csv).
+pub mod glyph {
+    pub const FILES: char = '\u{eaf0}';
+    pub const SEARCH: char = '\u{ea6d}';
+    pub const CHEVRON_RIGHT: char = '\u{eab6}';
+    pub const CHEVRON_DOWN: char = '\u{eab4}';
+    pub const CLOSE: char = '\u{ea76}';
+    pub const DIRTY: char = '\u{ea71}';
+    pub const SIDEBAR: char = '\u{ebf3}';
+    pub const PANEL: char = '\u{ebf2}';
+}
+
+pub fn icon<'a>(glyph: char, size: impl Into<iced::Pixels>) -> text::Text<'a> {
+    text(glyph.to_string()).font(ICON_FONT).size(size)
+}
+
+pub fn filled(color: Color) -> container::Style {
+    container::Style {
+        background: Some(Background::Color(color)),
+        ..Default::default()
+    }
+}
+
+pub fn bordered(background: Color, border: Color) -> container::Style {
+    container::Style {
+        background: Some(Background::Color(background)),
+        border: Border {
+            color: border,
+            width: 1.0,
+            radius: 0.0.into(),
+        },
+        ..Default::default()
+    }
+}
+
+/// Flat, borderless button: list rows, menu items, icon buttons.
+pub fn flat(selected: bool, status: button::Status, text_color: Color) -> button::Style {
+    let background = match (selected, status) {
+        (true, _) => Some(Background::Color(LIST_ACTIVE)),
+        (false, button::Status::Hovered | button::Status::Pressed) => {
+            Some(Background::Color(LIST_HOVER))
+        }
+        _ => None,
+    };
+    button::Style {
+        background,
+        text_color,
+        ..Default::default()
+    }
+}

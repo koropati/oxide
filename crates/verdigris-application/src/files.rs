@@ -14,6 +14,9 @@ pub trait FileSystem {
     /// Direct children of `dir`, unsorted. Version-control metadata (`.git`, ...)
     /// is left out; gitignored entries are included and flagged.
     fn list_dir(&self, dir: &Path) -> io::Result<Vec<DirEntry>>;
+    /// Every file under `root`, recursively, skipping the same entries `list_dir`
+    /// hides and anything gitignored. Stops after `limit` files.
+    fn walk_files(&self, root: &Path, limit: usize) -> io::Result<Vec<PathBuf>>;
 }
 
 /// One child in the project tree. Paths may be non-UTF-8; only display is lossy.
@@ -66,6 +69,22 @@ pub fn list_dir(fs: &impl FileSystem, dir: &Path) -> Result<Vec<DirEntry>, FileE
     Ok(entries)
 }
 
+/// Files for Quick Open and Search, sorted.
+// LIMIT: walks synchronously and caps at `limit`; index in the background and watch
+// for changes once workspaces get large.
+pub fn workspace_files(
+    fs: &impl FileSystem,
+    root: &Path,
+    limit: usize,
+) -> Result<Vec<PathBuf>, FileError> {
+    let mut files = fs.walk_files(root, limit).map_err(|source| FileError::Io {
+        path: root.into(),
+        source,
+    })?;
+    files.sort();
+    Ok(files)
+}
+
 pub fn save(fs: &impl FileSystem, path: &Path, doc: &Document) -> Result<(), FileError> {
     fs.write_atomic(path, &doc.to_bytes())
         .map_err(|source| FileError::Io {
@@ -88,6 +107,10 @@ mod tests {
     impl FileSystem for MemFs {
         fn list_dir(&self, _dir: &Path) -> io::Result<Vec<DirEntry>> {
             Ok(self.1.clone())
+        }
+
+        fn walk_files(&self, _root: &Path, limit: usize) -> io::Result<Vec<PathBuf>> {
+            Ok(self.0.borrow().keys().take(limit).cloned().collect())
         }
 
         fn read(&self, path: &Path) -> io::Result<Vec<u8>> {

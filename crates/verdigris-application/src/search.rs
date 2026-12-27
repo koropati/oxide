@@ -1,0 +1,206 @@
+//! Workspace text search and fuzzy matching for Quick Open / Command Palette.
+
+use std::path::{Path, PathBuf};
+
+use crate::files::{FileError, FileSystem, workspace_files};
+
+/// Files a search looks at at most; see `workspace_files`.
+pub const MAX_FILES: usize = 20_000;
+
+/// One matching line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SearchHit {
+    pub path: PathBuf,
+    /// 0-based line and char column of the match start.
+    pub line: usize,
+    pub col: usize,
+    /// The line without leading/trailing whitespace, cut to a readable length.
+    pub text: String,
+    /// Where the match sits inside `text`, in chars, for highlighting.
+    pub preview_col: usize,
+    pub len: usize,
+}
+
+/// Case-insensitive substring search over the workspace (VS Code's default).
+/// Binary and non-UTF-8 files are skipped; stops after `max_hits`.
+// LIMIT: case-insensitive only for ASCII queries (byte offsets stay valid);
+// non-ASCII queries match case-sensitively. No regex or whole-word yet.
+pub fn search(
+    fs: &impl FileSystem,
+    root: &Path,
+    query: &str,
+    max_hits: usize,
+) -> Result<Vec<SearchHit>, FileError> {
+    let mut hits = Vec::new();
+    if query.is_empty() {
+        return Ok(hits);
+    }
+    for path in workspace_files(fs, root, MAX_FILES)? {
+        let Ok(bytes) = fs.read(&path) else { continue };
+        if bytes.iter().take(8192).any(|&b| b == 0) {
+            continue; // binary
+        }
+        let Ok(text) = std::str::from_utf8(bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&bytes))
+        else {
+            continue;
+        };
+        for (line_no, line) in text.lines().enumerate() {
+            let Some(byte) = find(line, query) else {
+                continue;
+            };
+            let col = line[..byte].chars().count();
+            let leading = line.chars().take_while(|c| c.is_whitespace()).count();
+            hits.push(SearchHit {
+                path: path.clone(),
+                line: line_no,
+                col,
+                text: line.trim().chars().take(200).collect(),
+                preview_col: col - leading,
+                len: query.chars().count(),
+            });
+            if hits.len() >= max_hits {
+                return Ok(hits);
+            }
+        }
+    }
+    Ok(hits)
+}
+
+fn find(haystack: &str, needle: &str) -> Option<usize> {
+    if !needle.is_ascii() {
+        return haystack.find(needle);
+    }
+    let (h, n) = (haystack.as_bytes(), needle.as_bytes());
+    // Matches can only start at ASCII bytes (needle is ASCII), so `i` is a char boundary.
+    h.windows(n.len()).position(|w| w.eq_ignore_ascii_case(n))
+}
+
+/// Subsequence match, case-insensitive: every query char appears in order.
+/// Returns a score (higher is better) and the matched char positions for
+/// highlighting. Rewards consecutive runs and matches at word starts.
+// LIMIT: greedy first-occurrence matching, not the optimal alignment VS Code finds.
+pub fn fuzzy_match(query: &str, candidate: &str) -> Option<(i32, Vec<usize>)> {
+    let chars: Vec<char> = candidate.chars().collect();
+    let mut positions = Vec::new();
+    let mut score = 0;
+    let mut from = 0;
+    for q in query.chars().filter(|c| !c.is_whitespace()) {
+        let q = q.to_lowercase().next().unwrap_or(q);
+        let i = (from..chars.len()).find(|&i| chars[i].to_lowercase().next() == Some(q))?;
+        score += 1;
+        if positions.last() == Some(&(i.wrapping_sub(1))) {
+            score += 5; // consecutive
+        }
+        let prev = i.checked_sub(1).map(|p| chars[p]);
+        let word_start = match prev {
+            None => true,
+            Some(p) => {
+                matches!(p, '/' | '\\' | '_' | '-' | '.' | ' ' | ':')
+                    || (p.is_lowercase() && chars[i].is_uppercase())
+            }
+        };
+        if word_start {
+            score += 8;
+        }
+        score -= (i - from).min(5) as i32; // gaps cost a little
+        positions.push(i);
+        from = i + 1;
+    }
+    Some((score, positions))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+    use std::io;
+
+    use super::*;
+    use crate::DirEntry;
+
+    #[derive(Default)]
+    struct MemFs(RefCell<HashMap<PathBuf, Vec<u8>>>);
+
+    impl FileSystem for MemFs {
+        fn read(&self, path: &Path) -> io::Result<Vec<u8>> {
+            self.0
+                .borrow()
+                .get(path)
+                .cloned()
+                .ok_or_else(|| io::ErrorKind::NotFound.into())
+        }
+        fn write_atomic(&self, path: &Path, contents: &[u8]) -> io::Result<()> {
+            self.0.borrow_mut().insert(path.into(), contents.to_vec());
+            Ok(())
+        }
+        fn list_dir(&self, _dir: &Path) -> io::Result<Vec<DirEntry>> {
+            Ok(Vec::new())
+        }
+        fn walk_files(&self, _root: &Path, limit: usize) -> io::Result<Vec<PathBuf>> {
+            Ok(self.0.borrow().keys().take(limit).cloned().collect())
+        }
+    }
+
+    fn fs() -> MemFs {
+        let fs = MemFs::default();
+        for (p, text) in [
+            (
+                "src/a.rs",
+                &b"fn main() {\n    let Greeting = \"hi\";\n}\n"[..],
+            ),
+            ("src/b.rs", b"// greeting: caf\xC3\xA9 GREETING\n"),
+            ("img.png", b"\x89PNG\x00\x00greeting"),
+            ("latin1.txt", b"greeting \xE9"),
+        ] {
+            fs.write_atomic(Path::new(p), text).unwrap();
+        }
+        fs
+    }
+
+    #[test]
+    fn finds_case_insensitive_and_skips_binary_and_non_utf8() {
+        let hits = search(&fs(), Path::new("."), "greeting", 100).unwrap();
+        let found: Vec<(String, usize, usize)> = hits
+            .iter()
+            .map(|h| (h.path.display().to_string(), h.line, h.col))
+            .collect();
+        assert_eq!(
+            found,
+            [("src/a.rs".into(), 1, 8), ("src/b.rs".into(), 0, 3)]
+        );
+        assert_eq!(hits[0].text, "let Greeting = \"hi\";");
+        assert_eq!((hits[0].preview_col, hits[0].len), (4, 8)); // "Greeting" inside the trimmed text
+    }
+
+    #[test]
+    fn column_counts_chars_after_non_ascii() {
+        let hits = search(&fs(), Path::new("."), "GREETING", 100).unwrap();
+        // "// greeting: café GREETING": the first match is at col 3 either way,
+        // so search for something after the é to check char (not byte) columns.
+        assert_eq!(hits[1].col, 3);
+        let after = search(&fs(), Path::new("."), "é GREE", 100).unwrap();
+        assert_eq!(after[0].col, 16);
+    }
+
+    #[test]
+    fn empty_query_and_hit_limit() {
+        assert!(search(&fs(), Path::new("."), "", 100).unwrap().is_empty());
+        assert_eq!(search(&fs(), Path::new("."), "e", 2).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn fuzzy_matches_subsequences_and_prefers_word_starts() {
+        assert_eq!(fuzzy_match("mn", "main.rs").map(|m| m.1), Some(vec![0, 3]));
+        assert!(fuzzy_match("xyz", "main.rs").is_none());
+        assert!(fuzzy_match("ba", "ab").is_none()); // order matters
+        let (word_start, _) = fuzzy_match("ws", "src/workspace.rs").unwrap();
+        let (mid_word, _) = fuzzy_match("ws", "src/news.rs").unwrap();
+        assert!(word_start > mid_word);
+        // camelCase boundary counts as a word start: "ts" lands on the S of Sidebar.
+        assert_eq!(
+            fuzzy_match("ts", "toggleSidebar").map(|m| m.1),
+            Some(vec![0, 6])
+        );
+        assert_eq!(fuzzy_match("", "x").map(|m| m.1), Some(vec![]));
+    }
+}
