@@ -197,6 +197,31 @@ impl Buffer {
         pos
     }
 
+    /// Double-click: the run of same-class chars (word, punctuation or
+    /// whitespace) at `pos`, using the char after it, or before it at a line end.
+    pub fn word_range_at(&self, pos: usize) -> Range<usize> {
+        let pos = pos.min(self.len_chars());
+        let class_at = |i: usize| {
+            self.rope
+                .get_char(i)
+                .filter(|c| *c != '\n' && *c != '\r')
+                .map(class)
+        };
+        let (anchor, k) = match (class_at(pos), pos.checked_sub(1).and_then(class_at)) {
+            (Some(k), _) => (pos, k),
+            (None, Some(k)) => (pos - 1, k),
+            (None, None) => return pos..pos,
+        };
+        let (mut start, mut end) = (anchor, anchor + 1);
+        while start > 0 && class_at(start - 1) == Some(k) {
+            start -= 1;
+        }
+        while class_at(end) == Some(k) {
+            end += 1;
+        }
+        start..end
+    }
+
     /// Ctrl+Left: mirror of [`Buffer::next_word_end`].
     pub fn prev_word_start(&self, pos: usize) -> usize {
         let class_before = |i: usize| {
@@ -432,6 +457,18 @@ mod tests {
         .collect();
         backward.reverse();
         assert_eq!(backward, expected);
+    }
+
+    #[test]
+    fn word_range_at_picks_the_run_under_the_click() {
+        let b = Buffer::from_text("let foo_bar = a.b;\nx");
+        assert_eq!(b.word_range_at(5), 4..11); // inside foo_bar
+        assert_eq!(b.word_range_at(4), 4..11); // at its start
+        assert_eq!(b.word_range_at(11), 11..12); // the space after it
+        assert_eq!(b.word_range_at(18), 17..18); // line end: the char before (";")
+        assert_eq!(b.word_range_at(19), 19..20); // next line
+        assert_eq!(Buffer::from_text("").word_range_at(0), 0..0);
+        assert_eq!(Buffer::from_text("\n\n").word_range_at(1), 1..1); // empty line
     }
 
     #[test]

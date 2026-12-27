@@ -14,24 +14,33 @@ pub struct ClickArea<'a, M, Theme, R> {
     content: Element<'a, M, Theme, R>,
     on_press: Box<dyn Fn(Point, Modifiers) -> M + 'a>,
     on_drag: Box<dyn Fn(Point) -> M + 'a>,
+    on_double: Box<dyn Fn(Point) -> M + 'a>,
 }
 
 #[derive(Default)]
 struct State {
     dragging: bool,
     modifiers: Modifiers,
+    /// Time and place of the last press, to spot a double-click.
+    last_press: Option<(std::time::Instant, Point)>,
 }
+
+/// Two presses closer than this, in time and distance, make a double-click.
+const DOUBLE_CLICK_TIME: std::time::Duration = std::time::Duration::from_millis(400);
+const DOUBLE_CLICK_SLOP: f32 = 4.0;
 
 impl<'a, M, Theme, R> ClickArea<'a, M, Theme, R> {
     pub fn new(
         content: impl Into<Element<'a, M, Theme, R>>,
         on_press: impl Fn(Point, Modifiers) -> M + 'a,
         on_drag: impl Fn(Point) -> M + 'a,
+        on_double: impl Fn(Point) -> M + 'a,
     ) -> Self {
         Self {
             content: content.into(),
             on_press: Box::new(on_press),
             on_drag: Box::new(on_drag),
+            on_double: Box::new(on_double),
         }
     }
 }
@@ -104,8 +113,22 @@ impl<M, Theme, R: renderer::Renderer> Widget<M, Theme, R> for ClickArea<'_, M, T
                 if !shell.is_event_captured() =>
             {
                 if let Some(p) = cursor.position_in(bounds) {
-                    state.dragging = true;
-                    shell.publish((self.on_press)(p, state.modifiers));
+                    let now = std::time::Instant::now();
+                    let double = state.last_press.is_some_and(|(at, q)| {
+                        now.duration_since(at) < DOUBLE_CLICK_TIME
+                            && (p.x - q.x).abs() <= DOUBLE_CLICK_SLOP
+                            && (p.y - q.y).abs() <= DOUBLE_CLICK_SLOP
+                    });
+                    if double {
+                        // A third quick click starts over instead of chaining.
+                        state.last_press = None;
+                        state.dragging = false;
+                        shell.publish((self.on_double)(p));
+                    } else {
+                        state.last_press = Some((now, p));
+                        state.dragging = true;
+                        shell.publish((self.on_press)(p, state.modifiers));
+                    }
                     shell.capture_event();
                 }
             }

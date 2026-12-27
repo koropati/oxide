@@ -143,6 +143,19 @@ impl Workspace {
         Close::Closed
     }
 
+    /// Save As: write the active tab to `path` and make that its file.
+    /// Callers check for an existing file first (see `FileSystem::read`).
+    // LIMIT: another tab already showing `path` keeps its own copy.
+    pub fn save_active_as(&mut self, fs: &impl FileSystem, path: &Path) -> Result<(), FileError> {
+        let Some(tab) = self.active_mut() else {
+            return Ok(());
+        };
+        save(fs, path, &tab.doc)?;
+        tab.path = Some(path.to_path_buf());
+        tab.saved_version = tab.doc.version();
+        Ok(())
+    }
+
     /// Save the active tab. `Ok(None)` when there is nothing to save to
     /// (no tab, or an untitled one).
     // LIMIT: no "Save As" yet, so untitled tabs cannot be saved; needs a file dialog.
@@ -251,6 +264,29 @@ mod tests {
         w.new_untitled();
         assert_eq!(titles(&w), ["Untitled"]);
         assert_eq!(w.save_active(&fs).unwrap(), None);
+    }
+
+    #[test]
+    fn save_as_gives_an_untitled_tab_its_file() {
+        let fs = MemFs::default();
+        let mut w = Workspace::default();
+        w.new_untitled();
+        execute(
+            w.active_mut().unwrap().doc_mut(),
+            Command::Type("hi".into()),
+        )
+        .unwrap();
+        w.save_active_as(&fs, Path::new("notes.txt")).unwrap();
+        let tab = w.active().unwrap();
+        assert_eq!(
+            (tab.title(), tab.is_dirty()),
+            ("notes.txt".to_string(), false)
+        );
+        assert_eq!(fs.read(Path::new("notes.txt")).unwrap(), b"hi");
+        assert_eq!(
+            w.save_active(&fs).unwrap(),
+            Some(PathBuf::from("notes.txt"))
+        ); // plain Save now works
     }
 
     #[test]

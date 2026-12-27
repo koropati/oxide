@@ -148,6 +148,14 @@ pub fn scroll_target(line: usize, top: f32, height: f32) -> Option<f32> {
     }
 }
 
+/// What the text area reports, as messages (see `ClickArea` for the mouse ones).
+pub struct Events<M> {
+    pub scroll: fn(Viewport) -> M,
+    pub press: fn(Point, KeyModifiers) -> M,
+    pub drag: fn(Point) -> M,
+    pub double: fn(Point) -> M,
+}
+
 /// Only the visible lines exist as widgets; spacers stand in for the rest.
 /// Lines holding a cursor get VS Code's current-line border and a bright number.
 pub fn view<'a, M: Clone + 'a>(
@@ -156,10 +164,14 @@ pub fn view<'a, M: Clone + 'a>(
     spans: Option<&Highlighted>,
     top: f32,
     height: f32,
-    on_scroll: impl Fn(Viewport) -> M + 'a,
-    on_press: impl Fn(Point, KeyModifiers) -> M + 'a,
-    on_drag: impl Fn(Point) -> M + 'a,
+    events: Events<M>,
 ) -> Element<'a, M> {
+    let Events {
+        scroll: on_scroll,
+        press: on_press,
+        drag: on_drag,
+        double: on_double,
+    } = events;
     let lines = doc.buffer().len_lines();
     let first = ((top / LINE_HEIGHT).floor() as usize).min(lines);
     let last = (first + (height / LINE_HEIGHT).ceil() as usize + 2).min(lines);
@@ -201,7 +213,7 @@ pub fn view<'a, M: Clone + 'a>(
         })),
         Space::new().height((lines - last) as f32 * LINE_HEIGHT),
     ];
-    let body = ClickArea::new(body, on_press, on_drag);
+    let body = ClickArea::new(body, on_press, on_drag, on_double);
     container(
         scrollable(body)
             .id(SCROLL_ID)

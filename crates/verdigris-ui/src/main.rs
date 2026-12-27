@@ -29,9 +29,10 @@ use iced::{
     Alignment, Background, Border, Element, Length, Settings, Size, Subscription, Task, Theme,
     event, window,
 };
+use verdigris_application::FileSystem as _;
 use verdigris_application::{
     Close, Command, Highlighted, LineCol, LineEnding, MAX_FILES, SearchHit, Workspace, copy_text,
-    cut, execute, highlight_window, search, workspace_files,
+    cut, execute, highlight_window, replace_in_document, replace_in_file, search, workspace_files,
 };
 use verdigris_fs::LocalFs;
 use verdigris_syntax::TreeSitter;
@@ -52,6 +53,7 @@ const ACTIVITY_WIDTH: f32 = 48.0;
 const SIDEBAR_WIDTH: f32 = 260.0;
 const PANEL_HEIGHT: f32 = 180.0;
 const SEARCH_INPUT_ID: &str = "search-input";
+const SAVE_AS_INPUT_ID: &str = "save-as-input";
 const MAX_SEARCH_HITS: usize = 2_000;
 const PRIMARY: &str = if cfg!(target_os = "macos") {
     "⌘"
@@ -122,6 +124,7 @@ enum View {
 enum Action {
     NewFile,
     Save,
+    SaveAs,
     CloseTab,
     NextTab,
     PrevTab,
@@ -148,6 +151,7 @@ fn menu_items(menu: Menu) -> &'static [(&'static str, &'static str, Action)] {
         Menu::File => &[
             ("New File", "N", Action::NewFile),
             ("Save", "S", Action::Save),
+            ("Save As...", "Shift+S", Action::SaveAs),
             ("Close Editor", "W", Action::CloseTab),
         ],
         Menu::Edit => &[
@@ -215,6 +219,7 @@ fn shortcut_action(key: &Key, m: Modifiers) -> Option<Action> {
             match (c.to_lowercase().as_str(), m.shift()) {
                 ("n", false) => Some(Action::NewFile),
                 ("s", false) => Some(Action::Save),
+                ("s", true) => Some(Action::SaveAs),
                 ("w", false) => Some(Action::CloseTab),
                 ("b", false) => Some(Action::ToggleSidebar),
                 ("j", false) => Some(Action::TogglePanel),
@@ -269,6 +274,11 @@ struct App {
     // LIMIT: never refreshed while running (no watcher); reopen the folder to pick up new files.
     files: Option<Vec<PathBuf>>,
     search_query: String,
+    replace_text: String,
+    /// Replace All was clicked once; the next click replaces (it rewrites files).
+    replace_armed: bool,
+    /// Save As prompt: the path being typed, and whether overwriting was confirmed.
+    save_as: Option<(String, bool)>,
     search_hits: Vec<SearchHit>,
     search_status: String,
     /// Bumped per query so slower, stale searches are dropped.
@@ -305,6 +315,11 @@ enum Message {
     /// Left press in the text area (position in its coordinates); see `click_area`.
     EditorPress(iced::Point, Modifiers),
     EditorDrag(iced::Point),
+    EditorDoubleClick(iced::Point),
+    ReplaceInput(String),
+    ReplaceAll,
+    SaveAsInput(String),
+    SaveAsSubmit,
     Frame(Instant),
     ShotSaved(String),
     /// No-op whose only effect is a redraw (see `redraw_after`).
@@ -352,6 +367,9 @@ impl App {
             palette: None,
             files: None,
             search_query: String::new(),
+            replace_text: String::new(),
+            replace_armed: false,
+            save_as: None,
             search_hits: Vec::new(),
             search_status: String::new(),
             search_generation: 0,
@@ -423,11 +441,29 @@ impl App {
                 self.run(Command::SelectTo(pos))
             }
             Message::Escape => {
-                if self.palette.take().is_none() {
+                if self.save_as.take().is_none() && self.palette.take().is_none() {
                     self.menu = None;
                 }
                 Task::none()
             }
+            Message::EditorDoubleClick(point) => {
+                let Some(tab) = self.workspace.active() else {
+                    return Task::none();
+                };
+                let pos = editor::offset_at(tab.doc(), point, self.char_width);
+                self.run(Command::SelectWordAt(pos))
+            }
+            Message::ReplaceInput(text) => {
+                self.replace_text = text;
+                self.replace_armed = false;
+                Task::none()
+            }
+            Message::ReplaceAll => self.replace_all(),
+            Message::SaveAsInput(path) => {
+                self.save_as = Some((path, false));
+                Task::none()
+            }
+            Message::SaveAsSubmit => self.submit_save_as(),
             Message::Key(keyboard::Event::KeyPressed {
                 key,
                 modifiers,
@@ -571,10 +607,8 @@ impl App {
                 self.workspace.new_untitled();
                 self.reset_scroll()
             }
-            Action::Save => {
-                self.save();
-                Task::none()
-            }
+            Action::Save => self.save(),
+            Action::SaveAs => self.open_save_as(),
             Action::CloseTab => match self.workspace.active_index() {
                 Some(i) => self.close_tab(i),
                 None => Task::none(),
@@ -670,6 +704,7 @@ impl App {
     fn start_search(&mut self, query: String) -> Task<Message> {
         self.search_generation += 1;
         self.search_query = query.clone();
+        self.replace_armed = false;
         if query.chars().count() < 2 {
             self.search_hits.clear();
             self.search_status.clear();
@@ -733,15 +768,110 @@ impl App {
     }
 
     // LIMIT: saves on the UI thread; move to a Task (ADR-0002).
-    fn save(&mut self) {
+    fn save(&mut self) -> Task<Message> {
         match self.workspace.save_active(&LocalFs) {
             Ok(Some(path)) => self.log(format!("Saved {}", path.display())),
-            Ok(None) if self.workspace.active().is_some() => {
-                self.log("Untitled files can't be saved yet: Save As needs a file dialog".into())
-            }
+            // Untitled: VS Code asks for a path, so do we.
+            Ok(None) if self.workspace.active().is_some() => return self.open_save_as(),
             Ok(None) => {}
             Err(e) => self.log(e.to_string()),
         }
+        Task::none()
+    }
+
+    fn open_save_as(&mut self) -> Task<Message> {
+        let Some(tab) = self.workspace.active() else {
+            return Task::none();
+        };
+        let suggested = tab
+            .path()
+            .map_or_else(|| self.root().join("untitled.txt"), Path::to_path_buf);
+        self.palette = None;
+        self.save_as = Some((suggested.display().to_string(), false));
+        operation::focus(SAVE_AS_INPUT_ID)
+    }
+
+    /// Enter in the Save As prompt. An existing file is only replaced after a
+    /// second Enter on the same path.
+    fn submit_save_as(&mut self) -> Task<Message> {
+        let Some((input, confirmed)) = self.save_as.clone() else {
+            return Task::none();
+        };
+        let path = PathBuf::from(input.trim());
+        if path.as_os_str().is_empty() {
+            return Task::none();
+        }
+        let is_current = self.workspace.active().and_then(|t| t.path()) == Some(path.as_path());
+        if !confirmed && !is_current && LocalFs.read(&path).is_ok() {
+            self.save_as = Some((input, true));
+            self.log(format!(
+                "{} already exists: press Enter again to replace it",
+                path.display()
+            ));
+            return Task::none();
+        }
+        match self.workspace.save_active_as(&LocalFs, &path) {
+            Ok(()) => {
+                self.save_as = None;
+                self.log(format!("Saved {}", path.display()));
+            }
+            Err(e) => self.log(e.to_string()),
+        }
+        Task::none()
+    }
+
+    /// Replace All: first click asks, second click rewrites. Open files change
+    /// in their buffers (one undo step each, unsaved, like VS Code); other files
+    /// are saved atomically.
+    fn replace_all(&mut self) -> Task<Message> {
+        let mut paths: Vec<PathBuf> = self.search_hits.iter().map(|h| h.path.clone()).collect();
+        paths.dedup();
+        if paths.is_empty() || self.search_query.is_empty() {
+            return Task::none();
+        }
+        if !self.replace_armed {
+            self.replace_armed = true;
+            self.search_status = format!(
+                "Replace {} occurrences in {} files with \"{}\"? Click Replace All again.",
+                self.search_hits.len(),
+                paths.len(),
+                self.replace_text
+            );
+            return Task::none();
+        }
+        self.replace_armed = false;
+        let (query, with) = (self.search_query.clone(), self.replace_text.clone());
+        let (mut replaced, mut errors) = (0, Vec::new());
+        for path in &paths {
+            let open = self
+                .workspace
+                .tabs()
+                .iter()
+                .position(|t| t.path() == Some(path.as_path()));
+            let result = match open {
+                Some(i) => {
+                    self.workspace.activate(i);
+                    match self.workspace.active_mut() {
+                        Some(tab) => replace_in_document(tab.doc_mut(), &query, &with)
+                            .map_err(|e| e.to_string()),
+                        None => Ok(0),
+                    }
+                }
+                None => replace_in_file(&LocalFs, path, &query, &with).map_err(|e| e.to_string()),
+            };
+            match result {
+                Ok(n) => replaced += n,
+                Err(e) => errors.push(e),
+            }
+        }
+        self.log(format!(
+            "Replaced {replaced} occurrences in {} files",
+            paths.len() - errors.len()
+        ));
+        for e in errors {
+            self.log(e);
+        }
+        self.start_search(query)
     }
 
     fn reset_scroll(&mut self) -> Task<Message> {
@@ -836,6 +966,42 @@ impl App {
         // stacked full-size fill is repainted under scrolled text each frame.
         let base = container(body.push(self.status_bar()));
 
+        if let Some((path, _)) = &self.save_as {
+            let backdrop = mouse_area(Space::new().width(Length::Fill).height(Length::Fill))
+                .on_press(Message::Escape);
+            let prompt = text_input("Path to save to", path)
+                .id(SAVE_AS_INPUT_ID)
+                .on_input(Message::SaveAsInput)
+                .on_submit(Message::SaveAsSubmit)
+                .padding([4, 8])
+                .size(13)
+                .style(input_style);
+            let card = container(
+                column![
+                    text("Save As (Enter to save, Esc to cancel)")
+                        .size(12)
+                        .color(theme::DESCRIPTION_FG),
+                    prompt
+                ]
+                .spacing(6),
+            )
+            .padding(8)
+            .width(600)
+            .style(|_| container::Style {
+                background: Some(Background::Color(theme::QUICK_INPUT_BG)),
+                border: Border {
+                    color: theme::WIDGET_BORDER,
+                    width: 1.0,
+                    radius: 6.0.into(),
+                },
+                ..Default::default()
+            });
+            let overlay = column![
+                Space::new().height(TITLE_HEIGHT + 4.0),
+                container(card).width(Length::Fill).center_x(Length::Fill)
+            ];
+            return stack![base, backdrop, overlay].into();
+        }
         if let Some(palette) = &self.palette {
             let items = palette.items(self.explorer.root(), &palette_commands());
             let backdrop = mouse_area(Space::new().width(Length::Fill).height(Length::Fill))
@@ -1007,22 +1173,21 @@ impl App {
             .on_input(Message::SearchInput)
             .padding([4, 6])
             .size(13)
-            .style(|_, status| text_input::Style {
-                background: Background::Color(theme::INPUT_BG),
-                border: Border {
-                    color: if matches!(status, text_input::Status::Focused { .. }) {
-                        theme::ACCENT
-                    } else {
-                        theme::INPUT_BORDER
-                    },
-                    width: 1.0,
-                    radius: 2.0.into(),
-                },
-                icon: theme::FG,
-                placeholder: theme::DESCRIPTION_FG,
-                value: theme::FG,
-                selection: theme::SELECTION,
-            });
+            .style(input_style);
+        let replace = text_input("Replace", &self.replace_text)
+            .on_input(Message::ReplaceInput)
+            .on_submit(Message::ReplaceAll)
+            .padding([4, 6])
+            .size(13)
+            .style(input_style);
+        let replace_all = button(icon(glyph::REPLACE_ALL, 16).color(if self.replace_armed {
+            theme::ACCENT
+        } else {
+            theme::FG
+        }))
+        .padding([3, 5])
+        .on_press_maybe((!self.search_hits.is_empty()).then_some(Message::ReplaceAll))
+        .style(|_, status| theme::flat(false, status, theme::FG));
         let mut results = column![];
         let root = self.explorer.root();
         let mut current: Option<&Path> = None;
@@ -1091,7 +1256,16 @@ impl App {
             );
         }
         column![
-            container(input).padding([0, 12]),
+            container(
+                column![
+                    input,
+                    row![replace, replace_all]
+                        .spacing(4)
+                        .align_y(Alignment::Center)
+                ]
+                .spacing(4)
+            )
+            .padding([0, 12]),
             container(
                 text(self.search_status.clone())
                     .size(12)
@@ -1216,9 +1390,12 @@ impl App {
                 self.spans_for(tab).as_deref(),
                 self.top,
                 self.height,
-                Message::Scrolled,
-                Message::EditorPress,
-                Message::EditorDrag,
+                editor::Events {
+                    scroll: Message::Scrolled,
+                    press: Message::EditorPress,
+                    drag: Message::EditorDrag,
+                    double: Message::EditorDoubleClick,
+                },
             ),
             None => {
                 let hint = |label: &'static str, keys: String| {
@@ -1337,6 +1514,26 @@ impl App {
             subs.push(window::frames().map(Message::Frame));
         }
         Subscription::batch(subs)
+    }
+}
+
+/// VS Code input box: dark field, blue border when focused.
+fn input_style(_: &Theme, status: text_input::Status) -> text_input::Style {
+    text_input::Style {
+        background: Background::Color(theme::INPUT_BG),
+        border: Border {
+            color: if matches!(status, text_input::Status::Focused { .. }) {
+                theme::ACCENT
+            } else {
+                theme::INPUT_BORDER
+            },
+            width: 1.0,
+            radius: 2.0.into(),
+        },
+        icon: theme::FG,
+        placeholder: theme::DESCRIPTION_FG,
+        value: theme::FG,
+        selection: theme::SELECTION,
     }
 }
 
@@ -1523,7 +1720,7 @@ mod tests {
         );
         assert_eq!(
             shortcut_action(&ch("s"), Modifiers::COMMAND | Modifiers::SHIFT),
-            None
+            Some(Action::SaveAs)
         );
         assert_eq!(shortcut_action(&ch("s"), Modifiers::empty()), None);
         let tab = Key::Named(Named::Tab);
