@@ -1,5 +1,37 @@
 use crate::{Buffer, DomainError, Result, Selection, Selections, Transaction};
 
+const UTF8_BOM: &[u8] = b"\xEF\xBB\xBF";
+
+/// What "Enter" inserts. Existing line breaks are never rewritten, so files with
+/// mixed endings round-trip byte for byte.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LineEnding {
+    Lf,
+    CrLf,
+}
+
+impl LineEnding {
+    /// Used for files that contain no line break yet.
+    pub const NATIVE: Self = if cfg!(windows) { Self::CrLf } else { Self::Lf };
+
+    /// The first line break decides (VS Code behaviour).
+    pub fn detect(text: &str) -> Option<Self> {
+        let i = text.find('\n')?;
+        Some(if text[..i].ends_with('\r') {
+            Self::CrLf
+        } else {
+            Self::Lf
+        })
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Lf => "\n",
+            Self::CrLf => "\r\n",
+        }
+    }
+}
+
 /// One undoable step (command pattern: `forward` redoes, `inverse` undoes).
 #[derive(Debug, Clone)]
 struct Revision {
@@ -16,6 +48,8 @@ pub struct Document {
     selections: Selections,
     undo: Vec<Revision>,
     redo: Vec<Revision>,
+    line_ending: LineEnding,
+    bom: bool,
 }
 
 impl Document {
@@ -25,7 +59,41 @@ impl Document {
             selections: Selections::single(Selection::cursor(0)),
             undo: Vec::new(),
             redo: Vec::new(),
+            line_ending: LineEnding::detect(text).unwrap_or(LineEnding::NATIVE),
+            bom: false,
         }
+    }
+
+    /// Decode file contents: UTF-8, with or without BOM.
+    // LIMIT: UTF-8 only; UTF-16/legacy encodings are rejected. Add encoding_rs when users hit it.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
+        let (bom, body) = match bytes.strip_prefix(UTF8_BOM) {
+            Some(body) => (true, body),
+            None => (false, bytes),
+        };
+        let text = std::str::from_utf8(body).map_err(|e| DomainError::NotUtf8 {
+            valid_up_to: e.valid_up_to() + if bom { UTF8_BOM.len() } else { 0 },
+        })?;
+        Ok(Self {
+            bom,
+            ..Self::new(text)
+        })
+    }
+
+    /// Encode for saving; restores the BOM if the file had one.
+    // LIMIT: builds the whole file in memory (2x file size peak); stream rope chunks
+    // to the writer if 100 MB+ saves show up in memory benchmarks.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let text = self.buffer.to_string();
+        if self.bom {
+            [UTF8_BOM, text.as_bytes()].concat()
+        } else {
+            text.into_bytes()
+        }
+    }
+
+    pub fn line_ending(&self) -> LineEnding {
+        self.line_ending
     }
 
     pub fn buffer(&self) -> &Buffer {
@@ -137,6 +205,43 @@ mod tests {
         let mut d = Document::new("x");
         d.apply(Transaction::new(vec![]).unwrap()).unwrap();
         assert!(!d.undo().unwrap());
+    }
+
+    #[test]
+    fn line_ending_detection() {
+        assert_eq!(LineEnding::detect("a\r\nb\n"), Some(LineEnding::CrLf));
+        assert_eq!(LineEnding::detect("a\nb\r\n"), Some(LineEnding::Lf));
+        assert_eq!(LineEnding::detect("no break"), None);
+        assert_eq!(Document::new("x").line_ending(), LineEnding::NATIVE);
+        assert_eq!(Document::new("x\r\n").line_ending(), LineEnding::CrLf);
+    }
+
+    #[test]
+    fn bytes_roundtrip_keeps_bom_and_mixed_endings() {
+        for raw in [&b"\xEF\xBB\xBFa\r\nb\nc"[..], b"plain\n", b""] {
+            assert_eq!(Document::from_bytes(raw).unwrap().to_bytes(), raw);
+        }
+        assert_eq!(
+            Document::from_bytes(b"\xEF\xBB\xBFhi")
+                .unwrap()
+                .buffer()
+                .to_string(),
+            "hi"
+        );
+    }
+
+    #[test]
+    fn invalid_utf8_reports_file_offset() {
+        assert_eq!(
+            Document::from_bytes(b"ab\xFF").unwrap_err(),
+            DomainError::NotUtf8 { valid_up_to: 2 }
+        );
+        assert_eq!(
+            Document::from_bytes(b"\xEF\xBB\xBFab\xFF").unwrap_err(),
+            DomainError::NotUtf8 { valid_up_to: 5 }
+        );
+        // UTF-16 LE BOM is not UTF-8.
+        assert!(Document::from_bytes(b"\xFF\xFEa\x00").is_err());
     }
 
     #[test]

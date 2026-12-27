@@ -1,15 +1,20 @@
 //! Oxide use cases. Presentation layers (UI, CLI, tests) drive the editor only
 //! through [`execute`]; they never build transactions themselves.
 
+mod files;
+
 use std::ops::Range;
 
+pub use files::{FileError, FileSystem, open, save};
 use oxide_domain::{Buffer, Edit, Result, Transaction};
-pub use oxide_domain::{Document, DomainError, Selection, Selections};
+pub use oxide_domain::{Document, DomainError, LineEnding, Selection, Selections};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
     /// Replace every selection with the text (typing / paste).
     InsertText(String),
+    /// Enter: inserts the document's line ending.
+    InsertNewline,
     /// Backspace.
     DeleteBackward,
     /// Delete key.
@@ -37,6 +42,9 @@ pub fn execute(doc: &mut Document, cmd: Command) -> Result<()> {
                 .map(|s| Edit::replace(s.range(), text.as_str()))
                 .collect();
             doc.apply(Transaction::new(edits)?)
+        }
+        Command::InsertNewline => {
+            execute(doc, Command::InsertText(doc.line_ending().as_str().into()))
         }
         Command::DeleteBackward => delete(doc, |b, s| b.prev_boundary(s.head)..s.head),
         Command::DeleteForward => delete(doc, |b, s| s.head..b.next_boundary(s.head)),
@@ -231,6 +239,13 @@ mod tests {
         run(&mut d, [Command::Redo, Command::Redo, Command::Redo]); // extra redo is a no-op
         assert_eq!(d.buffer().to_string(), "fn main() {\n    todo}");
         assert_eq!(heads(&d), [20]);
+    }
+
+    #[test]
+    fn newline_follows_document_line_ending() {
+        let mut d = doc_with_cursors("a\r\nb", &[4]);
+        run(&mut d, [Command::InsertNewline]);
+        assert_eq!(d.buffer().to_string(), "a\r\nb\r\n");
     }
 
     #[test]

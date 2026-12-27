@@ -20,7 +20,8 @@ Legenda: ✅ selesai · ⏳ berikutnya · ☐ belum
 - ☐ Navigasi baris/kolom (up/down dengan kolom "sticky"), word movement, select all/line
 - ☐ Grapheme cluster (`unicode-segmentation`) menggantikan langkah per-char
 - ☐ Undo grouping (ketikan berurutan dalam satu revisi)
-- ☐ Port `FileSystem` di application + adapter `oxide-fs` (async, tokio): buka/simpan, deteksi encoding & line ending, save atomik (temp + rename)
+- ✅ Port `FileSystem` di application + adapter `oxide-fs` (sinkron, dijalankan di luar UI thread; lihat ADR-0002): buka/simpan UTF-8 ± BOM, deteksi line ending + `InsertNewline`, save atomik (temp + fsync + rename, symlink diikuti, permission dipertahankan, file read-only ditolak), CLI `save`
+- ☐ Encoding non-UTF-8 (UTF-16, legacy) via `encoding_rs`: saat ini ditolak dengan error, bukan dirusak
 - ☐ Project tree: scan direktori lazy, `.gitignore` (crate `ignore`), file watcher (`notify`)
 - ☐ Benchmark criterion: edit di file 100 MB, 10k cursor
 

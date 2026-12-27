@@ -4,7 +4,7 @@
 use std::path::PathBuf;
 use std::process::{Command, Output};
 
-fn temp_file(name: &str, contents: &str) -> PathBuf {
+fn temp_file(name: &str, contents: impl AsRef<[u8]>) -> PathBuf {
     let path = std::env::temp_dir().join(format!("oxide-cli-{}-{name}", std::process::id()));
     std::fs::write(&path, contents).unwrap();
     path
@@ -29,6 +29,29 @@ fn edits_crlf_file_and_prints_result() {
     );
     // Backspace removed the whole "\r\n", not just "\n".
     assert_eq!(String::from_utf8(out.stdout).unwrap(), "one +two\r\n");
+}
+
+#[test]
+fn save_keeps_bom_and_crlf_byte_exact() {
+    let file = temp_file("save.txt", b"\xEF\xBB\xBFa\r\nb");
+    let script = temp_file("save.oxs", "goto 4\nnewline\ninsert c\nsave\n");
+    let out = oxide(&[&file, &script]);
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(std::fs::read(&file).unwrap(), b"\xEF\xBB\xBFa\r\nb\r\nc");
+}
+
+#[test]
+fn non_utf8_file_is_refused_not_mangled() {
+    let file = temp_file("latin1.txt", b"caf\xE9");
+    let script = temp_file("latin1.oxs", "save\n");
+    let out = oxide(&[&file, &script]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("not valid UTF-8 (invalid byte at 3)"));
+    assert_eq!(std::fs::read(&file).unwrap(), b"caf\xE9");
 }
 
 #[test]

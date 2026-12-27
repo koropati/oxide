@@ -7,6 +7,7 @@ name = "oxide-application"
 version = "0.1.0"
 dependencies = [
  "oxide-domain",
+ "thiserror",
 ]
 
 [[package]]
@@ -14,6 +15,7 @@ name = "oxide-cli"
 version = "0.1.0"
 dependencies = [
  "oxide-application",
+ "oxide-fs",
 ]
 
 [[package]]
@@ -22,6 +24,13 @@ version = "0.1.0"
 dependencies = [
  "ropey",
  "thiserror",
+]
+
+[[package]]
+name = "oxide-fs"
+version = "0.1.0"
+dependencies = [
+ "oxide-application",
 ]
 
 [[package]]

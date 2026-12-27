@@ -16,8 +16,9 @@ Clean Architecture, enforced by the crate graph:
 | Crate | Layer | Depends on |
 |---|---|---|
 | `oxide-domain` | Entities: rope buffer, transactions, multi-cursor selections, undo/redo | `ropey`, `thiserror` only |
-| `oxide-application` | Use cases: `Command` + `execute()` | `oxide-domain` |
-| `oxide-cli` | Presentation: headless runner | `oxide-application` |
+| `oxide-application` | Use cases: `Command` + `execute()`, `open`/`save`, `FileSystem` port | `oxide-domain`, `thiserror` |
+| `oxide-fs` | Infrastructure: local disk adapter with atomic saves | `oxide-application` |
+| `oxide-cli` | Presentation: headless runner | `oxide-application`, `oxide-fs` |
 
 Infrastructure adapters (filesystem, LSP, DAP, extensions, AI providers) implement
 ports defined in the application layer. Decisions are recorded in [docs/adr](docs/adr).
@@ -34,18 +35,22 @@ cargo clippy --workspace --all-targets -- -D warnings
 ## Headless runner
 
 ```sh
-cargo run -p oxide-cli -- <input-file> <script-file>
+cargo run -p oxide-cli -- <file> <script-file>
 ```
 
-The script holds one command per line (`insert <text>`, `backspace`, `delete`, `left`, `right`,
-`select-left`, `select-right`, `goto <offset>`, `cursor <offset>`, `undo`, `redo`).
+The edited text is printed to stdout; the file changes only if the script says `save`.
+The script holds one command per line (`insert <text>`, `newline`, `backspace`, `delete`, `left`,
+`right`, `select-left`, `select-right`, `goto <offset>`, `cursor <offset>`, `undo`, `redo`, `save`).
 Run `oxide-cli` without arguments for the full syntax. For example, this adds `;` at two places at once:
 
 ```
 goto 25
 cursor 39
 insert ;
+save
 ```
+
+Saves are atomic and keep the file's BOM and line endings byte for byte.
 
 ## License
 

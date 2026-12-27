@@ -1,30 +1,32 @@
-//! Headless runner: `oxide-cli <input-file> <script-file>` prints the edited text to stdout.
-//! Drives the editor exclusively through `oxide_application::execute`, like the UI will.
+//! Headless runner: `oxide-cli <file> <script-file>` opens the file, applies the script,
+//! and prints the edited text to stdout. Drives the editor only through
+//! `oxide_application` use cases, like the UI will.
 
+use std::path::Path;
 use std::process::ExitCode;
 
-use oxide_application::{Command, Document, execute};
+use oxide_application::{Command, Document, execute, open, save};
+use oxide_fs::LocalFs;
 
-const USAGE: &str = "usage: oxide-cli <input-file> <script-file>
+const USAGE: &str = "usage: oxide-cli <file> <script-file>
 
 Script: one command per line; blank lines and lines starting with '#' are ignored.
   insert <text>     type text at every cursor (escapes: \\n \\r \\t \\\\)
+  newline           insert the file's own line ending (Enter)
   backspace | delete
   left | right | select-left | select-right
   goto <offset>     single cursor at char offset
   cursor <offset>   add a cursor at char offset
-  undo | redo";
+  undo | redo
+  save              write the file back (atomic; keeps BOM and line endings)";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let [input, script] = args.as_slice() else {
+    let [file, script] = args.as_slice() else {
         eprintln!("{USAGE}");
         return ExitCode::from(2);
     };
-    // LIMIT: direct std::fs at the composition root; move behind the application
-    // `FileSystem` port when it lands (Fase 1).
-    let read = |path: &String| std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"));
-    match read(input).and_then(|text| run(&text, &read(script)?)) {
+    match open_run_print(Path::new(file), Path::new(script)) {
         Ok(out) => {
             print!("{out}");
             ExitCode::SUCCESS
@@ -36,28 +38,53 @@ fn main() -> ExitCode {
     }
 }
 
-fn run(text: &str, script: &str) -> Result<String, String> {
-    let mut doc = Document::new(text);
+fn open_run_print(file: &Path, script: &Path) -> Result<String, String> {
+    // The script is the CLI's own input (like keystrokes), not a document, so no port.
+    let script =
+        std::fs::read_to_string(script).map_err(|e| format!("{}: {e}", script.display()))?;
+    let mut doc = open(&LocalFs, file).map_err(|e| e.to_string())?;
+    run(&mut doc, &script, &mut |d| {
+        save(&LocalFs, file, d).map_err(|e| e.to_string())
+    })?;
+    Ok(doc.buffer().to_string())
+}
+
+enum Step {
+    Edit(Command),
+    Save,
+}
+
+fn run(
+    doc: &mut Document,
+    script: &str,
+    save: &mut dyn FnMut(&Document) -> Result<(), String>,
+) -> Result<(), String> {
     for (i, line) in script.lines().enumerate() {
         let line = line.trim_start();
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
         let at = |e: String| format!("line {}: {e}", i + 1);
-        let cmd = parse(line).map_err(at)?;
-        execute(&mut doc, cmd).map_err(|e| at(e.to_string()))?;
+        match parse(line).map_err(at)? {
+            Step::Edit(cmd) => execute(doc, cmd).map_err(|e| at(e.to_string()))?,
+            Step::Save => save(doc).map_err(at)?,
+        }
     }
-    Ok(doc.buffer().to_string())
+    Ok(())
 }
 
-fn parse(line: &str) -> Result<Command, String> {
+fn parse(line: &str) -> Result<Step, String> {
     let (name, arg) = line.split_once(' ').unwrap_or((line, ""));
     let offset = || {
         arg.trim()
             .parse::<usize>()
             .map_err(|_| format!("`{name}` needs a char offset, got `{arg}`"))
     };
-    Ok(match name {
+    if name == "save" {
+        return Ok(Step::Save);
+    }
+    Ok(Step::Edit(match name {
+        "newline" => Command::InsertNewline,
         "insert" => Command::InsertText(unescape(arg)?),
         "backspace" => Command::DeleteBackward,
         "delete" => Command::DeleteForward,
@@ -70,7 +97,7 @@ fn parse(line: &str) -> Result<Command, String> {
         "undo" => Command::Undo,
         "redo" => Command::Redo,
         _ => return Err(format!("unknown command `{name}`")),
-    })
+    }))
 }
 
 fn unescape(s: &str) -> Result<String, String> {
@@ -96,6 +123,27 @@ fn unescape(s: &str) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn run(text: &str, script: &str) -> Result<String, String> {
+        let mut doc = Document::new(text);
+        super::run(&mut doc, script, &mut |_| Ok(()))?;
+        Ok(doc.buffer().to_string())
+    }
+
+    #[test]
+    fn save_sees_document_state_at_that_line() {
+        let mut doc = Document::new("");
+        let mut saved = Vec::new();
+        super::run(&mut doc, "insert a\nsave\ninsert b\nsave", &mut |d| {
+            saved.push(d.buffer().to_string());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(saved, ["a", "ab"]);
+
+        let err = super::run(&mut doc, "\nsave", &mut |_| Err("disk full".into())).unwrap_err();
+        assert_eq!(err, "line 2: disk full");
+    }
 
     #[test]
     fn script_drives_editor() {
