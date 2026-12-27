@@ -37,6 +37,33 @@ Bangun "hello editor" (satu file 10k baris, scroll, ketik) di gpui, dan bila per
 
 Inisialisasi driver GPU sendiri bisa memakan puluhan MB. Bila target 80 MB tidak tercapai oleh framework mana pun, target direvisi di ADR ini berdasarkan angka ukur, bukan diasumsikan.
 
+## Hasil spike (Fase 2)
+
+Spike: `crates/oxide-ui` (binary `oxide`): satu file, baris tervirtualisasi (`uniform_list`), multi-cursor, ketik, undo/redo, simpan, semuanya lewat `oxide_application`. Diukur dengan `scripts/measure_ui.py` (build release, file 10k baris, idle 10–15 s).
+
+### Linux lokal (i7-13650HX, Intel UHD + NVIDIA RTX 4060, Wayland)
+
+| Konfigurasi driver | Frame pertama | RSS idle | CPU idle |
+|---|---|---|---|
+| Default (Intel + NVIDIA terpasang) | 135–153 ms | 148–150 MiB | 0,00% |
+| Hanya driver Intel (`VK_DRIVER_FILES`, `__EGL_VENDOR_LIBRARY_FILENAMES`) | 121–168 ms | 79 MiB | 0,00% |
+
+- Run pertama setelah build atau ganti driver: 2–4 s (cache shader/pipeline driver dingin); berikutnya ~150 ms.
+- Memori anonim milik proses hanya ~30 MiB. Sisanya pustaka driver yang di-map dari disk: driver NVIDIA ~62 MiB, LLVM (Mesa) 25 MiB, Mesa gallium 9 MiB.
+- Penyebab: renderer wgpu di gpui membuat instance dengan backend Vulkan **dan** GL lalu mengenumerasi semua adapter, sehingga semua driver Vulkan dan semua vendor EGL dimuat. Tidak bisa diubah tanpa fork gpui. Laptop hybrid adalah kasus terburuk; di mesin satu GPU target 80 MiB tercapai tipis.
+- Binary release 11,5 MB; crate UI menarik 577 dependensi.
+
+### Jebakan yang ditemukan (tidak terdokumentasi di README gpui 0.3.0)
+
+- Fitur `wayland`/`x11` di `gpui_platform` bukan default. Tanpanya Linux tidak membuka jendela sama sekali, tanpa error.
+- Fitur `font-kit` bukan default. Tanpanya macOS tidak merender teks (hanya `log::warn`, tidak terlihat tanpa logger).
+- Text system Linux (cosmic-text) mencocokkan nama family persis; tidak ada alias `monospace`. Spike memilih font monospace pertama yang terpasang.
+- gpui tidak menjanjikan MSRV, jadi `oxide-ui` dikecualikan dari job MSRV 1.88 (crate inti tetap 1.88).
+
+### macOS dan Windows
+
+Diukur oleh workflow `ui-metrics` di runner CI (tanpa GPU fisik: Windows memakai adapter D3D11 software, macOS GPU tervirtualisasi, Linux lavapipe). Hasil dicatat di sini setelah run pertama.
+
 ## Konsekuensi
 
 - gpui menarik banyak dependensi transitif (taffy, resvg, image, accesskit, icu_segmenter); dampaknya ke ukuran binary dan startup diukur di spike.

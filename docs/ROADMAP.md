@@ -31,7 +31,7 @@ Legenda: ✅ selesai · ⏳ berikutnya · ☐ belum
 
 ## Fase 2 — UI lintas platform
 
-- ☐ Spike framework sesuai ADR-0001: ukur startup dan RAM idle di 3 OS, lalu finalkan ADR
+- ⏳ Spike framework sesuai ADR-0001: `oxide-ui` (gpui) sudah jalan dan diukur di Linux; pengukuran macOS/Windows lewat workflow `ui-metrics`, lalu finalkan ADR
 - ☐ `oxide-ui`: window, editor view tervirtualisasi, cursor & selection, scroll, IME, clipboard
 - ☐ Tab bar, status bar, command palette, file tree panel (+ file watcher `notify`, debounce, rename-atomik)
 - ☐ Syntax highlighting `tree-sitter` (incremental parse, grammar di-load lazy)

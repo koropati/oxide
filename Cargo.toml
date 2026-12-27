@@ -15,6 +15,11 @@ oxide-fs = { path = "crates/oxide-fs" }
 # cr_lines only: LSP counts exactly \n, \r\n, \r as line breaks (not FF/VT/NEL/U+2028).
 # Disabling defaults also drops simd, so it is re-enabled explicitly.
 criterion = { version = "0.8.2", default-features = false, features = ["cargo_bench_support"] }
+# gpui is pre-1.0 with breaking releases: pinned exactly (ADR-0001).
+gpui = "=0.3.0"
+# Not defaults, and silently required: without wayland/x11 Linux opens no window,
+# without font-kit macOS renders no text (gpui_platform 0.3.0).
+gpui_platform = { version = "=0.3.0", features = ["wayland", "x11", "font-kit"] }
 ignore = "0.4.35"
 ropey = { version = "1.6.1", default-features = false, features = ["cr_lines", "simd"] }
 thiserror = "2.0.24"

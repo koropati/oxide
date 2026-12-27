@@ -1,0 +1,52 @@
+name: UI metrics
+
+# Runs the editor on each OS and records first frame, idle memory and idle CPU
+# (ADR-0001 gate). CI runners have no real GPU: Linux renders with Mesa lavapipe
+# (software Vulkan) under Xvfb, Windows uses its D3D11 software adapter, macOS a
+# virtualized GPU. Treat the numbers as relative, not as user-machine figures.
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - crates/oxide-ui/**
+      - scripts/measure_ui.py
+      - .github/workflows/ui-metrics.yml
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  measure:
+    name: measure (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev libxcb-xkb-dev \
+            xvfb mesa-vulkan-drivers fonts-dejavu-core
+      - run: cargo build --release --locked -p oxide-ui
+      # A non-system Python: Ubuntu's and Homebrew's refuse pip installs (PEP 668).
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+      - run: python -m pip install psutil
+      - name: Sample file (10k lines)
+        shell: bash
+        run: for i in $(seq 0 9999); do echo "    let value_$i = compute(\"héllo\", $i); // line $i"; done > sample.rs
+      - name: Measure
+        shell: bash
+        run: |
+          bin=target/release/oxide
+          [[ "$RUNNER_OS" == Windows ]] && bin=target/release/oxide.exe
+          run=(python scripts/measure_ui.py "$bin" sample.rs --idle 15 --runs 3)
+          # Force X11 under Xvfb; there is no Wayland compositor on the runner.
+          [[ "$RUNNER_OS" == Linux ]] && run=(env -u WAYLAND_DISPLAY xvfb-run -a -s "-screen 0 1280x800x24" "${run[@]}")
+          { echo "### ${{ matrix.os }}"; "${run[@]}"; } | tee -a "$GITHUB_STEP_SUMMARY"
