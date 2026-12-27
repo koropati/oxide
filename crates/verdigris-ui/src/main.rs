@@ -19,7 +19,7 @@ use iced::keyboard::{self, Key, Modifiers, key::Named};
 use iced::widget::operation::{self, AbsoluteOffset};
 use iced::widget::scrollable::Viewport;
 use iced::widget::{Space, button, column, container, mouse_area, row, scrollable, stack, text};
-use iced::{Border, Color, Element, Length, Size, Subscription, Task, Theme, window};
+use iced::{Border, Color, Element, Length, Settings, Size, Subscription, Task, Theme, window};
 use verdigris_application::{
     Close, Command, LineCol, LineEnding, Workspace, copy_text, cut, execute,
 };
@@ -813,6 +813,12 @@ fn main() -> iced::Result {
         App::view,
     )
     .title("Verdigris")
+    // Wayland app_id / X11 WM_CLASS: lets desktops match the window to
+    // verdigris.desktop (icon, taskbar grouping). iced leaves it unset otherwise.
+    .settings(Settings {
+        id: Some("verdigris".into()),
+        ..Settings::default()
+    })
     .subscription(App::subscription)
     .theme(Theme::Dark)
     .window(window)
