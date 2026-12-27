@@ -16,7 +16,9 @@ use iced::widget::scrollable::Viewport;
 use iced::widget::text::{LineHeight, Wrapping};
 use iced::widget::{Space, column, container, row, scrollable, text};
 use iced::{Background, Color, Element, Font, Length, Size, Subscription, Task, Theme, window};
-use oxide_application::{Command, Document, LineCol, LineEnding, Motion, execute, open, save};
+use oxide_application::{
+    Command, Document, LineCol, LineEnding, Motion, copy_text, cut, execute, open, save,
+};
 use oxide_fs::LocalFs;
 
 const LINE_HEIGHT: f32 = 20.0;
@@ -83,6 +85,8 @@ enum Message {
     ShotSaved(String),
     /// No-op whose only effect is a redraw (see `scroll`).
     Redraw,
+    /// Clipboard contents for a paste (`None`: empty or not text).
+    Paste(Option<String>),
 }
 
 impl Editor {
@@ -167,17 +171,47 @@ impl Editor {
                 text,
                 ..
             }) => {
+                if let Some(task) = self.clipboard_key(&key, modifiers) {
+                    return task;
+                }
                 let Some(cmd) = self.command_for(&key, modifiers, text.as_deref()) else {
                     return Task::none();
                 };
-                match execute(&mut self.doc, cmd) {
-                    Ok(()) => self.message.clear(),
-                    Err(e) => self.message = e.to_string(),
-                }
-                self.scroll_to_cursor()
+                self.run(cmd)
             }
             Message::Key(_) => Task::none(),
+            Message::Paste(Some(text)) => self.run(Command::InsertText(text)),
+            Message::Paste(None) => Task::none(),
         }
+    }
+
+    fn run(&mut self, cmd: Command) -> Task<Message> {
+        match execute(&mut self.doc, cmd) {
+            Ok(()) => self.message.clear(),
+            Err(e) => self.message = e.to_string(),
+        }
+        self.scroll_to_cursor()
+    }
+
+    /// Cmd/Ctrl+C, X, V. Clipboard access is asynchronous in iced, so these
+    /// return tasks instead of commands.
+    fn clipboard_key(&mut self, key: &Key, m: keyboard::Modifiers) -> Option<Task<Message>> {
+        let Key::Character(c) = key else { return None };
+        if !m.command() || m.shift() || m.alt() {
+            return None;
+        }
+        Some(match c.as_str() {
+            "c" => iced::clipboard::write(copy_text(&self.doc)),
+            "x" => match cut(&mut self.doc) {
+                Ok(text) => Task::batch([iced::clipboard::write(text), self.scroll_to_cursor()]),
+                Err(e) => {
+                    self.message = e.to_string();
+                    Task::none()
+                }
+            },
+            "v" => iced::clipboard::read().map(Message::Paste),
+            _ => return None,
+        })
     }
 
     fn command_for(
