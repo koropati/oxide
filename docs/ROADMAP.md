@@ -24,9 +24,10 @@ Legenda: ✅ selesai · ⏳ berikutnya · ☐ belum
 - ☐ Encoding non-UTF-8 (UTF-16, legacy) via `encoding_rs`: saat ini ditolak dengan error, bukan dirusak
 - ✅ Project tree: `list_dir` lazy satu level per folder, urut folder dulu lalu nama (case-insensitive); entri gitignore (`.gitignore`, `.ignore`, `.git/info/exclude`, global excludes via crate `ignore`) tetap tampil dengan tanda `ignored` seperti VS Code; `.git`/`.svn`/`.hg`/`.jj`/`.DS_Store`/`Thumbs.db` disembunyikan (default `files.exclude` VS Code); CLI `tree <dir> [depth]`
 - ☐ File watcher (`notify`): dipindah ke Fase 2, karena konsumen pertamanya adalah panel file tree di UI
-- ☐ Benchmark criterion: edit di file 100 MB, 10k cursor
+- ✅ Benchmark criterion: buka/simpan/edit file 100 MB, 10k cursor, plus puncak RSS CLI ([hasil](benchmarks/fase-1.md)); menemukan dan memperbaiki pemetaan cursor O(n²) (140 ms → 2,6 ms untuk 10k cursor)
+- ☐ Streaming baca/tulis untuk file sangat besar (puncak memori saat ini ~2× ukuran file)
 
-**Keluar bila**: buka/edit/simpan file 100 MB lewat CLI tanpa memblok; benchmark tercatat.
+**Keluar bila**: buka/edit/simpan file 100 MB lewat CLI tanpa memblok; benchmark tercatat. ✅ Tercapai (0,27 s total), lihat [benchmarks/fase-1.md](benchmarks/fase-1.md).
 
 ## Fase 2 — UI lintas platform
 
