@@ -32,10 +32,13 @@ use iced::{
 use verdigris_application::FileSystem as _;
 use verdigris_application::VersionControl as _;
 use verdigris_application::{
-    Close, Command, Highlighted, LineCol, LineEnding, MAX_FILES, SearchHit, Workspace, copy_text,
-    cut, execute, highlight_window, replace_in_document, replace_in_file, search, workspace_files,
+    Close, Command, Highlighted, LineChange, LineCol, LineEnding, MAX_FILES, SearchHit, Workspace,
+    copy_text, cut, execute, highlight_window, quick_diff, replace_in_document, replace_in_file,
+    search, workspace_files,
 };
-use verdigris_application::{Commit, RepoStatus, commit_staged};
+use verdigris_application::{
+    Commit, DiffLine, DiffLineKind, RepoStatus, Revision, commit_staged, unified_diff,
+};
 use verdigris_fs::LocalFs;
 use verdigris_git::GitCli;
 use verdigris_syntax::TreeSitter;
@@ -291,6 +294,15 @@ struct App {
     /// (so --screenshot shows decorations and history).
     git_checked: bool,
     timeline_loading: bool,
+    /// Bumped by every git status read; staged copies older than this get reloaded.
+    git_gen: u64,
+    /// Staged copy per file (for the gutter quick diff), tagged with `git_gen`.
+    originals: std::collections::HashMap<PathBuf, (u64, Option<String>)>,
+    original_loading: Option<(PathBuf, u64)>,
+    /// Inline diff shown in place of the editor (Source Control → click a file).
+    diff: Option<DiffView>,
+    /// Quick diff per file, valid for one (document version, `git_gen`).
+    diffs: std::cell::RefCell<std::collections::HashMap<PathBuf, QuickDiff>>,
     replace_text: String,
     /// Replace All was clicked once; the next click replaces (it rewrites files).
     replace_armed: bool,
@@ -347,6 +359,11 @@ enum Message {
     CommitSubmit,
     Committed(Result<String, String>),
     TimelineLoaded(PathBuf, Result<Vec<Commit>, String>),
+    OriginalLoaded(PathBuf, u64, Result<Option<String>, String>),
+    /// Show a changed file's diff: staged (HEAD ↔ index) or not (index ↔ working copy).
+    OpenChanges(PathBuf, bool),
+    ChangesLoaded(DiffView),
+    CloseDiff,
     /// Print a line to the Output panel and show it.
     ShowInOutput(String),
     Frame(Instant),
@@ -409,6 +426,11 @@ impl App {
             timeline: Vec::new(),
             git_checked: false,
             timeline_loading: false,
+            git_gen: 0,
+            originals: Default::default(),
+            original_loading: None,
+            diff: None,
+            diffs: Default::default(),
             replace_text: String::new(),
             replace_armed: false,
             save_as: None,
@@ -451,9 +473,10 @@ impl App {
     fn update(&mut self, message: Message) -> Task<Message> {
         let task = self.update_inner(message);
         let timeline = self.sync_timeline();
+        let original = self.sync_original();
         // Frames stop once the window is idle, so a pending shot is checked after every update.
         let shot = self.screenshot().unwrap_or_else(Task::none);
-        Task::batch([task, timeline, shot])
+        Task::batch([task, timeline, original, shot])
     }
 
     fn update_inner(&mut self, message: Message) -> Task<Message> {
@@ -492,8 +515,11 @@ impl App {
                 self.run(Command::SelectTo(pos))
             }
             Message::Escape => {
-                if self.save_as.take().is_none() && self.palette.take().is_none() {
-                    self.menu = None;
+                if self.save_as.take().is_none()
+                    && self.palette.take().is_none()
+                    && self.menu.take().is_none()
+                {
+                    self.diff = None;
                 }
                 Task::none()
             }
@@ -519,7 +545,10 @@ impl App {
             Message::GitStatus(result) => {
                 self.git_checked = true;
                 match result {
-                    Ok(repo) => self.repo = repo,
+                    Ok(repo) => {
+                        self.repo = repo;
+                        self.git_gen += 1;
+                    }
                     Err(e) => self.log(format!("git: {e}")),
                 }
                 Task::none()
@@ -565,6 +594,41 @@ impl App {
                     // Untracked or new files have no history; that's not worth an error.
                     self.timeline = result.unwrap_or_default();
                 }
+                Task::none()
+            }
+            Message::OriginalLoaded(path, generation, result) => {
+                if self.original_loading.as_ref() == Some(&(path.clone(), generation)) {
+                    self.original_loading = None;
+                }
+                let original = result.unwrap_or_else(|e| {
+                    self.log(format!("git: {e}"));
+                    None
+                });
+                self.originals.insert(path, (generation, original));
+                Task::none()
+            }
+            Message::OpenChanges(path, staged) => {
+                // An open document's unsaved text is what the user sees, so diff that.
+                let open = (!staged)
+                    .then(|| {
+                        self.workspace
+                            .tabs()
+                            .iter()
+                            .find(|t| t.path() == Some(path.as_path()))
+                    })
+                    .flatten()
+                    .map(|t| t.doc().buffer().to_string());
+                Task::perform(load_diff(path, staged, open), Message::ChangesLoaded)
+            }
+            Message::ChangesLoaded(view) => {
+                if let Some(e) = &view.error {
+                    self.log(format!("git: {e}"));
+                }
+                self.diff = Some(view);
+                Task::none()
+            }
+            Message::CloseDiff => {
+                self.diff = None;
                 Task::none()
             }
             Message::ShowInOutput(line) => {
@@ -630,6 +694,7 @@ impl App {
                 Task::none()
             }
             Message::ActivateTab(i) => {
+                self.diff = None;
                 self.workspace.activate(i);
                 self.reset_scroll()
             }
@@ -821,6 +886,41 @@ impl App {
         )
     }
 
+    /// Load the active file's staged copy when it is missing or older than the
+    /// last git status; the old one keeps the markers up meanwhile.
+    fn sync_original(&mut self) -> Task<Message> {
+        if self.repo.is_none() {
+            return Task::none();
+        }
+        let Some(path) = self
+            .workspace
+            .active()
+            .and_then(|t| t.path())
+            .map(Path::to_path_buf)
+        else {
+            return Task::none();
+        };
+        let generation = self.git_gen;
+        let fresh = self
+            .originals
+            .get(&path)
+            .is_some_and(|(g, _)| *g == generation);
+        let key = (path, generation);
+        if fresh || self.original_loading.as_ref() == Some(&key) {
+            return Task::none();
+        }
+        self.original_loading = Some(key.clone());
+        Task::perform(
+            async move {
+                let result = GitCli
+                    .original(&key.0, Revision::Index)
+                    .map_err(|e| e.to_string());
+                (key, result)
+            },
+            |((path, generation), result)| Message::OriginalLoaded(path, generation, result),
+        )
+    }
+
     fn show_view(&mut self, view: View) -> Task<Message> {
         // Clicking the active view's icon hides the sidebar, as in VS Code.
         if self.sidebar && self.view == view && self.menu.is_none() {
@@ -878,6 +978,7 @@ impl App {
     }
 
     fn open(&mut self, path: &Path) -> Task<Message> {
+        self.diff = None;
         if let Err(e) = self.workspace.open(&LocalFs, path) {
             self.log(e.to_string());
         }
@@ -885,6 +986,8 @@ impl App {
     }
 
     fn run(&mut self, cmd: Command) -> Task<Message> {
+        // Edits go to the hidden editor, so show it.
+        self.diff = None;
         let Some(tab) = self.workspace.active_mut() else {
             return Task::none();
         };
@@ -1075,6 +1178,7 @@ impl App {
             !self.shot_requested
                 && self.git_checked
                 && !self.timeline_loading
+                && self.original_loading.is_none()
                 && self.first_frame_seen
         })?;
         self.shot_requested = true;
@@ -1471,8 +1575,13 @@ impl App {
                         button(label)
                             .width(Length::Fill)
                             .padding([2, 4])
-                            .on_press(Message::OpenFile(path.to_path_buf()))
+                            .on_press(Message::OpenChanges(path.to_path_buf(), staged))
                             .style(|_, status| theme::flat(false, status, theme::FG)),
+                        icon_button(
+                            glyph::GO_TO_FILE,
+                            false,
+                            Message::OpenFile(path.to_path_buf())
+                        ),
                         icon_button(glyph, false, toggle),
                     ]
                     .padding([0, 12])
@@ -1784,11 +1893,35 @@ impl App {
         Some(hl)
     }
 
+    /// Gutter markers for the tab, recomputed when its text or the staged copy changed.
+    fn changes_for(&self, tab: &verdigris_application::Tab) -> std::rc::Rc<Vec<LineChange>> {
+        let Some((path, (generation, Some(original)))) =
+            tab.path().and_then(|p| Some((p, self.originals.get(p)?)))
+        else {
+            return Default::default();
+        };
+        let version = tab.doc().version();
+        let mut cache = self.diffs.borrow_mut();
+        if let Some((v, g, changes)) = cache.get(path)
+            && (*v, *g) == (version, *generation)
+        {
+            return changes.clone();
+        }
+        let changes = std::rc::Rc::new(quick_diff(tab.doc(), original));
+        cache.insert(path.to_path_buf(), (version, *generation, changes.clone()));
+        changes
+    }
+
     fn editor_area(&self) -> Element<'_, Message> {
+        if let Some(diff) = &self.diff {
+            return diff_view(diff);
+        }
         match self.workspace.active() {
             Some(tab) => editor::view(
                 tab.doc(),
                 self.spans_for(tab).as_deref(),
+                &self.changes_for(tab),
+                self.char_width,
                 self.top,
                 self.height,
                 editor::Events {
@@ -1988,6 +2121,151 @@ fn menu_dropdown(menu: Menu) -> Element<'static, Message> {
             ..Default::default()
         })
         .into()
+}
+
+/// Gutter markers with the (document version, `git_gen`) they were computed for.
+type QuickDiff = (u64, u64, std::rc::Rc<Vec<LineChange>>);
+
+#[derive(Debug, Clone)]
+struct DiffView {
+    path: PathBuf,
+    staged: bool,
+    hunks: Vec<Vec<DiffLine>>,
+    error: Option<String>,
+}
+
+/// Unchanged lines shown around each change, as in `git diff`.
+const DIFF_CONTEXT: usize = 3;
+/// Rows the diff view builds; the rest is summarized.
+// LIMIT: not virtualized like the editor; virtualize if huge diffs need to be read here.
+const DIFF_MAX_ROWS: usize = 3000;
+
+/// Texts for a diff, read in the background. `open` is the editor's text for the
+/// working copy when the file is open; otherwise it is read from disk.
+async fn load_diff(path: PathBuf, staged: bool, open: Option<String>) -> DiffView {
+    let texts = (|| -> Result<(String, String), String> {
+        let stored = |rev| {
+            GitCli
+                .original(&path, rev)
+                .map(Option::unwrap_or_default)
+                .map_err(|e| e.to_string())
+        };
+        if staged {
+            return Ok((stored(Revision::Head)?, stored(Revision::Index)?));
+        }
+        let working = match open {
+            Some(text) => text,
+            // Deleted from disk: everything was removed.
+            None if !path.exists() => String::new(),
+            None => verdigris_application::open(&LocalFs, &path)
+                .map_err(|e| e.to_string())?
+                .buffer()
+                .to_string(),
+        };
+        Ok((stored(Revision::Index)?, working))
+    })();
+    let (hunks, error) = match texts {
+        Ok((old, new)) => (unified_diff(&old, &new, DIFF_CONTEXT), None),
+        Err(e) => (Vec::new(), Some(e)),
+    };
+    DiffView {
+        path,
+        staged,
+        hunks,
+        error,
+    }
+}
+
+/// VS Code's inline diff: removed lines on red, added on green, both line numbers.
+// LIMIT: no syntax colors or word-level highlights inside changed lines.
+fn diff_view(diff: &DiffView) -> Element<'_, Message> {
+    let name = diff
+        .path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let side = if diff.staged { "Index" } else { "Working Tree" };
+    let header = row![
+        icon(glyph::DIFF, 14),
+        text(format!("{name} ({side})")).size(13).color(theme::FG),
+        Space::new().width(Length::Fill),
+        icon_button(glyph::CLOSE, false, Message::CloseDiff),
+    ]
+    .spacing(6)
+    .align_y(Alignment::Center);
+
+    let digits = diff
+        .hunks
+        .iter()
+        .flatten()
+        .filter_map(|l| l.old.max(l.new))
+        .max()
+        .map_or(1, |n| (n + 1).to_string().len());
+    let number = |n: Option<usize>| n.map_or(" ".repeat(digits), |n| format!("{:>digits$}", n + 1));
+    let mut rows = column![];
+    let mut built = 0;
+    for hunk in &diff.hunks {
+        if built >= DIFF_MAX_ROWS {
+            break;
+        }
+        let first =
+            |pick: fn(&DiffLine) -> Option<usize>| hunk.iter().find_map(pick).map_or(0, |n| n + 1);
+        // Old side = all but added lines; new side = all but removed.
+        let without = |kind| hunk.iter().filter(|l| l.kind != kind).count();
+        rows = rows.push(
+            container(
+                editor::mono(format!(
+                    "@@ -{},{} +{},{} @@",
+                    first(|l| l.old),
+                    without(DiffLineKind::Added),
+                    first(|l| l.new),
+                    without(DiffLineKind::Removed)
+                ))
+                .color(theme::DESCRIPTION_FG),
+            )
+            .padding([4, 0]),
+        );
+        for line in hunk.iter().take(DIFF_MAX_ROWS - built) {
+            let (sign, background) = match line.kind {
+                DiffLineKind::Context => (' ', None),
+                DiffLineKind::Removed => ('-', Some(theme::DIFF_REMOVED)),
+                DiffLineKind::Added => ('+', Some(theme::DIFF_INSERTED)),
+            };
+            rows = rows.push(
+                container(row![
+                    editor::mono(format!("{} {}  ", number(line.old), number(line.new)))
+                        .color(theme::LINE_NUMBER),
+                    editor::mono(format!("{sign} {}", line.text.replace('\t', "    ")))
+                        .color(theme::FG),
+                ])
+                .width(Length::Fill)
+                .style(move |_| container::Style {
+                    background: background.map(Background::Color),
+                    ..Default::default()
+                }),
+            );
+            built += 1;
+        }
+    }
+    let total: usize = diff.hunks.iter().map(Vec::len).sum();
+    let note = if diff.error.is_some() {
+        Some("Couldn't load the changes; see Output.".to_string())
+    } else if diff.hunks.is_empty() {
+        Some("No changes.".to_string())
+    } else {
+        (total > built).then(|| format!("{} more lines not shown.", total - built))
+    };
+    if let Some(note) = note {
+        rows =
+            rows.push(container(text(note).size(12).color(theme::DESCRIPTION_FG)).padding([8, 0]));
+    }
+    column![
+        container(header).padding([4, 16]).width(Length::Fill),
+        scrollable(container(rows).padding([0, 16]))
+            .height(Length::Fill)
+            .width(Length::Fill),
+    ]
+    .into()
 }
 
 fn icon_button(glyph: char, on: bool, message: Message) -> Element<'static, Message> {

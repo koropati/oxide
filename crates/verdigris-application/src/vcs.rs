@@ -68,6 +68,15 @@ impl RepoStatus {
     }
 }
 
+/// Stored versions a working file is compared against.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Revision {
+    /// Staged (what the next commit would contain).
+    Index,
+    /// Last commit.
+    Head,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Commit {
     pub hash: String,
@@ -85,6 +94,8 @@ pub trait VersionControl {
     fn unstage(&self, dir: &Path, paths: &[PathBuf]) -> io::Result<()>;
     /// Commit what is staged; returns the VCS's one-line summary.
     fn commit(&self, dir: &Path, message: &str) -> io::Result<String>;
+    /// The file as stored in `revision`; `None` if it isn't there (untracked, new).
+    fn original(&self, file: &Path, revision: Revision) -> io::Result<Option<String>>;
     /// Newest first, following renames.
     fn history(&self, dir: &Path, file: &Path, limit: usize) -> io::Result<Vec<Commit>>;
 }
@@ -140,6 +151,9 @@ mod tests {
         fn commit(&self, _dir: &Path, message: &str) -> io::Result<String> {
             self.0.borrow_mut().push(message.into());
             Ok("[main abc123] done".into())
+        }
+        fn original(&self, _file: &Path, _revision: Revision) -> io::Result<Option<String>> {
+            Ok(None)
         }
         fn history(&self, _dir: &Path, _file: &Path, _limit: usize) -> io::Result<Vec<Commit>> {
             Ok(Vec::new())
