@@ -23,7 +23,8 @@ use iced::keyboard::{self, Key, Modifiers, key::Named};
 use iced::widget::operation::{self, AbsoluteOffset};
 use iced::widget::scrollable::Viewport;
 use iced::widget::{
-    Space, button, column, container, mouse_area, row, scrollable, stack, text, text_input,
+    Space, button, column, container, mouse_area, rich_text, row, scrollable, span, stack, text,
+    text_input,
 };
 use iced::{
     Alignment, Background, Border, Element, Length, Settings, Size, Subscription, Task, Theme,
@@ -38,8 +39,9 @@ use verdigris_application::{
 };
 use verdigris_application::{
     Commit, CompletionItem, Diagnostic, DiffLine, DiffLineKind, LanguageClient as _, LanguageEvent,
-    RepoStatus, Revision, Severity, commit_staged, problem_counts, problems, rank_completions,
-    triggers_completion, unified_diff, word_before_cursor,
+    RepoStatus, Revision, Severity, SignatureHelp, TextEdit, apply_text_edits, commit_staged,
+    problem_counts, problems, rank_completions, triggers_completion, unified_diff,
+    word_before_cursor,
 };
 use verdigris_fs::LocalFs;
 use verdigris_git::GitCli;
@@ -63,6 +65,7 @@ const SIDEBAR_WIDTH: f32 = 260.0;
 const PANEL_HEIGHT: f32 = 180.0;
 const SEARCH_INPUT_ID: &str = "search-input";
 const SAVE_AS_INPUT_ID: &str = "save-as-input";
+const RENAME_INPUT_ID: &str = "rename-input";
 const MAX_SEARCH_HITS: usize = 2_000;
 const PRIMARY: &str = if cfg!(target_os = "macos") {
     "⌘"
@@ -153,6 +156,8 @@ enum Action {
     QuickOpen,
     CommandPalette,
     GoToDefinition,
+    FormatDocument,
+    RenameSymbol,
     About,
 }
 
@@ -174,6 +179,7 @@ fn menu_items(menu: Menu) -> &'static [(&'static str, &'static str, Action)] {
             ("Paste", "V", Action::Paste),
             ("Select All", "A", Action::SelectAll),
             ("Select Line", "L", Action::SelectLine),
+            ("Format Document", "Shift+Alt+F", Action::FormatDocument),
         ],
         Menu::View => &[
             ("Command Palette...", "Shift+P", Action::CommandPalette),
@@ -186,6 +192,7 @@ fn menu_items(menu: Menu) -> &'static [(&'static str, &'static str, Action)] {
         Menu::Go => &[
             ("Go to File...", "P", Action::QuickOpen),
             ("Go to Definition", "F12", Action::GoToDefinition),
+            ("Rename Symbol", "F2", Action::RenameSymbol),
             ("Next Editor", "Ctrl+Tab", Action::NextTab),
             ("Previous Editor", "Ctrl+Shift+Tab", Action::PrevTab),
         ],
@@ -196,7 +203,9 @@ fn menu_items(menu: Menu) -> &'static [(&'static str, &'static str, Action)] {
 fn shortcut_label(keys: &str) -> String {
     match keys {
         "" => String::new(),
-        k if k.starts_with("Ctrl") || k.starts_with('F') && k.len() <= 3 => k.to_string(),
+        k if k.starts_with("Ctrl") || k.contains("Alt") || k.starts_with('F') && k.len() <= 3 => {
+            k.to_string()
+        }
         k => format!("{PRIMARY}{k}"),
     }
 }
@@ -230,6 +239,13 @@ fn shortcut_action(key: &Key, m: Modifiers) -> Option<Action> {
         }),
         Key::Named(Named::F1) => Some(Action::CommandPalette),
         Key::Named(Named::F12) => Some(Action::GoToDefinition),
+        Key::Named(Named::F2) => Some(Action::RenameSymbol),
+        // VS Code's Format Document on Windows and macOS (Linux's Ctrl+Shift+I is below).
+        Key::Character(c)
+            if m.alt() && m.shift() && !m.command() && c.eq_ignore_ascii_case("f") =>
+        {
+            Some(Action::FormatDocument)
+        }
         Key::Character(c) if m.command() && !m.alt() => {
             match (c.to_lowercase().as_str(), m.shift()) {
                 ("n", false) => Some(Action::NewFile),
@@ -246,6 +262,7 @@ fn shortcut_action(key: &Key, m: Modifiers) -> Option<Action> {
                 ("e", true) => Some(Action::ShowExplorer),
                 ("f", true) => Some(Action::ShowSearch),
                 ("g", true) => Some(Action::ShowSourceControl),
+                ("i", true) => Some(Action::FormatDocument),
                 _ => None,
             }
         }
@@ -321,6 +338,12 @@ struct App {
     /// Ask for completions after this update's changes reach the server.
     completion_wanted: bool,
     hover: Option<HoverPopup>,
+    signature: Option<SignaturePopup>,
+    /// Ask for signature help after this update's changes reach the server.
+    signature_wanted: bool,
+    rename: Option<RenameBox>,
+    /// Formatting asked for: (request, file, document version then).
+    format_request: Option<(u64, PathBuf, u64)>,
     /// Quick diff per file, valid for one (document version, `git_gen`).
     diffs: std::cell::RefCell<std::collections::HashMap<PathBuf, QuickDiff>>,
     replace_text: String,
@@ -390,6 +413,8 @@ enum Message {
     /// Accept the completion at this row of the shown list.
     CompletionPick(usize),
     EditorHover(iced::Point),
+    RenameInput(String),
+    RenameSubmit,
     EditorUnhover,
     /// Print a line to the Output panel and show it.
     ShowInOutput(String),
@@ -466,6 +491,10 @@ impl App {
             completion: None,
             completion_wanted: false,
             hover: None,
+            signature: None,
+            signature_wanted: false,
+            rename: None,
+            format_request: None,
             diffs: Default::default(),
             replace_text: String::new(),
             replace_armed: false,
@@ -512,6 +541,7 @@ impl App {
         let original = self.sync_original();
         let language = self.sync_language();
         self.sync_completion();
+        self.sync_signature();
         // Frames stop once the window is idle, so a pending shot is checked after every update.
         let shot = self.screenshot().unwrap_or_else(Task::none);
         Task::batch([task, timeline, original, language, shot])
@@ -534,6 +564,8 @@ impl App {
             Message::EditorPress(point, modifiers) => {
                 self.completion = None;
                 self.hover = None;
+                self.signature = None;
+                self.rename = None;
                 let Some(tab) = self.workspace.active() else {
                     return Task::none();
                 };
@@ -556,7 +588,11 @@ impl App {
                 self.run(Command::SelectTo(pos))
             }
             Message::Escape => {
-                if self.completion.take().is_some() || self.hover.take().is_some() {
+                if self.completion.take().is_some()
+                    || self.hover.take().is_some()
+                    || self.signature.take().is_some()
+                    || self.rename.take().is_some()
+                {
                     return Task::none();
                 }
                 if self.save_as.take().is_none()
@@ -693,6 +729,16 @@ impl App {
             }
             Message::EditorHover(point) => {
                 self.request_hover(point);
+                Task::none()
+            }
+            Message::RenameInput(text) => {
+                if let Some(r) = &mut self.rename {
+                    r.text = text;
+                }
+                Task::none()
+            }
+            Message::RenameSubmit => {
+                self.submit_rename();
                 Task::none()
             }
             Message::EditorUnhover => {
@@ -902,6 +948,11 @@ impl App {
                 self.go_to_definition();
                 Task::none()
             }
+            Action::FormatDocument => {
+                self.format_document();
+                Task::none()
+            }
+            Action::RenameSymbol => self.open_rename(),
             Action::About => {
                 self.log(format!(
                     "Verdigris {}: fast to open, light to keep open. MIT OR Apache-2.0. Icons: Codicons (CC BY 4.0). https://github.com/koropati/verdigris",
@@ -1088,6 +1139,27 @@ impl App {
                     }
                 }
             }
+            LanguageEvent::Signature(id, help) => {
+                if let Some(sig) = &mut self.signature
+                    && sig.request == id
+                {
+                    match help {
+                        Some(help) => sig.help = Some(help),
+                        None => self.signature = None,
+                    }
+                }
+            }
+            LanguageEvent::Edits(id, files) => self.apply_server_edits(id, files),
+            LanguageEvent::Failed(id, why) => {
+                let ours = self.format_request.as_ref().is_some_and(|f| f.0 == id)
+                    || self.rename.as_ref().is_some_and(|r| r.request == Some(id));
+                if ours {
+                    self.format_request = None;
+                    self.rename = None;
+                    self.message = why.clone();
+                    self.log(format!("{server}: {why}"));
+                }
+            }
             LanguageEvent::Log(line) => self.log(format!("{server}: {line}")),
             LanguageEvent::Exited(why) => {
                 self.lsp.remove(server);
@@ -1114,6 +1186,11 @@ impl App {
     /// Typing a word char or `.`/`::` opens completions, or asks again when
     /// the list was incomplete or the char starts a member access; other chars close it.
     fn after_typing(&mut self, typed: &str) {
+        match typed {
+            "(" | "," => self.signature_wanted = true,
+            ")" => self.signature = None,
+            _ => {}
+        }
         let Some(tab) = self.workspace.active() else {
             return;
         };
@@ -1273,6 +1350,157 @@ impl App {
             at: start,
             text: None,
         });
+    }
+
+    /// Ask for signature help (after `sync_language`, so the server has the edit).
+    fn sync_signature(&mut self) {
+        if !std::mem::take(&mut self.signature_wanted) {
+            return;
+        }
+        let Some(at) = self
+            .workspace
+            .active()
+            .and_then(|t| t.doc().selections().as_slice().last())
+            .map(|s| s.head)
+        else {
+            return;
+        };
+        if let Some((client, path, pos)) = self.active_client() {
+            let request = client.signature_help(&path, pos);
+            // Keep the old card until the answer replaces or closes it.
+            let help = self.signature.take().and_then(|s| s.help);
+            self.signature = Some(SignaturePopup { request, at, help });
+        }
+    }
+
+    fn format_document(&mut self) {
+        let Some(version) = self.workspace.active().map(|t| t.doc().version()) else {
+            return;
+        };
+        match self.active_client() {
+            Some((client, path, _)) => {
+                // LIMIT: always 4 spaces, like the status bar says; no per-file indentation yet.
+                let request = client.format(&path, 4, true);
+                self.format_request = Some((request, path, version));
+            }
+            None => self.log("No language server for this file".into()),
+        }
+    }
+
+    /// F2: a box under the symbol, prefilled with its name.
+    fn open_rename(&mut self) -> Task<Message> {
+        let Some(tab) = self.workspace.active() else {
+            return Task::none();
+        };
+        let doc = tab.doc();
+        let head = doc.selections().as_slice().last().map_or(0, |s| s.head);
+        let word = doc.buffer().word_range_at(head);
+        if word.is_empty() || tab.path().is_none() {
+            return Task::none();
+        }
+        let text = doc.buffer().slice(word.clone()).unwrap_or_default();
+        self.completion = None;
+        self.rename = Some(RenameBox {
+            at: word.start,
+            text,
+            request: None,
+        });
+        Task::batch([
+            operation::focus(RENAME_INPUT_ID),
+            operation::select_all(RENAME_INPUT_ID),
+        ])
+    }
+
+    fn submit_rename(&mut self) {
+        let Some(r) = &self.rename else { return };
+        let (at, name) = (r.at, r.text.trim().to_string());
+        if name.is_empty() {
+            self.rename = None;
+            return;
+        }
+        let Some(pos) = self
+            .workspace
+            .active()
+            .map(|t| t.doc().buffer().line_col(at))
+        else {
+            return;
+        };
+        let request = match self.active_client() {
+            Some((client, path, _)) => client.rename(&path, pos, &name),
+            None => {
+                self.rename = None;
+                self.log("No language server for this file".into());
+                return;
+            }
+        };
+        if let Some(r) = &mut self.rename {
+            r.request = Some(request);
+        }
+    }
+
+    /// Formatting edits go to the document they were asked for (if it is
+    /// unchanged); rename edits go to every file, opening the closed ones as
+    /// unsaved tabs so each change can be reviewed and undone.
+    fn apply_server_edits(&mut self, id: u64, files: Vec<(PathBuf, Vec<TextEdit>)>) {
+        if let Some((request, path, version)) = self.format_request.clone()
+            && request == id
+        {
+            self.format_request = None;
+            let Some(tab) = self.workspace.active_mut() else {
+                return;
+            };
+            if tab.path() != Some(path.as_path()) || tab.doc().version() != version {
+                self.log("The document changed while formatting; format again".into());
+                return;
+            }
+            let edits = files.into_iter().flat_map(|(_, e)| e).collect::<Vec<_>>();
+            if let Err(e) = apply_text_edits(tab.doc_mut(), &edits) {
+                self.log(format!("Format: {e}"));
+            }
+            return;
+        }
+        if self.rename.as_ref().and_then(|r| r.request) != Some(id) {
+            return;
+        }
+        self.rename = None;
+        let back = self.workspace.active_index();
+        let (mut changed, mut count) = (0, 0);
+        for (path, edits) in files.iter().filter(|(_, e)| !e.is_empty()) {
+            let open = self
+                .workspace
+                .tabs()
+                .iter()
+                .position(|t| t.path() == Some(path.as_path()));
+            match open {
+                Some(i) => self.workspace.activate(i),
+                None => {
+                    if let Err(e) = self.workspace.open(&LocalFs, path) {
+                        self.log(format!("Rename: {e}"));
+                        continue;
+                    }
+                }
+            }
+            let Some(tab) = self.workspace.active_mut() else {
+                continue;
+            };
+            match apply_text_edits(tab.doc_mut(), edits) {
+                Ok(()) => {
+                    changed += 1;
+                    count += edits.len();
+                }
+                Err(e) => self.log(format!("Rename in {}: {e}", path.display())),
+            }
+        }
+        if let Some(i) = back {
+            self.workspace.activate(i);
+        }
+        let plural = |n: usize, word: &str| format!("{n} {word}{}", if n == 1 { "" } else { "s" });
+        self.message = format!(
+            "Renamed {} in {} (unsaved)",
+            plural(count, "occurrence"),
+            plural(changed, "file")
+        );
+        self.log(self.message.clone());
     }
 
     fn go_to_definition(&mut self) {
@@ -2339,9 +2567,11 @@ impl App {
         match self.workspace.active() {
             Some(tab) => {
                 let editor = self.editor_view(tab);
-                match self.popup(tab) {
-                    Some(popup) => stack![editor, popup].into(),
-                    None => editor,
+                let popups = self.popups(tab);
+                if popups.is_empty() {
+                    editor
+                } else {
+                    stack(std::iter::once(editor).chain(popups)).into()
                 }
             }
             None => self.empty_editor(),
@@ -2350,32 +2580,45 @@ impl App {
 
     /// The completion list under the cursor, or the hover card above the word.
     // LIMIT: not clamped to the editor's right edge; long rows are clipped there.
-    fn popup(&self, tab: &verdigris_application::Tab) -> Option<Element<'_, Message>> {
+    /// Cards over the text: completions and the rename box under their word,
+    /// signature help and hover above.
+    fn popups(&self, tab: &verdigris_application::Tab) -> Vec<Element<'_, Message>> {
         let doc = tab.doc();
-        let place = |offset: usize, card: Element<'static, Message>, height: f32, above: bool| {
+        let place = |offset: usize, card, height, above| {
             let cell = editor::cell_origin(doc, offset, self.char_width);
-            let top = cell.y - self.top;
-            let x = Space::new().width(cell.x.max(0.0));
-            let fits_below = top + LINE_HEIGHT + height <= self.height || top < height;
-            if above && top >= height.min(120.0) || !fits_below {
-                // Bottom-aligned in the space above the line, so it sits right on it.
-                let space = container(card).height(top.max(0.0)).align_y(Alignment::End);
-                column![row![x, space]].into()
-            } else {
-                column![
-                    Space::new().height((top + LINE_HEIGHT).max(0.0)),
-                    row![x, card]
-                ]
-                .into()
-            }
+            place_card(cell.x, cell.y - self.top, self.height, card, height, above)
         };
+        let mut layers = Vec::new();
+        if let Some(r) = &self.rename {
+            let input = text_input("New name", &r.text)
+                .id(RENAME_INPUT_ID)
+                .on_input(Message::RenameInput)
+                .on_submit(Message::RenameSubmit)
+                .padding([3, 6])
+                .size(13)
+                .width(260)
+                .style(input_style);
+            let card = container(input).padding(2).style(widget_card);
+            layers.push(place(r.at, card.into(), 36.0, false));
+        }
+        if let Some((at, help)) = self
+            .signature
+            .as_ref()
+            .and_then(|s| Some((s.at, s.help.as_ref()?)))
+        {
+            layers.push(place(at, signature_view(help), 120.0, true));
+        } else if let Some((at, text)) = self
+            .hover
+            .as_ref()
+            .and_then(|h| Some((h.at, h.text.as_deref()?)))
+        {
+            layers.push(place(at, hover_view(text), HOVER_MAX_HEIGHT, true));
+        }
         if let Some(c) = self.completion.as_ref().filter(|c| !c.shown.is_empty()) {
             let (card, height) = completion_view(c);
-            return Some(place(c.anchor, card, height, false));
+            layers.push(place(c.anchor, card, height, false));
         }
-        let h = self.hover.as_ref()?;
-        let text = h.text.as_deref()?;
-        Some(place(h.at, hover_view(text), HOVER_MAX_HEIGHT, true))
+        layers
     }
 
     fn editor_view<'a>(&'a self, tab: &'a verdigris_application::Tab) -> Element<'a, Message> {
@@ -2722,6 +2965,95 @@ struct HoverPopup {
     at: usize,
     /// Markdown, once the server answered.
     text: Option<String>,
+}
+
+#[derive(Debug)]
+struct SignaturePopup {
+    request: u64,
+    /// Where it was asked (the card sits above it).
+    at: usize,
+    help: Option<SignatureHelp>,
+}
+
+/// F2's input, under the symbol being renamed.
+#[derive(Debug)]
+struct RenameBox {
+    /// Start of the symbol.
+    at: usize,
+    text: String,
+    /// Set once submitted.
+    request: Option<u64>,
+}
+
+/// Put a card under the line whose top is `top` (in the editor's viewport of
+/// `view` height), or above it when asked and there is room, or when it
+/// doesn't fit below.
+fn place_card(
+    x: f32,
+    top: f32,
+    view: f32,
+    card: Element<'_, Message>,
+    height: f32,
+    above: bool,
+) -> Element<'_, Message> {
+    let x = Space::new().width(x.max(0.0));
+    let fits_below = top + LINE_HEIGHT + height <= view || top < height;
+    if above && top >= height.min(120.0) || !fits_below {
+        // Bottom-aligned in the space above the line, so it sits right on it.
+        let space = container(card).height(top.max(0.0)).align_y(Alignment::End);
+        column![row![x, space]].into()
+    } else {
+        column![
+            Space::new().height((top + LINE_HEIGHT).max(0.0)),
+            row![x, card]
+        ]
+        .into()
+    }
+}
+
+/// The signature in the editor font with the active parameter highlighted,
+/// then the first paragraph of its documentation.
+fn signature_view(help: &SignatureHelp) -> Element<'static, Message> {
+    let byte = |c: usize| {
+        help.label
+            .char_indices()
+            .nth(c)
+            .map_or(help.label.len(), |(b, _)| b)
+    };
+    let (a, b) = help
+        .active
+        .as_ref()
+        .map_or((0, 0), |r| (byte(r.start), byte(r.end)));
+    let label = &help.label;
+    let spans: Vec<iced::widget::text::Span<'static, (), iced::Font>> = vec![
+        span(label[..a].to_string()).color(theme::FG),
+        span(label[a..b].to_string())
+            .color(theme::LIST_HIGHLIGHT)
+            .font(iced::Font {
+                weight: iced::font::Weight::Bold,
+                ..iced::Font::MONOSPACE
+            }),
+        span(label[b..].to_string()).color(theme::FG),
+    ];
+    let mut body = column![
+        rich_text(spans)
+            .font(iced::Font::MONOSPACE)
+            .size(editor::FONT_SIZE)
+    ]
+    .spacing(4);
+    if let Some(doc) = &help.documentation {
+        let first = doc.split("\n\n").next().unwrap_or_default().trim();
+        body = body.push(
+            text(first.to_string())
+                .size(12)
+                .color(theme::DESCRIPTION_FG),
+        );
+    }
+    container(body)
+        .padding([4, 8])
+        .max_width(640)
+        .style(widget_card)
+        .into()
 }
 
 const COMPLETION_ROWS: usize = 12;
@@ -3127,6 +3459,18 @@ mod tests {
         assert_eq!(
             shortcut_action(&Key::Named(Named::F12), Modifiers::empty()),
             Some(Action::GoToDefinition)
+        );
+        assert_eq!(
+            shortcut_action(&Key::Named(Named::F2), Modifiers::empty()),
+            Some(Action::RenameSymbol)
+        );
+        assert_eq!(
+            shortcut_action(&ch("F"), Modifiers::ALT | Modifiers::SHIFT),
+            Some(Action::FormatDocument)
+        );
+        assert_eq!(
+            shortcut_action(&ch("I"), Modifiers::COMMAND | Modifiers::SHIFT),
+            Some(Action::FormatDocument)
         );
         assert_eq!(
             shortcut_action(&ch("s"), Modifiers::COMMAND | Modifiers::SHIFT),

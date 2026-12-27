@@ -56,7 +56,8 @@ Legenda: ✅ selesai · ⏳ berikutnya · ☐ belum
 - ✅ `verdigris-lsp` ([ADR-0006](adr/0006-lsp-client.md)): spawn lazy per server (rust-analyzer, pyright, typescript-language-server, bash-language-server; override lewat `VERDIGRIS_LSP_*`), handshake tanpa memblok UI, encoding posisi utf-32/utf-16 ↔ char, sinkronisasi teks penuh per versi
 - ✅ Diagnostics: garis bawah berwarna per severity, panel Problems (klik untuk lompat), jumlah error/warning di status bar; Go to Definition (F12)
 - ✅ Completion (saat mengetik, `.`/`::`, Ctrl+Space; filter fuzzy lokal; ikon dan warna simbol VS Code) dan hover (mouse diam 400 ms, signature + dokumentasi)
-- ☐ Sinkronisasi inkremental; references, rename, format, code action, signature help, snippet
+- ✅ Format Document (Shift+Alt+F / Ctrl+Shift+I), Rename Symbol (F2, lintas file sebagai tab belum disimpan, satu langkah undo per file), signature help saat mengetik argumen
+- ☐ Sinkronisasi inkremental; find references, code action, inlay hint, snippet
 - ☐ `verdigris-dap`: launch/attach, breakpoint, step, stack/variables, debug console
 - ☐ Konfigurasi server dari `settings.json` / `launch.json` gaya VS Code
 
