@@ -40,7 +40,9 @@ Legenda: ✅ selesai · ⏳ berikutnya · ☐ belum
 - ✅ Quick Open (Ctrl+P), Command Palette (Ctrl+Shift+P / F1, `>` di Quick Open), Search di seluruh workspace (Ctrl+Shift+F, di background, hasil bisa diklik)
 - ✅ Mouse di editor: klik, drag untuk seleksi, Shift+klik, Alt+klik (multi-cursor); lebar karakter diukur dari font sistem
 - ☐ Double-click pilih kata, Save As (dialog file), file watcher (`notify`), Replace di Search
-- ☐ Syntax highlighting `tree-sitter` (incremental parse, grammar di-load lazy)
+- ✅ Syntax highlighting tree-sitter (Rust, TOML, JSON, Python, JS/JSX, TS/TSX, Bash) dengan warna token VS Code, per jendela layar ([ADR-0004](adr/0004-syntax-highlighting.md)); ketik 6,4 ms/frame
+- ☐ **Regresi scroll**: 18,6 → 88 ms/frame di 1080p sejak UI VS Code (PR #14); selidiki dan kembalikan ke < 20 ms
+- ☐ Parsing inkremental tree-sitter, Markdown, injection
 - ☐ Loader tema JSON VS Code (JSONC) dan keymap VS Code (`key`/`mac`/`when` subset)
 
 **Keluar bila**: memenuhi target startup <150 ms dan RAM idle <80 MB (atau target direvisi lewat ADR berdasarkan data ukur).

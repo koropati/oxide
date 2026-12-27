@@ -4,9 +4,11 @@ use iced::keyboard::Modifiers as KeyModifiers;
 use iced::keyboard::{Key, Modifiers, key::Named};
 use iced::widget::scrollable::Viewport;
 use iced::widget::text::{LineHeight, Wrapping};
-use iced::widget::{Space, column, container, row, scrollable, text};
+use iced::widget::{
+    Space, column, container, keyed_column, rich_text, row, scrollable, span, text,
+};
 use iced::{Border, Element, Font, Length, Point, Size};
-use verdigris_application::{Command, Document, LineCol, Motion};
+use verdigris_application::{Command, Document, Highlighted, LineCol, Motion, TokenKind};
 
 use crate::click_area::ClickArea;
 use crate::theme::{self, filled};
@@ -150,6 +152,8 @@ pub fn scroll_target(line: usize, top: f32, height: f32) -> Option<f32> {
 /// Lines holding a cursor get VS Code's current-line border and a bright number.
 pub fn view<'a, M: Clone + 'a>(
     doc: &'a Document,
+    // Only read while the widgets are built, so it needn't outlive them.
+    spans: Option<&Highlighted>,
     top: f32,
     height: f32,
     on_scroll: impl Fn(Viewport) -> M + 'a,
@@ -167,27 +171,33 @@ pub fn view<'a, M: Clone + 'a>(
         .collect();
     let body = column![
         Space::new().height(first as f32 * LINE_HEIGHT),
-        column((first..last).map(|line| {
+        // Keyed by line number: when scrolling shifts the rows, each line keeps its
+        // widget state (shaped text), so only newly visible lines get shaped.
+        keyed_column((first..last).map(|line| {
             let current = cursor_lines.contains(&line);
             let number = mono(format!("{:>gutter$}    ", line + 1)).color(if current {
                 theme::LINE_NUMBER_ACTIVE
             } else {
                 theme::LINE_NUMBER
             });
-            container(row![number, render_line(doc, line)])
-                .width(Length::Fill)
-                .style(move |_| {
-                    let mut style = container::Style::default();
-                    if current {
-                        style.border = Border {
-                            color: theme::LINE_HIGHLIGHT_BORDER,
-                            width: 2.0,
-                            radius: 0.0.into(),
-                        };
-                    }
-                    style
-                })
-                .into()
+            let element: Element<'a, M> = container(row![
+                number,
+                render_line(doc, line, spans.map_or(&[], |h| h.line(line)))
+            ])
+            .width(Length::Fill)
+            .style(move |_| {
+                let mut style = container::Style::default();
+                if current {
+                    style.border = Border {
+                        color: theme::LINE_HIGHLIGHT_BORDER,
+                        width: 2.0,
+                        radius: 0.0.into(),
+                    };
+                }
+                style
+            })
+            .into();
+            (line, element)
         })),
         Space::new().height((lines - last) as f32 * LINE_HEIGHT),
     ];
@@ -211,8 +221,14 @@ pub fn mono<'a>(s: String) -> iced::widget::Text<'a> {
         .wrapping(Wrapping::None)
 }
 
-/// One visual line: text split at selection edges, carets between segments.
-fn render_line<'a, M: 'a>(doc: &'a Document, line: usize) -> Element<'a, M> {
+/// One visual line. Selection edges and token boundaries split it into spans of
+/// one `rich_text` (one shaped paragraph per line, not one widget per token);
+/// only carets break it into separate pieces.
+fn render_line<'a, M: 'a>(
+    doc: &'a Document,
+    line: usize,
+    tokens: &[(std::ops::Range<usize>, TokenKind)],
+) -> Element<'a, M> {
     let buffer = doc.buffer();
     let start = buffer.char_at(LineCol { line, col: 0 });
     let chars: Vec<char> = buffer.line_text(line).chars().collect();
@@ -228,13 +244,18 @@ fn render_line<'a, M: 'a>(doc: &'a Document, line: usize) -> Element<'a, M> {
                 .map(|p| p - start),
         );
     }
+    for (range, _) in tokens {
+        cuts.extend([range.start.min(chars.len()), range.end.min(chars.len())]);
+    }
     cuts.sort_unstable();
     cuts.dedup();
 
-    let mut parts: Vec<Element<'a, M>> = Vec::new();
+    let mut pieces: Vec<Element<'a, M>> = Vec::new();
+    let mut spans: Vec<text::Span<'a, (), Font>> = Vec::new();
     for (i, &cut) in cuts.iter().enumerate() {
         if sels.iter().any(|s| s.head == start + cut) {
-            parts.push(
+            pieces.push(paragraph(std::mem::take(&mut spans)));
+            pieces.push(
                 container(Space::new().width(2).height(LINE_HEIGHT))
                     .style(|_| filled(theme::CURSOR))
                     .into(),
@@ -247,23 +268,35 @@ fn render_line<'a, M: 'a>(doc: &'a Document, line: usize) -> Element<'a, M> {
         let selected = sels
             .iter()
             .any(|s| !s.is_empty() && s.start() <= a && b <= s.end());
+        let color = tokens
+            .iter()
+            .find(|(r, _)| r.contains(&cut))
+            .map_or(theme::FG, |(_, k)| theme::token_color(*k));
         // LIMIT: tabs drawn as 4 spaces; carets stay right because cuts are char-based.
-        let segment = mono(
+        let segment = span(
             chars[cut..next]
                 .iter()
                 .collect::<String>()
                 .replace('\t', "    "),
         )
-        .color(theme::FG);
-        parts.push(if selected {
-            container(segment)
-                .style(|_| filled(theme::SELECTION))
-                .into()
+        .color(color);
+        spans.push(if selected {
+            segment.background(theme::SELECTION)
         } else {
-            segment.into()
+            segment
         });
     }
-    row(parts).height(LINE_HEIGHT).into()
+    pieces.push(paragraph(spans));
+    row(pieces).height(LINE_HEIGHT).into()
+}
+
+fn paragraph<'a, M: 'a>(spans: Vec<text::Span<'a, (), Font>>) -> Element<'a, M> {
+    rich_text(spans)
+        .font(Font::MONOSPACE)
+        .size(FONT_SIZE)
+        .line_height(LineHeight::Absolute(LINE_HEIGHT.into()))
+        .wrapping(Wrapping::None)
+        .into()
 }
 
 #[cfg(test)]

@@ -92,3 +92,22 @@ pub fn flat(selected: bool, status: button::Status, text_color: Color) -> button
         ..Default::default()
     }
 }
+
+/// Token colors from VS Code's dark_plus/dark_vs `tokenColors` (inherited by
+/// Dark Modern), matched to the closest TextMate scope.
+pub fn token_color(kind: verdigris_application::TokenKind) -> Color {
+    use verdigris_application::TokenKind as K;
+    match kind {
+        K::Comment => rgb(0x6a9955),                // comment
+        K::String => rgb(0xce9178),                 // string
+        K::Escape => rgb(0xd7ba7d),                 // constant.character.escape
+        K::Number => rgb(0xb5cea8),                 // constant.numeric
+        K::Keyword | K::Builtin => rgb(0x569cd6),   // keyword, constant.language, variable.language
+        K::Function => rgb(0xdcdcaa),               // entity.name.function
+        K::Type => rgb(0x4ec9b0),                   // entity.name.type
+        K::Variable | K::Property => rgb(0x9cdcfe), // variable, support.type.property-name
+        K::Constant => rgb(0x4fc1ff),               // variable.other.constant
+        K::Operator => rgb(0xd4d4d4),               // keyword.operator
+        K::Label => rgb(0xc8c8c8),                  // entity.name.label
+    }
+}

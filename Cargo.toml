@@ -12,12 +12,23 @@ rust-version = "1.88"
 verdigris-application = { path = "crates/verdigris-application" }
 verdigris-domain = { path = "crates/verdigris-domain" }
 verdigris-fs = { path = "crates/verdigris-fs" }
+verdigris-syntax = { path = "crates/verdigris-syntax" }
 # cr_lines only: LSP counts exactly \n, \r\n, \r as line breaks (not FF/VT/NEL/U+2028).
 # Disabling defaults also drops simd, so it is re-enabled explicitly.
 criterion = { version = "0.8.2", default-features = false, features = ["cargo_bench_support"] }
 # CPU renderer only (tiny-skia): never loads a GPU driver (ADR-0001).
 iced = { version = "0.14.0", default-features = false, features = ["tiny-skia", "crisp", "thread-pool", "x11", "wayland", "advanced"] }
 ignore = "0.4.35"
+# Syntax highlighting (ADR-0004). 0.26 is the newest tree-sitter that builds on MSRV 1.88.
+tree-sitter = "0.26.13"
+tree-sitter-highlight = "0.26.13"
+tree-sitter-bash = "0.25.1"
+tree-sitter-javascript = "0.25.0"
+tree-sitter-json = "0.24.8"
+tree-sitter-python = "0.25.0"
+tree-sitter-rust = "0.24.2"
+tree-sitter-toml-ng = "0.7.0"
+tree-sitter-typescript = "0.23.2"
 ropey = { version = "1.6.1", default-features = false, features = ["cr_lines", "simd"] }
 thiserror = "2.0.24"
 unicode-segmentation = "1.14.0"
