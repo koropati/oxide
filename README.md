@@ -15,7 +15,7 @@ Clean Architecture, enforced by the crate graph:
 
 | Crate | Layer | Depends on |
 |---|---|---|
-| `oxide-domain` | Entities: rope buffer, transactions, multi-cursor selections, undo/redo | `ropey`, `thiserror` only |
+| `oxide-domain` | Entities: rope buffer, transactions, multi-cursor selections, grapheme-aware navigation, grouped undo/redo | `ropey`, `thiserror`, `unicode-segmentation` only |
 | `oxide-application` | Use cases: `Command` + `execute()`, `open`/`save`, `FileSystem` port | `oxide-domain`, `thiserror` |
 | `oxide-fs` | Infrastructure: local disk adapter with atomic saves | `oxide-application` |
 | `oxide-cli` | Presentation: headless runner | `oxide-application`, `oxide-fs` |
@@ -39,7 +39,7 @@ cargo run -p oxide-cli -- <file> <script-file>
 ```
 
 The edited text is printed to stdout; the file changes only if the script says `save`.
-The script holds one command per line: editing (`insert <text>`, `newline`, `backspace`,
+The script holds one command per line: editing (`type <text>`, `insert <text>`, `newline`, `backspace`,
 `delete`, `backspace-word`, `delete-word`), movement (`left`, `right`, `up`, `down`, `word-left`,
 `word-right`, `home`, `end`, `doc-start`, `doc-end`, each with a `select-` variant), `select-all`,
 `select-line`, cursors (`goto <pos>`, `cursor <pos>`, where `<pos>` is a char offset or a 1-based

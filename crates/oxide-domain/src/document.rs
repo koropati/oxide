@@ -32,11 +32,18 @@ impl LineEnding {
     }
 }
 
-/// One undoable step (command pattern: `forward` redoes, `inverse` undoes).
+/// Edits of the same kind that coalesce into one undo step while the user keeps
+/// going without moving the cursor (VS Code behaviour).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UndoGroup {
+    Typing,
+    Deleting,
+}
+
+/// One undo step (command pattern): `(forward, inverse)` pairs in applied order.
 #[derive(Debug, Clone)]
 struct Revision {
-    forward: Transaction,
-    inverse: Transaction,
+    steps: Vec<(Transaction, Transaction)>,
     before: Selections,
     after: Selections,
 }
@@ -50,6 +57,8 @@ pub struct Document {
     redo: Vec<Revision>,
     line_ending: LineEnding,
     bom: bool,
+    /// Group the last revision belongs to, while it can still absorb more edits.
+    open_group: Option<UndoGroup>,
 }
 
 impl Document {
@@ -61,6 +70,7 @@ impl Document {
             redo: Vec::new(),
             line_ending: LineEnding::detect(text).unwrap_or(LineEnding::NATIVE),
             bom: false,
+            open_group: None,
         }
     }
 
@@ -110,26 +120,43 @@ impl Document {
             return Err(DomainError::OutOfBounds { offset, len });
         }
         self.selections = selections;
+        self.open_group = None; // moving the cursor ends a typing run
         Ok(())
     }
 
-    /// Apply an edit, move cursors through it, and record it for undo.
-    // LIMIT: one revision per call, no coalescing of typed chars; group by time/word
-    // when undo granularity matters in the UI (Fase 2).
+    /// Apply an edit, move cursors through it, and record it as its own undo step.
     pub fn apply(&mut self, tx: Transaction) -> Result<()> {
+        self.record(tx, None)
+    }
+
+    /// Like [`Document::apply`], but merges into the previous undo step when that
+    /// step is the same `group` and nothing else happened in between.
+    // LIMIT: a run only ends on cursor moves, other edits or undo/redo, not on word
+    // boundaries or pauses; add those if one undo step feels too coarse.
+    pub fn apply_grouped(&mut self, tx: Transaction, group: UndoGroup) -> Result<()> {
+        self.record(tx, Some(group))
+    }
+
+    fn record(&mut self, tx: Transaction, group: Option<UndoGroup>) -> Result<()> {
         if tx.is_empty() {
             return Ok(());
         }
         let inverse = self.buffer.apply(&tx)?;
         let after = self.selections.map(&tx);
         let before = std::mem::replace(&mut self.selections, after.clone());
-        self.undo.push(Revision {
-            forward: tx,
-            inverse,
-            before,
-            after,
-        });
+        match self.undo.last_mut() {
+            Some(rev) if group.is_some() && group == self.open_group => {
+                rev.steps.push((tx, inverse));
+                rev.after = after;
+            }
+            _ => self.undo.push(Revision {
+                steps: vec![(tx, inverse)],
+                before,
+                after,
+            }),
+        }
         self.redo.clear();
+        self.open_group = group;
         Ok(())
     }
 
@@ -138,8 +165,15 @@ impl Document {
         let Some(rev) = self.undo.last() else {
             return Ok(false);
         };
-        self.buffer.apply(&rev.inverse)?;
+        // Steps go onto a copy (cheap: ropes share structure) so a failure leaves
+        // the document untouched.
+        let mut buffer = self.buffer.clone();
+        for (_, inverse) in rev.steps.iter().rev() {
+            buffer.apply(inverse)?;
+        }
+        self.buffer = buffer;
         self.selections = rev.before.clone();
+        self.open_group = None;
         self.redo.extend(self.undo.pop());
         Ok(true)
     }
@@ -149,8 +183,13 @@ impl Document {
         let Some(rev) = self.redo.last() else {
             return Ok(false);
         };
-        self.buffer.apply(&rev.forward)?;
+        let mut buffer = self.buffer.clone();
+        for (forward, _) in &rev.steps {
+            buffer.apply(forward)?;
+        }
+        self.buffer = buffer;
         self.selections = rev.after.clone();
+        self.open_group = None;
         self.undo.extend(self.redo.pop());
         Ok(true)
     }
@@ -186,6 +225,66 @@ mod tests {
             ("abcd".into(), &[Selection::cursor(4)][..])
         );
         assert!(!d.redo().unwrap());
+    }
+
+    #[test]
+    fn grouped_edits_undo_together_until_interrupted() {
+        let mut d = Document::new("");
+        let ins = |at, t: &str| Transaction::new(vec![Edit::insert(at, t)]).unwrap();
+        for (i, c) in ["a", "b", "c"].into_iter().enumerate() {
+            d.apply_grouped(ins(i, c), UndoGroup::Typing).unwrap();
+        }
+        d.set_selections(Selections::single(Selection::cursor(0)))
+            .unwrap(); // interrupts
+        d.apply_grouped(ins(0, "x"), UndoGroup::Typing).unwrap();
+        d.apply_grouped(ins(1, "y"), UndoGroup::Typing).unwrap();
+        d.apply_grouped(
+            Transaction::new(vec![Edit::delete(1..2)]).unwrap(),
+            UndoGroup::Deleting,
+        )
+        .unwrap();
+        assert_eq!(d.buffer().to_string(), "xabc");
+
+        assert!(d.undo().unwrap()); // the delete
+        assert_eq!(d.buffer().to_string(), "xyabc");
+        assert!(d.undo().unwrap()); // "xy"
+        assert_eq!(
+            (d.buffer().to_string(), d.selections().as_slice()),
+            ("abc".into(), &[Selection::cursor(0)][..])
+        );
+        assert!(d.undo().unwrap()); // "abc"
+        assert_eq!(d.buffer().to_string(), "");
+
+        assert!(d.redo().unwrap());
+        assert_eq!(
+            (d.buffer().to_string(), d.selections().as_slice()),
+            ("abc".into(), &[Selection::cursor(3)][..])
+        );
+        // Typing right after redo starts a new step instead of joining the redone one.
+        d.apply_grouped(ins(3, "d"), UndoGroup::Typing).unwrap();
+        d.undo().unwrap();
+        assert_eq!(d.buffer().to_string(), "abc");
+    }
+
+    #[test]
+    fn ungrouped_edit_breaks_the_run() {
+        let mut d = Document::new("");
+        d.apply_grouped(
+            Transaction::new(vec![Edit::insert(0, "a")]).unwrap(),
+            UndoGroup::Typing,
+        )
+        .unwrap();
+        d.apply(Transaction::new(vec![Edit::insert(1, "PASTE")]).unwrap())
+            .unwrap();
+        d.apply_grouped(
+            Transaction::new(vec![Edit::insert(6, "b")]).unwrap(),
+            UndoGroup::Typing,
+        )
+        .unwrap();
+        d.undo().unwrap();
+        assert_eq!(d.buffer().to_string(), "aPASTE");
+        d.undo().unwrap();
+        assert_eq!(d.buffer().to_string(), "a");
     }
 
     #[test]

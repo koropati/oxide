@@ -2,6 +2,8 @@ use std::fmt;
 use std::ops::Range;
 
 use ropey::Rope;
+use ropey::str_utils::byte_to_char_idx;
+use unicode_segmentation::{GraphemeCursor, GraphemeIncomplete};
 
 use crate::{DomainError, Edit, Result, Transaction};
 
@@ -19,13 +21,17 @@ enum CharClass {
     Punct,
 }
 
+/// VS Code's default `editor.wordSeparators`; everything else that is not
+/// whitespace (letters, digits, `_`, combining marks, CJK, emoji) is a word char.
+const WORD_SEPARATORS: &str = "`~!@#$%^&*()-=+[{]}\\|;:'\",.<>/?";
+
 fn class(c: char) -> CharClass {
     if c.is_whitespace() {
         CharClass::Space
-    } else if c.is_alphanumeric() || c == '_' {
-        CharClass::Word
-    } else {
+    } else if WORD_SEPARATORS.contains(c) {
         CharClass::Punct
+    } else {
+        CharClass::Word
     }
 }
 
@@ -62,31 +68,52 @@ impl Buffer {
             })
     }
 
-    /// Previous cursor stop. Treats `\r\n` as one unit.
-    // LIMIT: char-based, splits multi-codepoint graphemes (emoji ZWJ, combining marks);
-    // switch to unicode-segmentation when the UI renders them (Fase 2).
+    /// Previous cursor stop: one extended grapheme cluster back, so `\r\n`, emoji
+    /// ZWJ sequences, flags and combining marks move as one unit (UAX #29).
     pub fn prev_boundary(&self, pos: usize) -> usize {
         let pos = pos.min(self.len_chars());
-        if pos >= 2
-            && self.rope.get_char(pos - 1) == Some('\n')
-            && self.rope.get_char(pos - 2) == Some('\r')
-        {
-            pos - 2
-        } else {
-            pos.saturating_sub(1)
+        let byte = self.rope.char_to_byte(pos);
+        let (mut chunk, mut chunk_byte, mut chunk_char, _) = self.rope.chunk_at_byte(byte);
+        let mut gc = GraphemeCursor::new(byte, self.rope.len_bytes(), true);
+        loop {
+            match gc.prev_boundary(chunk, chunk_byte) {
+                Ok(None) => return 0,
+                Ok(Some(b)) => return chunk_char + byte_to_char_idx(chunk, b - chunk_byte),
+                // Only returned when chunk_byte > 0.
+                Err(GraphemeIncomplete::PrevChunk) => {
+                    (chunk, chunk_byte, chunk_char, _) = self.rope.chunk_at_byte(chunk_byte - 1);
+                }
+                Err(GraphemeIncomplete::PreContext(n)) => {
+                    let ctx = self.rope.chunk_at_byte(n - 1).0;
+                    gc.provide_context(ctx, n - ctx.len());
+                }
+                // Not produced for in-bounds offsets; step one char instead of panicking.
+                Err(_) => return pos.saturating_sub(1),
+            }
         }
     }
 
-    /// Next cursor stop. Treats `\r\n` as one unit.
+    /// Next cursor stop: one extended grapheme cluster forward.
     pub fn next_boundary(&self, pos: usize) -> usize {
         let len = self.len_chars();
-        if pos >= len {
-            len
-        } else if self.rope.get_char(pos) == Some('\r') && self.rope.get_char(pos + 1) == Some('\n')
-        {
-            pos + 2
-        } else {
-            pos + 1
+        let pos = pos.min(len);
+        let byte = self.rope.char_to_byte(pos);
+        let (mut chunk, mut chunk_byte, mut chunk_char, _) = self.rope.chunk_at_byte(byte);
+        let mut gc = GraphemeCursor::new(byte, self.rope.len_bytes(), true);
+        loop {
+            match gc.next_boundary(chunk, chunk_byte) {
+                Ok(None) => return len,
+                Ok(Some(b)) => return chunk_char + byte_to_char_idx(chunk, b - chunk_byte),
+                Err(GraphemeIncomplete::NextChunk) => {
+                    chunk_byte += chunk.len();
+                    (chunk, _, chunk_char, _) = self.rope.chunk_at_byte(chunk_byte);
+                }
+                Err(GraphemeIncomplete::PreContext(n)) => {
+                    let ctx = self.rope.chunk_at_byte(n - 1).0;
+                    gc.provide_context(ctx, n - ctx.len());
+                }
+                Err(_) => return (pos + 1).min(len),
+            }
         }
     }
 
@@ -349,6 +376,47 @@ mod tests {
         assert_eq!(b.prev_word_start(4), 0);
         assert_eq!(b.prev_word_start(0), 0);
         assert_eq!(Buffer::from_text("héllo wörld").next_word_end(0), 5); // Unicode letters
+        assert_eq!(Buffer::from_text("cafe\u{301} x").next_word_end(0), 5); // combining mark stays in the word
+        assert_eq!(Buffer::from_text("a-b").next_word_end(0), 1); // `-` separates, as in VS Code
+    }
+
+    #[test]
+    fn graphemes_move_as_one_unit() {
+        let family = "\u{1F469}\u{200D}\u{1F469}\u{200D}\u{1F467}"; // 5 chars, 1 grapheme
+        let b = Buffer::from_text(&format!("a{family}e\u{301}\u{1F1EE}\u{1F1E9}\r\n"));
+        let stops: Vec<usize> = std::iter::successors(Some(0), |&p| {
+            (p < b.len_chars()).then(|| b.next_boundary(p))
+        })
+        .collect();
+        assert_eq!(stops, [0, 1, 6, 8, 10, 12]);
+        let back: Vec<usize> =
+            std::iter::successors(Some(12), |&p| (p > 0).then(|| b.prev_boundary(p))).collect();
+        assert_eq!(back, [12, 10, 8, 6, 1, 0]);
+        assert_eq!(Buffer::default().next_boundary(0), 0);
+        assert_eq!(Buffer::default().prev_boundary(0), 0);
+    }
+
+    #[test]
+    fn graphemes_across_rope_chunks() {
+        // Large enough for many rope chunks, with clusters straddling chunk edges.
+        let text = "ab e\u{301}\u{1F44D}\u{1F3FD}\r\n\u{1F1EF}\u{1F1F5}".repeat(800);
+        let b = Buffer::from_text(&text);
+        let expected: Vec<usize> =
+            unicode_segmentation::UnicodeSegmentation::grapheme_indices(text.as_str(), true)
+                .map(|(byte, _)| text[..byte].chars().count())
+                .chain([b.len_chars()])
+                .collect();
+        let forward: Vec<usize> = std::iter::successors(Some(0), |&p| {
+            (p < b.len_chars()).then(|| b.next_boundary(p))
+        })
+        .collect();
+        assert_eq!(forward, expected);
+        let mut backward: Vec<usize> = std::iter::successors(Some(b.len_chars()), |&p| {
+            (p > 0).then(|| b.prev_boundary(p))
+        })
+        .collect();
+        backward.reverse();
+        assert_eq!(backward, expected);
     }
 
     #[test]
