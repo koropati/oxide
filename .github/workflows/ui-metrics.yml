@@ -9,6 +9,7 @@ on:
   pull_request:
     paths:
       - crates/oxide-ui/**
+      - crates/oxide-ui-iced/**
       - scripts/measure_ui.py
       - .github/workflows/ui-metrics.yml
 
@@ -33,7 +34,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev libxcb-xkb-dev libfontconfig-dev \
             xvfb mesa-vulkan-drivers fonts-dejavu-core
-      - run: cargo build --release --locked -p oxide-ui
+      - run: cargo build --release --locked -p oxide-ui -p oxide-ui-iced
       # A non-system Python: Ubuntu's and Homebrew's refuse pip installs (PEP 668).
       - uses: actions/setup-python@v7
         with:
@@ -43,12 +44,14 @@ jobs:
         shell: bash
         run: for i in $(seq 0 9999); do echo "    let value_$i = compute(\"héllo\", $i); // line $i"; done > sample.rs
       - name: Measure
-        timeout-minutes: 6 # 3 runs x ~30 s; anything longer is a hang
+        timeout-minutes: 15 # 2 binaries x (3 runs + 2 bench loops); longer is a hang
         shell: bash
         run: |
-          bin=target/release/oxide
-          [[ "$RUNNER_OS" == Windows ]] && bin=target/release/oxide.exe
-          run=(python -u scripts/measure_ui.py "$bin" sample.rs --idle 15 --runs 3)
-          # Force X11 under Xvfb; there is no Wayland compositor on the runner.
-          [[ "$RUNNER_OS" == Linux ]] && run=(env -u WAYLAND_DISPLAY xvfb-run -a -s "-screen 0 1280x800x24" "${run[@]}")
-          { echo "### ${{ matrix.os }}"; "${run[@]}"; } | tee -a "$GITHUB_STEP_SUMMARY"
+          ext=""
+          [[ "$RUNNER_OS" == Windows ]] && ext=.exe
+          for bin in oxide oxide-iced; do
+            run=(python -u scripts/measure_ui.py "target/release/$bin$ext" sample.rs --idle 15 --runs 3 --bench 300)
+            # Force X11 under Xvfb; there is no Wayland compositor on the runner.
+            [[ "$RUNNER_OS" == Linux ]] && run=(env -u WAYLAND_DISPLAY xvfb-run -a -s "-screen 0 1920x1080x24" "${run[@]}")
+            { echo "### ${{ matrix.os }}: $bin"; "${run[@]}"; echo; } | tee -a "$GITHUB_STEP_SUMMARY"
+          done

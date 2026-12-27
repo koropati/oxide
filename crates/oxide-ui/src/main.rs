@@ -59,9 +59,38 @@ struct Editor {
     started: Instant,
     measure: bool,
     first_frame_seen: bool,
+    bench: Option<Bench>,
+}
+
+/// `--bench-scroll N` / `--bench-type N`: same loop as the iced spike, for ADR-0001.
+struct Bench {
+    frames: usize,
+    typing: bool,
+    line: usize,
+    times: Vec<Instant>,
 }
 
 impl Editor {
+    fn bench_step(&mut self, cx: &mut Context<Self>) {
+        let Some(bench) = self.bench.as_mut() else {
+            return;
+        };
+        bench.times.push(Instant::now());
+        if bench.times.len() > bench.frames {
+            println!("{}", frame_stats(&bench.times));
+            cx.quit();
+            return;
+        }
+        if bench.typing {
+            let _ = execute(&mut self.doc, Command::Type("x".into()));
+        } else {
+            bench.line += 1;
+            self.scroll
+                .scroll_to_item_strict(bench.line, ScrollStrategy::Top);
+        }
+        cx.notify();
+    }
+
     fn on_key(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
         let key = &event.keystroke;
         let m = &key.modifiers;
@@ -241,6 +270,10 @@ impl Render for Editor {
                 });
             }
         }
+        if self.bench.is_some() {
+            let this = cx.entity();
+            window.on_next_frame(move |_, cx| this.update(cx, |editor, cx| editor.bench_step(cx)));
+        }
         let lines = self.doc.buffer().len_lines();
         let gutter = lines.to_string().len();
         let fg: Rgba = rgb(FG);
@@ -289,17 +322,58 @@ impl Render for Editor {
     }
 }
 
+/// Frame-to-frame intervals in ms (vsync caps the floor).
+fn frame_stats(frames: &[Instant]) -> String {
+    let mut ms: Vec<f64> = frames
+        .windows(2)
+        .map(|w| (w[1] - w[0]).as_secs_f64() * 1000.0)
+        .collect();
+    ms.sort_by(f64::total_cmp);
+    let avg = ms.iter().sum::<f64>() / ms.len().max(1) as f64;
+    let pick = |q: f64| {
+        ms.get(((ms.len() as f64 - 1.0) * q).round() as usize)
+            .copied()
+            .unwrap_or(0.0)
+    };
+    format!(
+        "frames {} avg-ms {avg:.1} p95-ms {:.1} max-ms {:.1}",
+        ms.len(),
+        pick(0.95),
+        pick(1.0)
+    )
+}
+
 fn main() {
     let started = Instant::now();
     let mut measure = false;
     let mut path = None;
-    for arg in std::env::args_os().skip(1) {
-        if arg == "--measure" {
-            measure = true;
-        } else {
-            path = Some(PathBuf::from(arg));
+    let mut bench = None;
+    let mut args = std::env::args_os().skip(1);
+    while let Some(arg) = args.next() {
+        match arg.to_str() {
+            Some("--measure") => measure = true,
+            Some(flag @ ("--bench-scroll" | "--bench-type")) => {
+                let Some(frames) = args
+                    .next()
+                    .and_then(|n| n.to_str()?.parse().ok())
+                    .filter(|&n: &usize| n > 0)
+                else {
+                    eprintln!("{flag} needs a frame count > 0");
+                    std::process::exit(2);
+                };
+                bench = Some(Bench {
+                    frames,
+                    typing: flag == "--bench-type",
+                    line: 0,
+                    times: Vec::new(),
+                });
+            }
+            _ => path = Some(PathBuf::from(arg)),
         }
     }
+    // Benchmarks run fullscreen: Wayland compositors stop frame callbacks for
+    // windows hidden behind others, which would stall the frame loop.
+    let fullscreen = bench.is_some();
     // LIMIT: opens before the window, on the main thread; move to a background task
     // with a loading state so big files never delay the first frame.
     let (doc, message) = match &path {
@@ -314,7 +388,11 @@ fn main() {
         cx.on_window_closed(|cx, _| cx.quit()).detach();
         let bounds = Bounds::centered(None, size(px(1000.), px(700.)), cx);
         let options = WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            window_bounds: Some(if fullscreen {
+                WindowBounds::Fullscreen(bounds)
+            } else {
+                WindowBounds::Windowed(bounds)
+            }),
             ..Default::default()
         };
         cx.open_window(options, move |window, cx| {
@@ -328,6 +406,7 @@ fn main() {
                 started,
                 measure,
                 first_frame_seen: false,
+                bench,
             });
             let focus = editor.read(cx).focus.clone();
             window.focus(&focus, cx);
