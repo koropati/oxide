@@ -81,10 +81,17 @@ impl Selections {
     }
 
     pub fn map(&self, tx: &Transaction) -> Self {
-        let mapped = self
+        let mut points: Vec<usize> = self
             .ranges
             .iter()
-            .map(|s| Selection::new(tx.map(s.anchor), tx.map(s.head)))
+            .flat_map(|s| [s.anchor, s.head])
+            .collect();
+        tx.map_many(&mut points);
+        let mapped = points
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&[anchor, head]| Selection::new(anchor, head))
             .collect();
         Self {
             ranges: normalize(mapped),

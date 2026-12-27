@@ -92,6 +92,29 @@ impl Transaction {
         }
         pos + added - removed
     }
+
+    /// [`Transaction::map`] for many offsets in one sorted sweep:
+    /// O((n + edits) log n) instead of O(n * edits), which matters with 10k cursors.
+    pub fn map_many(&self, positions: &mut [usize]) {
+        let mut order: Vec<usize> = (0..positions.len()).collect();
+        order.sort_unstable_by_key(|&i| positions[i]);
+        let (mut next, mut added, mut removed) = (0, 0, 0);
+        for i in order {
+            let pos = positions[i];
+            // Edits wholly before `pos` stay wholly before every larger offset too.
+            while let Some(e) = self.edits.get(next).filter(|e| e.range.end <= pos) {
+                added += e.inserted_len();
+                removed += e.range.len();
+                next += 1;
+            }
+            positions[i] = match self.edits.get(next) {
+                Some(e) if e.range.start <= pos => {
+                    e.range.start + added - removed + e.inserted_len()
+                }
+                _ => pos + added - removed,
+            };
+        }
+    }
 }
 
 #[cfg(test)]
@@ -126,6 +149,33 @@ mod tests {
     #[test]
     fn new_allows_touching_edits() {
         assert!(Transaction::new(vec![Edit::delete(0..1), Edit::delete(1..2)]).is_ok());
+    }
+
+    #[test]
+    fn map_many_matches_map() {
+        let txs = [
+            vec![Edit::replace(1..3, "XYZ"), Edit::insert(5, "!")],
+            vec![
+                Edit::insert(0, "ab"),
+                Edit::insert(0, "c"),
+                Edit::delete(0..2),
+                Edit::insert(4, ""),
+            ],
+            vec![
+                Edit::delete(2..6),
+                Edit::replace(6..6, "é🦀"),
+                Edit::delete(8..10),
+            ],
+            vec![],
+        ];
+        for edits in txs {
+            let tx = Transaction::new(edits).unwrap();
+            // Every offset, shuffled and with duplicates, to exercise the sort.
+            let mut many: Vec<usize> = (0..12).rev().chain([3, 7, 0, 11]).collect();
+            let expected: Vec<usize> = many.iter().map(|&p| tx.map(p)).collect();
+            tx.map_many(&mut many);
+            assert_eq!(many, expected, "{tx:?}");
+        }
     }
 
     #[test]
