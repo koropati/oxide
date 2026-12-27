@@ -30,10 +30,11 @@ use iced::{
     event, window,
 };
 use verdigris_application::{
-    Close, Command, LineCol, LineEnding, MAX_FILES, SearchHit, Workspace, copy_text, cut, execute,
-    search, workspace_files,
+    Close, Command, Highlighted, LineCol, LineEnding, MAX_FILES, SearchHit, Workspace, copy_text,
+    cut, execute, highlight_window, search, workspace_files,
 };
 use verdigris_fs::LocalFs;
+use verdigris_syntax::TreeSitter;
 
 use editor::{LINE_HEIGHT, SCROLL_ID};
 use explorer::Explorer;
@@ -283,6 +284,11 @@ struct App {
     height: f32,
     /// Measured monospace cell width, for mapping clicks to columns.
     char_width: f32,
+    highlighter: TreeSitter,
+    /// Highlighted lines per file, valid for one document version. Filled lazily
+    /// from `view` (hence the RefCell): only files actually shown get parsed.
+    highlights:
+        std::cell::RefCell<std::collections::HashMap<PathBuf, (u64, std::rc::Rc<Highlighted>)>>,
     started: Instant,
     config: Config,
     first_frame_seen: bool,
@@ -355,6 +361,8 @@ impl App {
             top: 0.0,
             height: 1200.0,
             char_width: editor::measure_char_width(),
+            highlighter: TreeSitter::default(),
+            highlights: Default::default(),
             started,
             config,
             first_frame_seen: false,
@@ -706,6 +714,12 @@ impl App {
             Close::Closed => {
                 self.pending_discard = None;
                 self.message.clear();
+                // Versions restart when a file is reopened, so a closed file's
+                // cached colors could match a different text later: drop them.
+                let tabs = self.workspace.tabs();
+                self.highlights
+                    .borrow_mut()
+                    .retain(|path, _| tabs.iter().any(|t| t.path() == Some(path.as_path())));
                 self.reset_scroll()
             }
             Close::Unsaved => {
@@ -1168,10 +1182,36 @@ impl App {
             .into()
     }
 
+    /// Colors for the tab's visible lines, recomputed only when its text changed
+    /// or the view scrolled past the highlighted window.
+    fn spans_for(&self, tab: &verdigris_application::Tab) -> Option<std::rc::Rc<Highlighted>> {
+        let path = tab.path()?;
+        let version = tab.doc().version();
+        let lines = tab.doc().buffer().len_lines();
+        let first = ((self.top / LINE_HEIGHT).floor().max(0.0) as usize).min(lines);
+        let visible = first..(first + (self.height / LINE_HEIGHT).ceil() as usize + 2).min(lines);
+        let mut cache = self.highlights.borrow_mut();
+        if let Some((v, hl)) = cache.get(path)
+            && *v == version
+            && hl.covers(&visible)
+        {
+            return Some(hl.clone());
+        }
+        let hl = std::rc::Rc::new(highlight_window(
+            &self.highlighter,
+            path,
+            tab.doc(),
+            visible,
+        )?);
+        cache.insert(path.to_path_buf(), (version, hl.clone()));
+        Some(hl)
+    }
+
     fn editor_area(&self) -> Element<'_, Message> {
         match self.workspace.active() {
             Some(tab) => editor::view(
                 tab.doc(),
+                self.spans_for(tab).as_deref(),
                 self.top,
                 self.height,
                 Message::Scrolled,
