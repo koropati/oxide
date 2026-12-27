@@ -1,0 +1,283 @@
+//! Open editors (tabs) and the use cases around them.
+
+use std::path::{Path, PathBuf};
+
+use verdigris_domain::Document;
+
+use crate::files::{FileError, FileSystem, open, save};
+
+/// One open editor: a document, where it lives, and what was last saved.
+#[derive(Debug, Clone)]
+pub struct Tab {
+    path: Option<PathBuf>,
+    doc: Document,
+    saved_version: u64,
+}
+
+impl Tab {
+    pub fn path(&self) -> Option<&Path> {
+        self.path.as_deref()
+    }
+
+    pub fn doc(&self) -> &Document {
+        &self.doc
+    }
+
+    pub fn doc_mut(&mut self) -> &mut Document {
+        &mut self.doc
+    }
+
+    /// Has text changed since it was opened or last saved?
+    pub fn is_dirty(&self) -> bool {
+        self.doc.version() != self.saved_version
+    }
+
+    pub fn title(&self) -> String {
+        match self.path.as_deref().and_then(Path::file_name) {
+            Some(name) => name.to_string_lossy().into_owned(),
+            None => "Untitled".into(),
+        }
+    }
+}
+
+/// Outcome of [`Workspace::close`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Close {
+    Closed,
+    /// Not closed: it has unsaved changes. Ask, then close again with `discard`.
+    Unsaved,
+}
+
+#[derive(Debug, Default)]
+pub struct Workspace {
+    tabs: Vec<Tab>,
+    active: Option<usize>,
+}
+
+impl Workspace {
+    pub fn tabs(&self) -> &[Tab] {
+        &self.tabs
+    }
+
+    pub fn active_index(&self) -> Option<usize> {
+        self.active
+    }
+
+    pub fn active(&self) -> Option<&Tab> {
+        self.tabs.get(self.active?)
+    }
+
+    pub fn active_mut(&mut self) -> Option<&mut Tab> {
+        self.tabs.get_mut(self.active?)
+    }
+
+    /// Open `path` in a new tab, or focus it if it is already open.
+    // LIMIT: compares paths as given, so `a/../b.rs` and `b.rs` open twice; normalise
+    // through the FileSystem port when symlinked or relative workspaces show up.
+    pub fn open(&mut self, fs: &impl FileSystem, path: &Path) -> Result<(), FileError> {
+        if let Some(i) = self
+            .tabs
+            .iter()
+            .position(|t| t.path.as_deref() == Some(path))
+        {
+            self.active = Some(i);
+            return Ok(());
+        }
+        let doc = open(fs, path)?;
+        self.push(Tab {
+            path: Some(path.to_path_buf()),
+            doc,
+            saved_version: 0,
+        });
+        Ok(())
+    }
+
+    pub fn new_untitled(&mut self) {
+        self.push(Tab {
+            path: None,
+            doc: Document::new(""),
+            saved_version: 0,
+        });
+    }
+
+    fn push(&mut self, tab: Tab) {
+        self.tabs.push(tab);
+        self.active = Some(self.tabs.len() - 1);
+    }
+
+    /// Out-of-range indexes are ignored.
+    pub fn activate(&mut self, index: usize) {
+        if index < self.tabs.len() {
+            self.active = Some(index);
+        }
+    }
+
+    /// Ctrl+Tab / Ctrl+Shift+Tab, wrapping around.
+    pub fn cycle(&mut self, forward: bool) {
+        let (Some(i), n) = (self.active, self.tabs.len()) else {
+            return;
+        };
+        self.active = Some(if forward {
+            (i + 1) % n
+        } else {
+            (i + n - 1) % n
+        });
+    }
+
+    /// Close a tab; refuses tabs with unsaved changes unless `discard`.
+    /// Like VS Code, focus moves to the tab that takes the closed one's place.
+    pub fn close(&mut self, index: usize, discard: bool) -> Close {
+        let Some(tab) = self.tabs.get(index) else {
+            return Close::Closed;
+        };
+        if tab.is_dirty() && !discard {
+            return Close::Unsaved;
+        }
+        self.tabs.remove(index);
+        self.active = match self.active {
+            _ if self.tabs.is_empty() => None,
+            Some(a) if a > index => Some(a - 1),
+            Some(a) => Some(a.min(self.tabs.len() - 1)),
+            None => None,
+        };
+        Close::Closed
+    }
+
+    /// Save the active tab. `Ok(None)` when there is nothing to save to
+    /// (no tab, or an untitled one).
+    // LIMIT: no "Save As" yet, so untitled tabs cannot be saved; needs a file dialog.
+    pub fn save_active(&mut self, fs: &impl FileSystem) -> Result<Option<PathBuf>, FileError> {
+        let Some(tab) = self.active_mut() else {
+            return Ok(None);
+        };
+        let Some(path) = tab.path.clone() else {
+            return Ok(None);
+        };
+        save(fs, &path, &tab.doc)?;
+        tab.saved_version = tab.doc.version();
+        Ok(Some(path))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+    use std::io;
+
+    use super::*;
+    use crate::{Command, DirEntry, execute};
+
+    #[derive(Default)]
+    struct MemFs(RefCell<HashMap<PathBuf, Vec<u8>>>);
+
+    impl FileSystem for MemFs {
+        fn read(&self, path: &Path) -> io::Result<Vec<u8>> {
+            self.0
+                .borrow()
+                .get(path)
+                .cloned()
+                .ok_or_else(|| io::ErrorKind::NotFound.into())
+        }
+        fn write_atomic(&self, path: &Path, contents: &[u8]) -> io::Result<()> {
+            self.0.borrow_mut().insert(path.into(), contents.to_vec());
+            Ok(())
+        }
+        fn list_dir(&self, _dir: &Path) -> io::Result<Vec<DirEntry>> {
+            Ok(Vec::new())
+        }
+    }
+
+    fn fs_with(files: &[(&str, &str)]) -> MemFs {
+        let fs = MemFs::default();
+        for (p, text) in files {
+            fs.write_atomic(Path::new(p), text.as_bytes()).unwrap();
+        }
+        fs
+    }
+
+    fn titles(w: &Workspace) -> Vec<String> {
+        w.tabs().iter().map(Tab::title).collect()
+    }
+
+    #[test]
+    fn opening_twice_focuses_the_existing_tab() {
+        let fs = fs_with(&[("src/a.rs", "a"), ("b.rs", "b")]);
+        let mut w = Workspace::default();
+        w.open(&fs, Path::new("src/a.rs")).unwrap();
+        w.open(&fs, Path::new("b.rs")).unwrap();
+        w.open(&fs, Path::new("src/a.rs")).unwrap();
+        assert_eq!(titles(&w), ["a.rs", "b.rs"]);
+        assert_eq!(w.active_index(), Some(0));
+        assert!(w.open(&fs, Path::new("missing.rs")).is_err());
+        assert_eq!(w.tabs().len(), 2);
+    }
+
+    #[test]
+    fn dirty_tab_is_not_closed_without_discard() {
+        let fs = fs_with(&[("a.rs", "a")]);
+        let mut w = Workspace::default();
+        w.open(&fs, Path::new("a.rs")).unwrap();
+        let tab = w.active_mut().unwrap();
+        execute(tab.doc_mut(), Command::Type("x".into())).unwrap();
+        assert!(w.active().unwrap().is_dirty());
+
+        assert_eq!(w.close(0, false), Close::Unsaved);
+        assert_eq!(w.tabs().len(), 1);
+        assert_eq!(w.close(0, true), Close::Closed);
+        assert!(w.active().is_none());
+    }
+
+    #[test]
+    fn save_clears_dirty_and_writes_file() {
+        let fs = fs_with(&[("a.rs", "a")]);
+        let mut w = Workspace::default();
+        w.open(&fs, Path::new("a.rs")).unwrap();
+        execute(w.active_mut().unwrap().doc_mut(), Command::Type("x".into())).unwrap();
+        assert_eq!(w.save_active(&fs).unwrap(), Some(PathBuf::from("a.rs")));
+        assert!(!w.active().unwrap().is_dirty());
+        assert_eq!(fs.read(Path::new("a.rs")).unwrap(), b"xa");
+        assert_eq!(w.close(0, false), Close::Closed);
+    }
+
+    #[test]
+    fn untitled_tabs_have_nothing_to_save_to() {
+        let fs = MemFs::default();
+        let mut w = Workspace::default();
+        assert_eq!(w.save_active(&fs).unwrap(), None);
+        w.new_untitled();
+        assert_eq!(titles(&w), ["Untitled"]);
+        assert_eq!(w.save_active(&fs).unwrap(), None);
+    }
+
+    #[test]
+    fn closing_moves_focus_like_vs_code() {
+        let fs = fs_with(&[("a", ""), ("b", ""), ("c", "")]);
+        let mut w = Workspace::default();
+        for p in ["a", "b", "c"] {
+            w.open(&fs, Path::new(p)).unwrap();
+        }
+        w.activate(1);
+        w.close(1, false); // active closed: the right neighbour takes its place
+        assert_eq!(w.active().map(Tab::title).as_deref(), Some("c"));
+        w.close(0, false); // closing a tab left of the active one keeps focus on it
+        assert_eq!(w.active().map(Tab::title).as_deref(), Some("c"));
+        w.close(0, false);
+        assert_eq!(w.active_index(), None);
+    }
+
+    #[test]
+    fn cycle_wraps_and_activate_ignores_bad_index() {
+        let fs = fs_with(&[("a", ""), ("b", "")]);
+        let mut w = Workspace::default();
+        w.cycle(true); // no tabs: nothing happens
+        w.open(&fs, Path::new("a")).unwrap();
+        w.open(&fs, Path::new("b")).unwrap();
+        w.cycle(true);
+        assert_eq!(w.active_index(), Some(0));
+        w.cycle(false);
+        assert_eq!(w.active_index(), Some(1));
+        w.activate(9);
+        assert_eq!(w.active_index(), Some(1));
+    }
+}

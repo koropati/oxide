@@ -35,7 +35,8 @@ Legenda: ✅ selesai · ⏳ berikutnya · ☐ belum
 - ✅ Spike pembanding iced + `tiny-skia` (renderer CPU); ADR-0001 **Accepted: iced**, startup 54–63 ms, RAM idle 27 MiB, tanpa driver GPU. Spike gpui dihapus
 - ☐ Renderer wgpu opsional (`ICED_BACKEND=wgpu`) untuk layar 4K/Retina, setelah diukur di perangkat fisik
 - ⏳ `verdigris-ui` (iced): ✅ window, editor view tervirtualisasi, cursor & selection, scroll mengikuti cursor; ✅ clipboard (copy/cut baris penuh tanpa seleksi, paste sebagai satu langkah undo); ☐ mouse (klik, drag, Alt+klik), IME, buka/simpan di background
-- ☐ Tab bar, status bar, command palette, file tree panel (+ file watcher `notify`, debounce, rename-atomik)
+- ✅ Workbench: menu bar (File/Edit/View/Help), explorer (tree lazy, gitignore diredupkan), tab dengan penanda belum-disimpan dan proteksi tutup, toggle sidebar (Ctrl+B) dan panel Output (Ctrl+J), status bar; RAM idle 30 MiB, frame pertama ~75 ms
+- ☐ Mouse di editor (klik, drag, Alt+klik), command palette, Save As (dialog file), file watcher (`notify`)
 - ☐ Syntax highlighting `tree-sitter` (incremental parse, grammar di-load lazy)
 - ☐ Loader tema JSON VS Code (JSONC) dan keymap VS Code (`key`/`mac`/`when` subset)
 

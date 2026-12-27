@@ -2,12 +2,14 @@
 //! through [`execute`]; they never build transactions themselves.
 
 mod files;
+mod workspace;
 
 use std::ops::Range;
 
 pub use files::{DirEntry, FileError, FileSystem, list_dir, open, save};
 use verdigris_domain::{Buffer, Edit, Result, Transaction, UndoGroup};
 pub use verdigris_domain::{Document, DomainError, LineCol, LineEnding, Selection, Selections};
+pub use workspace::{Close, Tab, Workspace};
 
 /// Where a cursor goes; see [`Command::Move`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
