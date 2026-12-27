@@ -43,6 +43,31 @@ impl FileSystem for LocalFs {
         Ok(entries)
     }
 
+    fn walk_files(&self, root: &Path, limit: usize) -> io::Result<Vec<PathBuf>> {
+        fs::metadata(root)?; // a missing root is an error, not an empty workspace
+        let walk = ignore::WalkBuilder::new(root)
+            .hidden(false)
+            // Prune VCS metadata whole instead of listing then dropping its files.
+            .filter_entry(|e| {
+                !e.file_name()
+                    .to_str()
+                    .is_some_and(|n| ALWAYS_HIDDEN.contains(&n))
+            })
+            .build();
+        let mut files = Vec::new();
+        for entry in walk {
+            // Unreadable subfolders are skipped, like in the explorer.
+            let Ok(entry) = entry else { continue };
+            if entry.file_type().is_some_and(|t| t.is_file()) {
+                files.push(entry.into_path());
+                if files.len() >= limit {
+                    break;
+                }
+            }
+        }
+        Ok(files)
+    }
+
     /// Write a sibling temp file, fsync it, then rename it over the target.
     /// A crash mid-save leaves the old file intact.
     // LIMIT: rename gives the file a new inode, so hard links split and owner/ACLs/xattrs
@@ -213,6 +238,53 @@ mod tests {
             ("target", true, true),
         ];
         assert_eq!(got, expected.map(|(n, d, i)| (n.to_string(), d, i)));
+    }
+
+    #[test]
+    fn walk_files_skips_vcs_and_gitignored_and_respects_limit() {
+        let dir = TempDir::new("walk");
+        for d in [".git/objects", "src/deep", "target"] {
+            fs::create_dir_all(dir.0.join(d)).unwrap();
+        }
+        for f in [
+            ".gitignore",
+            ".git/objects/x",
+            "src/a.rs",
+            "src/deep/b.rs",
+            "target/out",
+            ".env",
+        ] {
+            fs::write(
+                dir.0.join(f),
+                if f == ".gitignore" { "target/\n" } else { "" },
+            )
+            .unwrap();
+        }
+        let rel = |v: Vec<PathBuf>| {
+            let mut v: Vec<String> = v
+                .iter()
+                .map(|p| {
+                    p.strip_prefix(&dir.0)
+                        .unwrap()
+                        .to_string_lossy()
+                        .replace('\\', "/")
+                })
+                .collect();
+            v.sort();
+            v
+        };
+        assert_eq!(
+            rel(LocalFs.walk_files(&dir.0, 100).unwrap()),
+            [".env", ".gitignore", "src/a.rs", "src/deep/b.rs"]
+        );
+        assert_eq!(LocalFs.walk_files(&dir.0, 2).unwrap().len(), 2);
+        assert_eq!(
+            LocalFs
+                .walk_files(&dir.0.join("nope"), 10)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::NotFound
+        );
     }
 
     #[test]

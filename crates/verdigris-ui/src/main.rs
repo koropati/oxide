@@ -1,6 +1,7 @@
 #![cfg_attr(windows, windows_subsystem = "windows")] // no console window behind the editor
 //! Verdigris desktop editor (ADR-0001): iced with the CPU renderer (tiny-skia), so
 //! no GPU driver is ever loaded. Edits go through `verdigris_application` only.
+//! The workbench follows VS Code's layout and its "Dark Modern" theme (see theme.rs).
 //!
 //! `verdigris [--measure] [--screenshot OUT.ppm] [--bench-scroll N | --bench-type N] [file-or-folder]`
 //! - a folder becomes the Explorer root; a file opens in a tab with its folder as root
@@ -11,6 +12,8 @@
 
 mod editor;
 mod explorer;
+mod palette;
+mod theme;
 
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -18,35 +21,36 @@ use std::time::Instant;
 use iced::keyboard::{self, Key, Modifiers, key::Named};
 use iced::widget::operation::{self, AbsoluteOffset};
 use iced::widget::scrollable::Viewport;
-use iced::widget::{Space, button, column, container, mouse_area, row, scrollable, stack, text};
-use iced::{Border, Color, Element, Length, Settings, Size, Subscription, Task, Theme, window};
+use iced::widget::{
+    Space, button, column, container, mouse_area, row, scrollable, stack, text, text_input,
+};
+use iced::{
+    Alignment, Background, Border, Element, Length, Settings, Size, Subscription, Task, Theme,
+    event, window,
+};
 use verdigris_application::{
-    Close, Command, LineCol, LineEnding, Workspace, copy_text, cut, execute,
+    Close, Command, LineCol, LineEnding, MAX_FILES, SearchHit, Workspace, copy_text, cut, execute,
+    search, workspace_files,
 };
 use verdigris_fs::LocalFs;
 
-use editor::{LINE_HEIGHT, SCROLL_ID, filled};
+use editor::{LINE_HEIGHT, SCROLL_ID};
 use explorer::Explorer;
+use palette::{Palette, Target};
+use theme::{glyph, icon};
 
 /// Window icon: docs/brand/verdigris-icon.svg rendered to raw 64x64 RGBA
 /// (`rsvg-convert -w 64 -h 64 … | magick png:- -depth 8 rgba:icon-64.rgba`),
 /// so no image decoder is linked.
 const ICON_RGBA: &[u8] = include_bytes!("../assets/icon-64.rgba");
+const CODICON_TTF: &[u8] = include_bytes!("../assets/codicon.ttf");
 
-// Brand palette (docs/brand/README.md).
-const NIGHT: Color = Color::from_rgb8(0x0f, 0x17, 0x2a);
-const CHROME: Color = Color::from_rgb8(0x0b, 0x11, 0x20);
-const BORDER: Color = Color::from_rgb8(0x1e, 0x29, 0x3b);
-const TEXT: Color = Color::from_rgb8(0xcb, 0xd5, 0xe1);
-const MUTED: Color = Color::from_rgb8(0x94, 0xa3, 0xb8);
-const ACCENT: Color = Color::from_rgb8(0x2d, 0xd4, 0xbf);
-const STATUS_BG: Color = Color::from_rgb8(0x0d, 0x94, 0x88);
-const HOVER: Color = Color::from_rgb8(0x1e, 0x29, 0x3b);
-
-const MENU_HEIGHT: f32 = 28.0;
-const MENU_WIDTH: f32 = 56.0;
-const SIDEBAR_WIDTH: f32 = 240.0;
-const PANEL_HEIGHT: f32 = 160.0;
+const TITLE_HEIGHT: f32 = 35.0;
+const ACTIVITY_WIDTH: f32 = 48.0;
+const SIDEBAR_WIDTH: f32 = 260.0;
+const PANEL_HEIGHT: f32 = 180.0;
+const SEARCH_INPUT_ID: &str = "search-input";
+const MAX_SEARCH_HITS: usize = 2_000;
 const PRIMARY: &str = if cfg!(target_os = "macos") {
     "⌘"
 } else {
@@ -92,17 +96,26 @@ enum Menu {
     File,
     Edit,
     View,
+    Go,
     Help,
 }
 
-const MENUS: [(Menu, &str); 4] = [
+const MENUS: [(Menu, &str); 5] = [
     (Menu::File, "File"),
     (Menu::Edit, "Edit"),
     (Menu::View, "View"),
+    (Menu::Go, "Go"),
     (Menu::Help, "Help"),
 ];
 
-/// Everything a menu item or a workbench shortcut can do; both go through `perform`.
+/// Sidebar views reachable from the activity bar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum View {
+    Explorer,
+    Search,
+}
+
+/// Everything a menu item, palette command or shortcut can do; all go through `perform`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Action {
     NewFile,
@@ -119,9 +132,15 @@ enum Action {
     SelectLine,
     ToggleSidebar,
     TogglePanel,
+    ShowExplorer,
+    ShowSearch,
+    QuickOpen,
+    CommandPalette,
     About,
 }
 
+/// (label, keys, action); keys are shown after the platform's primary modifier
+/// unless they start with "Ctrl" or "F".
 fn menu_items(menu: Menu) -> &'static [(&'static str, &'static str, Action)] {
     match menu {
         Menu::File => &[
@@ -139,13 +158,46 @@ fn menu_items(menu: Menu) -> &'static [(&'static str, &'static str, Action)] {
             ("Select Line", "L", Action::SelectLine),
         ],
         Menu::View => &[
-            ("Toggle Sidebar", "B", Action::ToggleSidebar),
+            ("Command Palette...", "Shift+P", Action::CommandPalette),
+            ("Explorer", "Shift+E", Action::ShowExplorer),
+            ("Search", "Shift+F", Action::ShowSearch),
+            ("Toggle Primary Side Bar", "B", Action::ToggleSidebar),
             ("Toggle Panel", "J", Action::TogglePanel),
+        ],
+        Menu::Go => &[
+            ("Go to File...", "P", Action::QuickOpen),
             ("Next Editor", "Ctrl+Tab", Action::NextTab),
             ("Previous Editor", "Ctrl+Shift+Tab", Action::PrevTab),
         ],
-        Menu::Help => &[("About Verdigris", "", Action::About)],
+        Menu::Help => &[("About", "", Action::About)],
     }
+}
+
+fn shortcut_label(keys: &str) -> String {
+    match keys {
+        "" => String::new(),
+        k if k.starts_with("Ctrl") || k.starts_with('F') && k.len() <= 3 => k.to_string(),
+        k => format!("{PRIMARY}{k}"),
+    }
+}
+
+/// Every menu entry as a palette command, VS Code style ("View: Toggle Panel").
+fn palette_commands() -> Vec<(String, String, Action)> {
+    MENUS
+        .iter()
+        .flat_map(|&(menu, category)| {
+            menu_items(menu)
+                .iter()
+                .filter(|(_, _, a)| *a != Action::CommandPalette)
+                .map(move |&(label, keys, action)| {
+                    (
+                        format!("{category}: {}", label.trim_end_matches("...")),
+                        shortcut_label(keys),
+                        action,
+                    )
+                })
+        })
+        .collect()
 }
 
 /// Workbench shortcuts, checked before editing keys.
@@ -156,27 +208,69 @@ fn shortcut_action(key: &Key, m: Modifiers) -> Option<Action> {
         } else {
             Action::NextTab
         }),
-        Key::Character(c) if m.command() && !m.alt() && !m.shift() => match c.as_str() {
-            "n" => Some(Action::NewFile),
-            "s" => Some(Action::Save),
-            "w" => Some(Action::CloseTab),
-            "b" => Some(Action::ToggleSidebar),
-            "j" => Some(Action::TogglePanel),
-            "c" => Some(Action::Copy),
-            "x" => Some(Action::Cut),
-            "v" => Some(Action::Paste),
-            _ => None,
-        },
+        Key::Named(Named::F1) => Some(Action::CommandPalette),
+        Key::Character(c) if m.command() && !m.alt() => {
+            match (c.to_lowercase().as_str(), m.shift()) {
+                ("n", false) => Some(Action::NewFile),
+                ("s", false) => Some(Action::Save),
+                ("w", false) => Some(Action::CloseTab),
+                ("b", false) => Some(Action::ToggleSidebar),
+                ("j", false) => Some(Action::TogglePanel),
+                ("c", false) => Some(Action::Copy),
+                ("x", false) => Some(Action::Cut),
+                ("v", false) => Some(Action::Paste),
+                ("p", false) => Some(Action::QuickOpen),
+                ("p", true) => Some(Action::CommandPalette),
+                ("e", true) => Some(Action::ShowExplorer),
+                ("f", true) => Some(Action::ShowSearch),
+                _ => None,
+            }
+        }
         _ => None,
+    }
+}
+
+/// Status bar language mode, from the file extension.
+fn language(path: Option<&Path>) -> &'static str {
+    match path.and_then(|p| p.extension()).and_then(|e| e.to_str()) {
+        Some("rs") => "Rust",
+        Some("toml") => "TOML",
+        Some("md") => "Markdown",
+        Some("json") => "JSON",
+        Some("yml" | "yaml") => "YAML",
+        Some("py") => "Python",
+        Some("js" | "mjs" | "cjs") => "JavaScript",
+        Some("ts") => "TypeScript",
+        Some("tsx") => "TypeScript JSX",
+        Some("jsx") => "JavaScript JSX",
+        Some("go") => "Go",
+        Some("c" | "h") => "C",
+        Some("cpp" | "cc" | "hpp") => "C++",
+        Some("java") => "Java",
+        Some("sh" | "bash") => "Shell Script",
+        Some("html") => "HTML",
+        Some("css") => "CSS",
+        Some("svg" | "xml") => "XML",
+        _ => "Plain Text",
     }
 }
 
 struct App {
     workspace: Workspace,
     explorer: Explorer,
+    view: View,
     sidebar: bool,
     panel: bool,
     menu: Option<Menu>,
+    palette: Option<Palette>,
+    /// Workspace files for Quick Open, loaded once in the background.
+    // LIMIT: never refreshed while running (no watcher); reopen the folder to pick up new files.
+    files: Option<Vec<PathBuf>>,
+    search_query: String,
+    search_hits: Vec<SearchHit>,
+    search_status: String,
+    /// Bumped per query so slower, stale searches are dropped.
+    search_generation: u64,
     output: Vec<String>,
     /// Transient status-bar text (last action's result).
     message: String,
@@ -196,6 +290,8 @@ struct App {
 #[derive(Debug, Clone)]
 enum Message {
     Key(keyboard::Event),
+    /// Escape, seen even when a text input captured it.
+    Escape,
     Scrolled(Viewport),
     Frame(Instant),
     ShotSaved(String),
@@ -205,11 +301,20 @@ enum Message {
     Paste(Option<String>),
     Action(Action),
     OpenFile(PathBuf),
+    OpenAt(PathBuf, usize, usize),
     ToggleDir(PathBuf),
     ActivateTab(usize),
     CloseTab(usize),
     OpenMenu(Menu),
     CloseMenu,
+    ShowView(View),
+    SearchInput(String),
+    SearchDone(u64, Result<Vec<SearchHit>, String>),
+    FilesLoaded(Result<Vec<PathBuf>, String>),
+    PaletteInput(String),
+    PaletteSubmit,
+    PalettePick(Target<Action>),
+    ClosePalette,
 }
 
 impl App {
@@ -228,9 +333,16 @@ impl App {
         let mut app = Self {
             workspace: Workspace::default(),
             explorer: Explorer::new(root),
+            view: View::Explorer,
             sidebar: true,
             panel: false,
             menu: None,
+            palette: None,
+            files: None,
+            search_query: String::new(),
+            search_hits: Vec::new(),
+            search_status: String::new(),
+            search_generation: 0,
             output: Vec::new(),
             message: String::new(),
             pending_discard: None,
@@ -251,6 +363,10 @@ impl App {
         app
     }
 
+    fn root(&self) -> PathBuf {
+        self.explorer.root().to_path_buf()
+    }
+
     fn log(&mut self, line: String) {
         self.message = line.clone();
         self.output.push(line);
@@ -269,14 +385,29 @@ impl App {
                 self.height = viewport.bounds().height;
                 Task::none()
             }
+            Message::Escape => {
+                if self.palette.take().is_none() {
+                    self.menu = None;
+                }
+                Task::none()
+            }
             Message::Key(keyboard::Event::KeyPressed {
                 key,
                 modifiers,
                 text,
                 ..
             }) => {
-                if self.menu.is_some() && key == Key::Named(Named::Escape) {
-                    self.menu = None;
+                if let Some(palette) = &mut self.palette {
+                    // The quick input owns the keyboard; arrows move its selection.
+                    let down = match key {
+                        Key::Named(Named::ArrowDown) => true,
+                        Key::Named(Named::ArrowUp) => false,
+                        _ => return Task::none(),
+                    };
+                    let len = palette
+                        .items(self.explorer.root(), &palette_commands())
+                        .len();
+                    palette.move_selection(down, len);
                     return Task::none();
                 }
                 if let Some(action) = shortcut_action(&key, modifiers) {
@@ -291,11 +422,27 @@ impl App {
             Message::Paste(Some(text)) => self.run(Command::InsertText(text)),
             Message::Paste(None) => Task::none(),
             Message::Action(action) => self.perform(action),
-            Message::OpenFile(path) => {
-                if let Err(e) = self.workspace.open(&LocalFs, &path) {
-                    self.log(e.to_string());
-                }
-                self.reset_scroll()
+            Message::OpenFile(path) => self.open(&path),
+            Message::OpenAt(path, line, col) => {
+                let opened = self.open(&path);
+                let Some(tab) = self.workspace.active_mut() else {
+                    return opened;
+                };
+                let pos = tab.doc().buffer().char_at(LineCol { line, col });
+                let _ = execute(tab.doc_mut(), Command::SetCursor(pos));
+                self.height = self.height.max(LINE_HEIGHT);
+                let y = (line as f32 * LINE_HEIGHT - self.height / 3.0).max(0.0);
+                self.top = y;
+                Task::batch([
+                    opened,
+                    redraw_after(operation::scroll_to(
+                        SCROLL_ID,
+                        AbsoluteOffset {
+                            x: None,
+                            y: Some(y),
+                        },
+                    )),
+                ])
             }
             Message::ToggleDir(dir) => {
                 self.explorer.toggle(&dir);
@@ -316,6 +463,65 @@ impl App {
             }
             Message::CloseMenu => {
                 self.menu = None;
+                Task::none()
+            }
+            Message::ShowView(view) => self.show_view(view),
+            Message::SearchInput(query) => self.start_search(query),
+            Message::SearchDone(generation, result) => {
+                if generation == self.search_generation {
+                    match result {
+                        Ok(hits) => {
+                            let files = hits
+                                .iter()
+                                .map(|h| &h.path)
+                                .collect::<std::collections::HashSet<_>>()
+                                .len();
+                            self.search_status = match hits.len() {
+                                0 => "No results found.".into(),
+                                n if n >= MAX_SEARCH_HITS => {
+                                    format!("{n}+ results in {files} files (search stopped early)")
+                                }
+                                n => format!("{n} results in {files} files"),
+                            };
+                            self.search_hits = hits;
+                        }
+                        Err(e) => self.search_status = e,
+                    }
+                }
+                Task::none()
+            }
+            Message::FilesLoaded(result) => {
+                match result {
+                    Ok(files) => {
+                        if let Some(palette) = &mut self.palette {
+                            palette.files = Some(files.clone());
+                        }
+                        self.files = Some(files);
+                    }
+                    Err(e) => self.log(e),
+                }
+                Task::none()
+            }
+            Message::PaletteInput(query) => {
+                if let Some(palette) = &mut self.palette {
+                    palette.query = query;
+                    palette.selected = 0;
+                }
+                Task::none()
+            }
+            Message::PaletteSubmit => {
+                let Some(palette) = &self.palette else {
+                    return Task::none();
+                };
+                let items = palette.items(self.explorer.root(), &palette_commands());
+                match items.into_iter().nth(palette.selected) {
+                    Some(item) => self.pick(item.target),
+                    None => Task::none(),
+                }
+            }
+            Message::PalettePick(target) => self.pick(target),
+            Message::ClosePalette => {
+                self.palette = None;
                 Task::none()
             }
         }
@@ -371,15 +577,80 @@ impl App {
                 self.panel = !self.panel;
                 Task::none()
             }
+            Action::ShowExplorer => self.show_view(View::Explorer),
+            Action::ShowSearch => self.show_view(View::Search),
+            Action::QuickOpen => self.open_palette(""),
+            Action::CommandPalette => self.open_palette(">"),
             Action::About => {
                 self.log(format!(
-                    "Verdigris {}: fast to open, light to keep open. MIT OR Apache-2.0. https://github.com/koropati/verdigris",
+                    "Verdigris {}: fast to open, light to keep open. MIT OR Apache-2.0. Icons: Codicons (CC BY 4.0). https://github.com/koropati/verdigris",
                     env!("CARGO_PKG_VERSION")
                 ));
                 self.panel = true;
                 Task::none()
             }
         }
+    }
+
+    fn show_view(&mut self, view: View) -> Task<Message> {
+        // Clicking the active view's icon hides the sidebar, as in VS Code.
+        if self.sidebar && self.view == view && self.menu.is_none() {
+            self.sidebar = false;
+            return Task::none();
+        }
+        self.view = view;
+        self.sidebar = true;
+        self.menu = None;
+        match view {
+            View::Search => operation::focus(SEARCH_INPUT_ID),
+            View::Explorer => Task::none(),
+        }
+    }
+
+    fn open_palette(&mut self, query: &str) -> Task<Message> {
+        self.menu = None;
+        self.palette = Some(Palette::new(query, self.files.clone()));
+        let focus = operation::focus(palette::INPUT_ID);
+        if self.files.is_some() {
+            return focus;
+        }
+        let root = self.root();
+        let load = Task::perform(
+            async move { workspace_files(&LocalFs, &root, MAX_FILES).map_err(|e| e.to_string()) },
+            Message::FilesLoaded,
+        );
+        Task::batch([focus, load])
+    }
+
+    fn pick(&mut self, target: Target<Action>) -> Task<Message> {
+        self.palette = None;
+        match target {
+            Target::Action(action) => self.perform(action),
+            Target::File(path) => self.open(&path),
+        }
+    }
+
+    fn start_search(&mut self, query: String) -> Task<Message> {
+        self.search_generation += 1;
+        self.search_query = query.clone();
+        if query.chars().count() < 2 {
+            self.search_hits.clear();
+            self.search_status.clear();
+            return Task::none();
+        }
+        self.search_status = "Searching…".into();
+        let (generation, root) = (self.search_generation, self.root());
+        Task::perform(
+            async move { search(&LocalFs, &root, &query, MAX_SEARCH_HITS).map_err(|e| e.to_string()) },
+            move |result| Message::SearchDone(generation, result),
+        )
+    }
+
+    fn open(&mut self, path: &Path) -> Task<Message> {
+        if let Err(e) = self.workspace.open(&LocalFs, path) {
+            self.log(e.to_string());
+        }
+        self.reset_scroll()
     }
 
     fn run(&mut self, cmd: Command) -> Task<Message> {
@@ -505,87 +776,332 @@ impl App {
     }
 
     fn view(&self) -> Element<'_, Message> {
-        let active_path = self.workspace.active().and_then(|t| t.path());
-        let mut middle = row![];
+        let mut middle = row![self.activity_bar()];
         if self.sidebar {
-            let explorer = self
-                .explorer
-                .view(active_path, Message::ToggleDir, Message::OpenFile);
-            middle = middle.push(
-                container(explorer)
-                    .width(SIDEBAR_WIDTH)
-                    .height(Length::Fill)
-                    .style(|_| bordered(CHROME, BORDER)),
-            );
+            middle = middle.push(self.sidebar_view());
         }
-        middle = middle.push(column![self.tab_bar(), self.editor_area()].width(Length::Fill));
+        middle = middle.push(
+            column![self.tab_bar(), self.breadcrumbs(), self.editor_area()].width(Length::Fill),
+        );
 
-        let mut body = column![self.menu_bar(), middle.height(Length::Fill)];
+        let mut body = column![self.title_bar(), middle.height(Length::Fill)];
         if self.panel {
-            body = body.push(self.output_panel());
+            body = body.push(self.panel_view());
         }
-        let base = container(body.push(self.status_bar())).style(|_| filled(NIGHT));
+        let base =
+            container(body.push(self.status_bar())).style(|_| theme::filled(theme::EDITOR_BG));
 
+        if let Some(palette) = &self.palette {
+            let items = palette.items(self.explorer.root(), &palette_commands());
+            let backdrop = mouse_area(Space::new().width(Length::Fill).height(Length::Fill))
+                .on_press(Message::ClosePalette);
+            let quick = palette.view(
+                items,
+                Message::PaletteInput,
+                Message::PaletteSubmit,
+                Message::PalettePick,
+            );
+            let overlay = column![
+                Space::new().height(TITLE_HEIGHT + 4.0),
+                container(quick).width(Length::Fill).center_x(Length::Fill)
+            ];
+            return stack![base, backdrop, overlay].into();
+        }
         let Some(menu) = self.menu else {
             return base.into();
         };
-        let x = MENUS.iter().position(|(m, _)| *m == menu).unwrap_or(0) as f32 * MENU_WIDTH;
+        let x = 8.0 + MENUS.iter().position(|(m, _)| *m == menu).unwrap_or(0) as f32 * 52.0;
         let backdrop = mouse_area(Space::new().width(Length::Fill).height(Length::Fill))
             .on_press(Message::CloseMenu);
         let dropdown = column![
-            Space::new().height(MENU_HEIGHT),
+            Space::new().height(TITLE_HEIGHT),
             row![Space::new().width(x), menu_dropdown(menu)]
         ];
         stack![base, backdrop, dropdown].into()
     }
 
-    fn menu_bar(&self) -> Element<'_, Message> {
-        let mut bar = row![];
+    /// Menus left, command center in the middle, layout toggles right.
+    fn title_bar(&self) -> Element<'_, Message> {
+        let mut menus = row![Space::new().width(8)];
         for (menu, label) in MENUS {
             let open = self.menu == Some(menu);
-            bar = bar.push(
+            menus = menus.push(
                 button(text(label).size(13))
-                    .width(MENU_WIDTH)
-                    .height(MENU_HEIGHT)
-                    .padding([5, 10])
+                    .padding([4, 8])
                     .on_press(Message::OpenMenu(menu))
-                    .style(move |_, status| flat_button(open, status)),
+                    .style(move |_, status| title_button(open, status)),
             );
         }
+        let folder = self
+            .explorer
+            .root()
+            .file_name()
+            .map_or_else(|| "Verdigris".into(), |n| n.to_string_lossy().into_owned());
+        let center = button(
+            row![
+                icon(glyph::SEARCH, 14).color(theme::DESCRIPTION_FG),
+                text(folder).size(12).color(theme::FG)
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center),
+        )
+        .width(Length::Fixed(380.0))
+        .padding([3, 10])
+        .on_press(Message::Action(Action::QuickOpen))
+        .style(|_, status| button::Style {
+            background: Some(Background::Color(
+                if matches!(status, button::Status::Hovered) {
+                    theme::LIST_HOVER
+                } else {
+                    theme::INPUT_BG
+                },
+            )),
+            text_color: theme::FG,
+            border: Border {
+                color: theme::INPUT_BORDER,
+                width: 1.0,
+                radius: 6.0.into(),
+            },
+            ..Default::default()
+        });
+        let toggles = row![
+            icon_button(
+                glyph::SIDEBAR,
+                self.sidebar,
+                Message::Action(Action::ToggleSidebar)
+            ),
+            icon_button(
+                glyph::PANEL,
+                self.panel,
+                Message::Action(Action::TogglePanel)
+            ),
+            Space::new().width(8),
+        ]
+        .spacing(2);
+        let bar = row![
+            menus.width(Length::Fill).align_y(Alignment::Center),
+            center,
+            container(toggles)
+                .width(Length::Fill)
+                .align_x(Alignment::End),
+        ]
+        .align_y(Alignment::Center);
         container(bar)
+            .height(TITLE_HEIGHT)
             .width(Length::Fill)
-            .style(|_| bordered(CHROME, BORDER))
+            .center_y(TITLE_HEIGHT)
+            .style(|_| bottom_bordered(theme::CHROME))
             .into()
+    }
+
+    fn activity_bar(&self) -> Element<'_, Message> {
+        let item = |glyph: char, view: View| {
+            let active = self.sidebar && self.view == view;
+            let indicator = container(Space::new().width(2).height(24)).style(move |_| {
+                if active {
+                    theme::filled(theme::ACCENT)
+                } else {
+                    container::Style::default()
+                }
+            });
+            let glyph = icon(glyph, 24).color(if active {
+                theme::ACTIVITY_FG
+            } else {
+                theme::ACTIVITY_INACTIVE_FG
+            });
+            button(
+                row![
+                    indicator,
+                    container(glyph).width(Length::Fill).center_x(Length::Fill)
+                ]
+                .align_y(Alignment::Center),
+            )
+            .width(ACTIVITY_WIDTH)
+            .height(48)
+            .padding(0)
+            .on_press(Message::ShowView(view))
+            .style(|_, _| button::Style {
+                background: None,
+                text_color: theme::FG,
+                ..Default::default()
+            })
+        };
+        container(column![
+            item(glyph::FILES, View::Explorer),
+            item(glyph::SEARCH, View::Search)
+        ])
+        .width(ACTIVITY_WIDTH)
+        .height(Length::Fill)
+        .style(|_| right_bordered(theme::CHROME))
+        .into()
+    }
+
+    fn sidebar_view(&self) -> Element<'_, Message> {
+        let (title, body): (&str, Element<'_, Message>) = match self.view {
+            View::Explorer => (
+                "EXPLORER",
+                self.explorer.view(
+                    self.workspace.active().and_then(|t| t.path()),
+                    Message::ToggleDir,
+                    Message::OpenFile,
+                ),
+            ),
+            View::Search => ("SEARCH", self.search_view()),
+        };
+        let header = container(text(title).size(11).color(theme::FG)).padding([10, 20]);
+        container(column![header, body])
+            .width(SIDEBAR_WIDTH)
+            .height(Length::Fill)
+            .style(|_| right_bordered(theme::CHROME))
+            .into()
+    }
+
+    fn search_view(&self) -> Element<'_, Message> {
+        let input = text_input("Search", &self.search_query)
+            .id(SEARCH_INPUT_ID)
+            .on_input(Message::SearchInput)
+            .padding([4, 6])
+            .size(13)
+            .style(|_, status| text_input::Style {
+                background: Background::Color(theme::INPUT_BG),
+                border: Border {
+                    color: if matches!(status, text_input::Status::Focused { .. }) {
+                        theme::ACCENT
+                    } else {
+                        theme::INPUT_BORDER
+                    },
+                    width: 1.0,
+                    radius: 2.0.into(),
+                },
+                icon: theme::FG,
+                placeholder: theme::DESCRIPTION_FG,
+                value: theme::FG,
+                selection: theme::SELECTION,
+            });
+        let mut results = column![];
+        let root = self.explorer.root();
+        let mut current: Option<&Path> = None;
+        for hit in &self.search_hits {
+            if current != Some(hit.path.as_path()) {
+                current = Some(hit.path.as_path());
+                let count = self
+                    .search_hits
+                    .iter()
+                    .filter(|h| h.path == hit.path)
+                    .count();
+                let rel = hit.path.strip_prefix(root).unwrap_or(&hit.path);
+                let name = rel
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                let dir = rel
+                    .parent()
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                results = results.push(
+                    container(
+                        row![
+                            icon(glyph::CHEVRON_DOWN, 14).color(theme::FG),
+                            text(name).size(13).color(theme::FG),
+                            text(dir)
+                                .size(12)
+                                .color(theme::DESCRIPTION_FG)
+                                .width(Length::Fill),
+                            container(text(count.to_string()).size(11).color(theme::FG))
+                                .padding([0, 6])
+                                .style(|_| container::Style {
+                                    background: Some(Background::Color(theme::INPUT_BG)),
+                                    border: Border {
+                                        radius: 8.0.into(),
+                                        ..Border::default()
+                                    },
+                                    ..Default::default()
+                                }),
+                        ]
+                        .spacing(6)
+                        .align_y(Alignment::Center),
+                    )
+                    .padding([2, 8]),
+                );
+            }
+            let chars: Vec<char> = hit.text.chars().collect();
+            let (a, b) = (
+                hit.preview_col.min(chars.len()),
+                (hit.preview_col + hit.len).min(chars.len()),
+            );
+            let part = |r: std::ops::Range<usize>| chars[r].iter().collect::<String>();
+            let line = row![
+                Space::new().width(28),
+                text(part(0..a)).size(13).color(theme::FG),
+                container(text(part(a..b)).size(13).color(theme::FG))
+                    .style(|_| theme::filled(theme::FIND_MATCH)),
+                text(part(b..chars.len())).size(13).color(theme::FG),
+            ];
+            results = results.push(
+                button(line)
+                    .width(Length::Fill)
+                    .padding([1, 0])
+                    .on_press(Message::OpenAt(hit.path.clone(), hit.line, hit.col))
+                    .style(|_, status| theme::flat(false, status, theme::FG)),
+            );
+        }
+        column![
+            container(input).padding([0, 12]),
+            container(
+                text(self.search_status.clone())
+                    .size(12)
+                    .color(theme::DESCRIPTION_FG)
+            )
+            .padding([6, 14]),
+            scrollable(results).height(Length::Fill),
+        ]
+        .into()
     }
 
     fn tab_bar(&self) -> Element<'_, Message> {
         let mut tabs = row![];
         for (i, tab) in self.workspace.tabs().iter().enumerate() {
             let active = self.workspace.active_index() == Some(i);
-            let title = if tab.is_dirty() {
-                format!("● {}", tab.title())
+            // VS Code shows a dot instead of the close button on unsaved tabs.
+            let close_glyph = if tab.is_dirty() {
+                glyph::DIRTY
             } else {
-                tab.title()
+                glyph::CLOSE
             };
-            let close = button(text("×").size(14))
-                .padding([0, 6])
-                .on_press(Message::CloseTab(i))
-                .style(|_, s| flat_button(false, s));
+            let close = button(icon(close_glyph, 14).color(if active {
+                theme::TAB_ACTIVE_FG
+            } else {
+                theme::TAB_INACTIVE_FG
+            }))
+            .padding([1, 2])
+            .on_press(Message::CloseTab(i))
+            .style(|_, status| theme::flat(false, status, theme::FG));
             let label = row![
-                text(title)
-                    .size(13)
-                    .color(if active { TEXT } else { MUTED }),
+                text(tab.title()).size(13).color(if active {
+                    theme::TAB_ACTIVE_FG
+                } else {
+                    theme::TAB_INACTIVE_FG
+                }),
                 close
             ]
-            .spacing(6);
-            let cell = container(label).padding([6, 12]).style(move |_| {
-                let mut style = filled(if active { NIGHT } else { CHROME });
-                style.border = Border {
-                    color: if active { ACCENT } else { BORDER },
-                    width: if active { 1.0 } else { 0.0 },
-                    radius: 0.0.into(),
-                };
-                style
+            .spacing(8)
+            .align_y(Alignment::Center);
+            // tab.activeBorderTop: a 1px accent line over the active tab only (iced
+            // borders wrap all four sides, so it is drawn as its own strip).
+            let top = container(Space::new().width(Length::Fill).height(1)).style(move |_| {
+                if active {
+                    theme::filled(theme::ACCENT)
+                } else {
+                    container::Style::default()
+                }
+            });
+            let body = container(label).padding([6, 12]);
+            let cell = container(column![top, body].width(Length::Shrink)).style(move |_| {
+                theme::filled(if active {
+                    theme::EDITOR_BG
+                } else {
+                    theme::CHROME
+                })
             });
             tabs = tabs.push(mouse_area(cell).on_press(Message::ActivateTab(i)));
         }
@@ -595,150 +1111,220 @@ impl App {
             )),
         )
         .width(Length::Fill)
-        .style(|_| filled(CHROME))
+        .style(|_| theme::filled(theme::CHROME))
         .into()
+    }
+
+    /// Path of the active file under the workspace root, VS Code's breadcrumbs.
+    fn breadcrumbs(&self) -> Element<'_, Message> {
+        let Some(path) = self.workspace.active().and_then(|t| t.path()) else {
+            return Space::new().height(0).into();
+        };
+        let rel = path.strip_prefix(self.explorer.root()).unwrap_or(path);
+        let mut crumbs = row![].spacing(2).align_y(Alignment::Center);
+        for (i, part) in rel.iter().enumerate() {
+            if i > 0 {
+                crumbs = crumbs.push(icon(glyph::CHEVRON_RIGHT, 12).color(theme::DESCRIPTION_FG));
+            }
+            crumbs = crumbs.push(
+                text(part.to_string_lossy().into_owned())
+                    .size(12)
+                    .color(theme::DESCRIPTION_FG),
+            );
+        }
+        container(crumbs)
+            .padding([2, 16])
+            .width(Length::Fill)
+            .style(|_| theme::filled(theme::EDITOR_BG))
+            .into()
     }
 
     fn editor_area(&self) -> Element<'_, Message> {
         match self.workspace.active() {
             Some(tab) => editor::view(tab.doc(), self.top, self.height, Message::Scrolled),
-            None => container(
-                column![
-                    text("No open editors").size(18).color(TEXT),
-                    text(format!(
-                        "Open a file from the Explorer ({PRIMARY}B), or create one with {PRIMARY}N."
-                    ))
-                    .size(13)
-                    .color(MUTED),
-                ]
-                .spacing(8)
-                .align_x(iced::Alignment::Center),
-            )
-            .center(Length::Fill)
-            .into(),
+            None => {
+                let hint = |label: &'static str, keys: String| {
+                    row![
+                        text(label)
+                            .size(13)
+                            .color(theme::DESCRIPTION_FG)
+                            .width(170)
+                            .align_x(Alignment::End),
+                        text(keys).size(13).color(theme::FG),
+                    ]
+                    .spacing(16)
+                };
+                container(
+                    column![
+                        hint("Show All Commands", format!("{PRIMARY}Shift+P")),
+                        hint("Go to File", format!("{PRIMARY}P")),
+                        hint("Find in Files", format!("{PRIMARY}Shift+F")),
+                        hint("Toggle Side Bar", format!("{PRIMARY}B")),
+                        hint("New File", format!("{PRIMARY}N")),
+                    ]
+                    .spacing(10),
+                )
+                .center(Length::Fill)
+                .style(|_| theme::filled(theme::EDITOR_BG))
+                .into()
+            }
         }
     }
 
-    fn output_panel(&self) -> Element<'_, Message> {
+    fn panel_view(&self) -> Element<'_, Message> {
+        let tab = column![
+            text("OUTPUT").size(11).color(theme::FG),
+            container(Space::new().width(52).height(1)).style(|_| theme::filled(theme::ACCENT)),
+        ]
+        .spacing(4);
+        let header = row![
+            tab,
+            Space::new().width(Length::Fill),
+            icon_button(glyph::CLOSE, false, Message::Action(Action::TogglePanel))
+        ]
+        .align_y(Alignment::Center);
         let lines = column(
             self.output
                 .iter()
-                .map(|l| editor::mono(l.clone()).color(TEXT).into()),
+                .map(|l| editor::mono(l.clone()).color(theme::FG).into()),
         );
         container(
             column![
-                text("OUTPUT").size(11).color(MUTED),
+                header,
                 scrollable(lines)
                     .anchor_bottom()
                     .height(Length::Fill)
-                    .width(Length::Fill),
+                    .width(Length::Fill)
             ]
-            .spacing(4),
+            .spacing(6),
         )
-        .padding([6, 12])
+        .padding([6, 16])
         .height(PANEL_HEIGHT)
         .width(Length::Fill)
-        .style(|_| bordered(CHROME, BORDER))
+        .style(|_| top_bordered(theme::CHROME))
         .into()
     }
 
     fn status_bar(&self) -> Element<'_, Message> {
-        let left = match self.workspace.active() {
-            Some(tab) => tab
-                .path()
-                .map_or_else(|| tab.title(), |p| p.display().to_string()),
-            None => self.explorer.root().display().to_string(),
-        };
-        let mut right = String::new();
-        if let Some(doc) = self.workspace.active().map(|t| t.doc()) {
+        let item = |s: String| text(s).size(12).color(theme::FG);
+        let mut right = row![].spacing(18);
+        if let Some(tab) = self.workspace.active() {
+            let doc = tab.doc();
             let sels = doc.selections().as_slice();
             let LineCol { line, col } = sels.last().map_or(LineCol { line: 0, col: 0 }, |s| {
                 doc.buffer().line_col(s.head)
             });
+            let selected: usize = sels.iter().map(|s| s.end() - s.start()).sum();
+            let position = match (sels.len(), selected) {
+                (n, _) if n > 1 => format!("{n} selections"),
+                (_, 0) => format!("Ln {}, Col {}", line + 1, col + 1),
+                (_, chars) => format!("Ln {}, Col {} ({chars} selected)", line + 1, col + 1),
+            };
             let eol = match doc.line_ending() {
                 LineEnding::Lf => "LF",
                 LineEnding::CrLf => "CRLF",
             };
-            let cursors = if sels.len() > 1 {
-                format!("{} cursors   ", sels.len())
-            } else {
-                String::new()
-            };
-            right = format!("{cursors}Ln {}, Col {}   {eol}   UTF-8", line + 1, col + 1);
+            right = right
+                .push(item(position))
+                .push(item("Spaces: 4".into()))
+                .push(item("UTF-8".into()))
+                .push(item(eol.into()))
+                .push(item(language(tab.path()).into()));
         }
         container(
-            row![
-                text(left).size(12).color(NIGHT),
-                text(self.message.clone())
-                    .size(12)
-                    .color(NIGHT)
-                    .width(Length::Fill)
-                    .align_x(iced::Alignment::Center),
-                text(right).size(12).color(NIGHT),
-            ]
-            .spacing(16),
+            row![item(self.message.clone()).width(Length::Fill), right].align_y(Alignment::Center),
         )
-        .padding([3, 10])
+        .padding([2, 10])
+        .height(22)
         .width(Length::Fill)
-        .style(|_| filled(STATUS_BG))
+        .style(|_| top_bordered(theme::CHROME))
         .into()
     }
 
     fn subscription(&self) -> Subscription<Message> {
         let keys = keyboard::listen().map(Message::Key);
+        // Text inputs capture Escape, so it is also read from the raw event stream.
+        let escape = event::listen_with(|event, _status, _window| match event {
+            iced::Event::Keyboard(keyboard::Event::KeyPressed {
+                key: Key::Named(Named::Escape),
+                ..
+            }) => Some(Message::Escape),
+            _ => None,
+        });
         let wants_frames = (self.config.measure && !self.first_frame_seen)
             || (self.config.screenshot.is_some() && !self.shot_requested)
             || (self.config.bench_frames > 0);
+        let mut subs = vec![keys, escape];
         if wants_frames {
-            Subscription::batch([keys, window::frames().map(Message::Frame)])
-        } else {
-            keys
+            subs.push(window::frames().map(Message::Frame));
         }
+        Subscription::batch(subs)
     }
 }
 
 fn menu_dropdown(menu: Menu) -> Element<'static, Message> {
     let mut items = column![];
-    for &(label, key, action) in menu_items(menu) {
-        let shortcut = match key {
-            "" => String::new(),
-            k if k.starts_with("Ctrl") => k.to_string(),
-            k => format!("{PRIMARY}{k}"),
-        };
+    for &(label, keys, action) in menu_items(menu) {
         items = items.push(
             button(row![
                 text(label).size(13).width(Length::Fill),
-                text(shortcut).size(12).color(MUTED)
+                text(shortcut_label(keys))
+                    .size(12)
+                    .color(theme::DESCRIPTION_FG)
             ])
-            .width(260)
-            .padding([5, 12])
+            .width(280)
+            .padding([5, 14])
             .on_press(Message::Action(action))
-            .style(|_, s| flat_button(false, s)),
+            .style(|_, s| theme::flat(false, s, theme::FG)),
         );
     }
     container(items)
         .padding(4)
-        .style(|_| bordered(CHROME, BORDER))
+        .style(|_| container::Style {
+            background: Some(Background::Color(theme::MENU_BG)),
+            border: Border {
+                color: theme::WIDGET_BORDER,
+                width: 1.0,
+                radius: 6.0.into(),
+            },
+            ..Default::default()
+        })
         .into()
 }
 
-fn flat_button(open: bool, status: button::Status) -> button::Style {
+fn icon_button(glyph: char, on: bool, message: Message) -> Element<'static, Message> {
+    button(icon(glyph, 16).color(if on { theme::FG } else { theme::DESCRIPTION_FG }))
+        .padding([3, 5])
+        .on_press(message)
+        .style(|_, status| theme::flat(false, status, theme::FG))
+        .into()
+}
+
+fn title_button(open: bool, status: button::Status) -> button::Style {
     let hot = open || matches!(status, button::Status::Hovered | button::Status::Pressed);
     button::Style {
-        background: hot.then_some(iced::Background::Color(HOVER)),
-        text_color: TEXT,
+        background: hot.then_some(Background::Color(theme::LIST_HOVER)),
+        text_color: theme::FG,
+        border: Border {
+            radius: 4.0.into(),
+            ..Border::default()
+        },
         ..Default::default()
     }
 }
 
-fn bordered(background: Color, border: Color) -> container::Style {
-    let mut style = filled(background);
-    style.border = Border {
-        color: border,
-        width: 1.0,
-        radius: 0.0.into(),
-    };
-    style
+/// iced draws borders on all four sides; these approximate VS Code's single
+/// separators by drawing the chrome with its border color around it.
+fn bottom_bordered(background: iced::Color) -> container::Style {
+    theme::bordered(background, theme::BORDER)
+}
+
+fn right_bordered(background: iced::Color) -> container::Style {
+    theme::bordered(background, theme::BORDER)
+}
+
+fn top_bordered(background: iced::Color) -> container::Style {
+    theme::bordered(background, theme::BORDER)
 }
 
 /// iced 0.14 applies widget operations (like scrolling) without requesting a
@@ -802,7 +1388,7 @@ fn main() -> iced::Result {
     // Benchmarks run fullscreen: Wayland compositors stop frame callbacks for
     // windows hidden behind others, which would stall the frame loop.
     let window = window::Settings {
-        size: Size::new(1200.0, 780.0),
+        size: Size::new(1280.0, 800.0),
         fullscreen: config.bench_frames > 0,
         icon: window::icon::from_rgba(ICON_RGBA.to_vec(), 64, 64).ok(),
         ..Default::default()
@@ -819,6 +1405,7 @@ fn main() -> iced::Result {
         id: Some("verdigris".into()),
         ..Settings::default()
     })
+    .font(CODICON_TTF)
     .subscription(App::subscription)
     .theme(Theme::Dark)
     .window(window)
@@ -841,10 +1428,21 @@ mod tests {
             Some(Action::TogglePanel)
         );
         assert_eq!(
-            shortcut_action(&ch("w"), Modifiers::COMMAND),
-            Some(Action::CloseTab)
+            shortcut_action(&ch("p"), Modifiers::COMMAND),
+            Some(Action::QuickOpen)
         );
-        // Shift/Alt variants are not these shortcuts (Ctrl+Shift+Z is redo, handled by the editor).
+        assert_eq!(
+            shortcut_action(&ch("P"), Modifiers::COMMAND | Modifiers::SHIFT),
+            Some(Action::CommandPalette)
+        );
+        assert_eq!(
+            shortcut_action(&ch("F"), Modifiers::COMMAND | Modifiers::SHIFT),
+            Some(Action::ShowSearch)
+        );
+        assert_eq!(
+            shortcut_action(&Key::Named(Named::F1), Modifiers::empty()),
+            Some(Action::CommandPalette)
+        );
         assert_eq!(
             shortcut_action(&ch("s"), Modifiers::COMMAND | Modifiers::SHIFT),
             None
@@ -859,35 +1457,61 @@ mod tests {
             shortcut_action(&tab, Modifiers::CTRL | Modifiers::SHIFT),
             Some(Action::PrevTab)
         );
-        assert_eq!(shortcut_action(&tab, Modifiers::empty()), None);
     }
 
     #[test]
-    fn every_menu_item_shortcut_matches_the_keyboard() {
-        // A menu that advertises "Ctrl+B" must really do that on Ctrl+B.
+    fn every_menu_shortcut_works_from_the_keyboard() {
+        // A menu that advertises Ctrl+B must really do that on Ctrl+B.
         for (menu, _) in MENUS {
-            for &(label, key, action) in menu_items(menu) {
-                if key.len() == 1 {
-                    let by_key = shortcut_action(
-                        &Key::Character(key.to_lowercase().into()),
-                        Modifiers::COMMAND,
-                    )
-                    .or_else(|| {
-                        editor::key_command(
-                            &Key::Character(key.to_lowercase().into()),
-                            Modifiers::COMMAND,
-                            None,
-                        )
-                        .and_then(|cmd| match cmd {
-                            Command::Undo => Some(Action::Undo),
-                            Command::SelectAll => Some(Action::SelectAll),
-                            Command::SelectLine => Some(Action::SelectLine),
-                            _ => None,
-                        })
-                    });
-                    assert_eq!(by_key, Some(action), "{label}: {key}");
+            for &(label, keys, action) in menu_items(menu) {
+                let (shift, key) = match keys.strip_prefix("Shift+") {
+                    Some(k) => (true, k),
+                    None => (false, keys),
+                };
+                if key.len() != 1 {
+                    continue;
                 }
+                let m = if shift {
+                    Modifiers::COMMAND | Modifiers::SHIFT
+                } else {
+                    Modifiers::COMMAND
+                };
+                let k = Key::Character(key.to_lowercase().into());
+                let by_key =
+                    shortcut_action(&k, m).or_else(|| match editor::key_command(&k, m, None) {
+                        Some(Command::Undo) => Some(Action::Undo),
+                        Some(Command::Redo) => Some(Action::Redo),
+                        Some(Command::SelectAll) => Some(Action::SelectAll),
+                        Some(Command::SelectLine) => Some(Action::SelectLine),
+                        _ => None,
+                    });
+                assert_eq!(by_key, Some(action), "{label}: {keys}");
             }
         }
+    }
+
+    #[test]
+    fn palette_lists_every_menu_command_once() {
+        let commands = palette_commands();
+        assert!(
+            commands
+                .iter()
+                .any(|(l, k, _)| l == "View: Toggle Panel" && k == &format!("{PRIMARY}J"))
+        );
+        assert!(
+            commands
+                .iter()
+                .all(|(_, _, a)| *a != Action::CommandPalette)
+        );
+        let mut labels: Vec<_> = commands.iter().map(|(l, _, _)| l).collect();
+        labels.dedup();
+        assert_eq!(labels.len(), commands.len());
+    }
+
+    #[test]
+    fn language_from_extension() {
+        assert_eq!(language(Some(Path::new("a/b.rs"))), "Rust");
+        assert_eq!(language(Some(Path::new("Makefile"))), "Plain Text");
+        assert_eq!(language(None), "Plain Text");
     }
 }

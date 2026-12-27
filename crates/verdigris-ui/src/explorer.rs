@@ -1,17 +1,16 @@
-//! Explorer sidebar: the project folder as a lazily expanded tree.
+//! Explorer view: the project folder as a lazily expanded tree, VS Code style.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use iced::widget::{column, container, mouse_area, row, scrollable, text};
-use iced::{Color, Element, Length};
+use iced::widget::{Space, button, column, container, row, scrollable, text};
+use iced::{Element, Length};
 use verdigris_application::{DirEntry, list_dir};
 use verdigris_fs::LocalFs;
 
-const FG: Color = Color::from_rgb8(0xcb, 0xd5, 0xe1);
-const IGNORED: Color = Color::from_rgb8(0x64, 0x74, 0x8b);
-const ACTIVE_BG: Color = Color::from_rgb8(0x13, 0x4e, 0x4a);
-const INDENT: f32 = 12.0;
+use crate::theme::{self, glyph, icon};
+
+const INDENT: f32 = 8.0;
 
 /// Expanded folders keep their listing; collapsing forgets it, so reopening
 /// a folder shows changes made on disk meanwhile.
@@ -78,62 +77,66 @@ impl Explorer {
         on_dir: impl Fn(PathBuf) -> M + 'a,
         on_file: impl Fn(PathBuf) -> M + 'a,
     ) -> Element<'a, M> {
-        let title = self
+        let folder = self
             .root
             .file_name()
             .map(|n| n.to_string_lossy().to_uppercase())
             .unwrap_or_default();
-        let mut list = column![].spacing(0);
+        let header = row![
+            icon(glyph::CHEVRON_DOWN, 14).color(theme::FG),
+            text(folder).size(11).color(theme::FG)
+        ]
+        .spacing(2)
+        .align_y(iced::Alignment::Center);
+        let mut list = column![container(header).padding([3, 4])];
         for Row { entry, depth } in self.rows() {
             let open = entry.is_dir && self.expanded.contains_key(&entry.path);
-            let marker = match (entry.is_dir, open) {
-                (true, true) => "▾ ",
-                (true, false) => "▸ ",
-                (false, _) => "  ",
-            };
-            let color = if entry.ignored { IGNORED } else { FG };
-            let label = row![
-                text(marker).size(13).color(IGNORED),
-                text(entry.name().into_owned()).size(13).color(color)
-            ];
-            let is_active = active == Some(entry.path.as_path());
-            let cell = container(label)
-                .padding(iced::Padding {
-                    top: 2.0,
-                    bottom: 2.0,
-                    left: 8.0 + depth as f32 * INDENT,
-                    right: 8.0,
-                })
-                .width(Length::Fill)
-                .style(move |_| {
-                    if is_active {
-                        crate::editor::filled(ACTIVE_BG)
+            let twisty: Element<'a, M> = if entry.is_dir {
+                icon(
+                    if open {
+                        glyph::CHEVRON_DOWN
                     } else {
-                        container::Style::default()
-                    }
-                });
+                        glyph::CHEVRON_RIGHT
+                    },
+                    14,
+                )
+                .color(theme::FG)
+                .into()
+            } else {
+                Space::new().width(14).into()
+            };
+            let color = if entry.ignored {
+                theme::DESCRIPTION_FG
+            } else {
+                theme::FG
+            };
+            let label = row![
+                Space::new().width(8.0 + depth as f32 * INDENT),
+                twisty,
+                text(entry.name().into_owned()).size(13).color(color)
+            ]
+            .spacing(4)
+            .align_y(iced::Alignment::Center);
+            let selected = active == Some(entry.path.as_path());
             let message = if entry.is_dir {
                 on_dir(entry.path.clone())
             } else {
                 on_file(entry.path.clone())
             };
             list = list.push(
-                mouse_area(cell)
+                button(label)
+                    .width(Length::Fill)
+                    .padding([2, 0])
                     .on_press(message)
-                    .interaction(iced::mouse::Interaction::Pointer),
+                    .style(move |_, status| theme::flat(selected, status, color)),
             );
         }
-        let mut body = column![container(text(title).size(11).color(IGNORED)).padding([8, 12])];
         if let Some(error) = &self.error {
-            body = body.push(
-                container(
-                    text(error.clone())
-                        .size(12)
-                        .color(Color::from_rgb8(0xf8, 0x71, 0x71)),
-                )
-                .padding([4, 12]),
+            list = list.push(
+                container(text(error.clone()).size(12).color(theme::DESCRIPTION_FG))
+                    .padding([4, 12]),
             );
         }
-        body.push(scrollable(list).height(Length::Fill)).into()
+        scrollable(list).height(Length::Fill).into()
     }
 }

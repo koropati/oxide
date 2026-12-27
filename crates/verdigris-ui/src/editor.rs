@@ -4,16 +4,14 @@ use iced::keyboard::{Key, Modifiers, key::Named};
 use iced::widget::scrollable::Viewport;
 use iced::widget::text::{LineHeight, Wrapping};
 use iced::widget::{Space, column, container, row, scrollable, text};
-use iced::{Background, Color, Element, Font, Length};
+use iced::{Border, Element, Font, Length};
 use verdigris_application::{Command, Document, LineCol, Motion};
 
-pub const LINE_HEIGHT: f32 = 20.0;
+use crate::theme::{self, filled};
+
+pub const LINE_HEIGHT: f32 = 19.0;
 pub const FONT_SIZE: f32 = 14.0;
 pub const SCROLL_ID: &str = "editor";
-const FG: Color = Color::from_rgb8(0xe2, 0xe8, 0xf0);
-const DIM: Color = Color::from_rgb8(0x64, 0x74, 0x8b);
-const SELECTION: Color = Color::from_rgb8(0x13, 0x4e, 0x4a);
-const CARET: Color = Color::from_rgb8(0x2d, 0xd4, 0xbf);
 
 /// Editing keys only; workbench shortcuts (save, tabs, panels) are matched first
 /// by `shortcut_action` in main.
@@ -95,6 +93,7 @@ pub fn scroll_target(line: usize, top: f32, height: f32) -> Option<f32> {
 }
 
 /// Only the visible lines exist as widgets; spacers stand in for the rest.
+/// Lines holding a cursor get VS Code's current-line border and a bright number.
 pub fn view<'a, M: Clone + 'a>(
     doc: &'a Document,
     top: f32,
@@ -104,24 +103,47 @@ pub fn view<'a, M: Clone + 'a>(
     let lines = doc.buffer().len_lines();
     let first = ((top / LINE_HEIGHT).floor() as usize).min(lines);
     let last = (first + (height / LINE_HEIGHT).ceil() as usize + 2).min(lines);
-    let gutter = lines.to_string().len();
+    let gutter = lines.to_string().len().max(3);
+    let cursor_lines: Vec<usize> = doc
+        .selections()
+        .iter()
+        .map(|s| doc.buffer().line_col(s.head).line)
+        .collect();
     let body = column![
         Space::new().height(first as f32 * LINE_HEIGHT),
         column((first..last).map(|line| {
-            row![
-                mono(format!(" {:>gutter$}  ", line + 1)).color(DIM),
-                render_line(doc, line)
-            ]
-            .into()
+            let current = cursor_lines.contains(&line);
+            let number = mono(format!("{:>gutter$}    ", line + 1)).color(if current {
+                theme::LINE_NUMBER_ACTIVE
+            } else {
+                theme::LINE_NUMBER
+            });
+            container(row![number, render_line(doc, line)])
+                .width(Length::Fill)
+                .style(move |_| {
+                    let mut style = container::Style::default();
+                    if current {
+                        style.border = Border {
+                            color: theme::LINE_HIGHLIGHT_BORDER,
+                            width: 2.0,
+                            radius: 0.0.into(),
+                        };
+                    }
+                    style
+                })
+                .into()
         })),
         Space::new().height((lines - last) as f32 * LINE_HEIGHT),
     ];
-    scrollable(body)
-        .id(SCROLL_ID)
-        .on_scroll(on_scroll)
-        .height(Length::Fill)
-        .width(Length::Fill)
-        .into()
+    container(
+        scrollable(body)
+            .id(SCROLL_ID)
+            .on_scroll(on_scroll)
+            .height(Length::Fill)
+            .width(Length::Fill),
+    )
+    .style(|_| filled(theme::EDITOR_BG))
+    .into()
 }
 
 pub fn mono<'a>(s: String) -> iced::widget::Text<'a> {
@@ -130,13 +152,6 @@ pub fn mono<'a>(s: String) -> iced::widget::Text<'a> {
         .size(FONT_SIZE)
         .line_height(LineHeight::Absolute(LINE_HEIGHT.into()))
         .wrapping(Wrapping::None)
-}
-
-pub fn filled(color: Color) -> container::Style {
-    container::Style {
-        background: Some(Background::Color(color)),
-        ..Default::default()
-    }
 }
 
 /// One visual line: text split at selection edges, carets between segments.
@@ -164,7 +179,7 @@ fn render_line<'a, M: 'a>(doc: &'a Document, line: usize) -> Element<'a, M> {
         if sels.iter().any(|s| s.head == start + cut) {
             parts.push(
                 container(Space::new().width(2).height(LINE_HEIGHT))
-                    .style(|_| filled(CARET))
+                    .style(|_| filled(theme::CURSOR))
                     .into(),
             );
         }
@@ -182,9 +197,11 @@ fn render_line<'a, M: 'a>(doc: &'a Document, line: usize) -> Element<'a, M> {
                 .collect::<String>()
                 .replace('\t', "    "),
         )
-        .color(FG);
+        .color(theme::FG);
         parts.push(if selected {
-            container(segment).style(|_| filled(SELECTION)).into()
+            container(segment)
+                .style(|_| filled(theme::SELECTION))
+                .into()
         } else {
             segment.into()
         });

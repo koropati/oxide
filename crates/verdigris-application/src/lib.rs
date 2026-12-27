@@ -2,11 +2,13 @@
 //! through [`execute`]; they never build transactions themselves.
 
 mod files;
+mod search;
 mod workspace;
 
 use std::ops::Range;
 
-pub use files::{DirEntry, FileError, FileSystem, list_dir, open, save};
+pub use files::{DirEntry, FileError, FileSystem, list_dir, open, save, workspace_files};
+pub use search::{MAX_FILES, SearchHit, fuzzy_match, search};
 use verdigris_domain::{Buffer, Edit, Result, Transaction, UndoGroup};
 pub use verdigris_domain::{Document, DomainError, LineCol, LineEnding, Selection, Selections};
 pub use workspace::{Close, Tab, Workspace};

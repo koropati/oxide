@@ -186,6 +186,9 @@ mod tests {
         fn list_dir(&self, _dir: &Path) -> io::Result<Vec<DirEntry>> {
             Ok(Vec::new())
         }
+        fn walk_files(&self, _root: &Path, limit: usize) -> io::Result<Vec<PathBuf>> {
+            Ok(self.0.borrow().keys().take(limit).cloned().collect())
+        }
     }
 
     fn fs_with(files: &[(&str, &str)]) -> MemFs {
