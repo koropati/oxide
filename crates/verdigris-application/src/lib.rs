@@ -4,6 +4,7 @@
 mod files;
 mod search;
 mod syntax;
+mod vcs;
 mod workspace;
 
 use std::ops::Range;
@@ -12,6 +13,9 @@ pub use files::{DirEntry, FileError, FileSystem, list_dir, open, save, workspace
 pub use search::{MAX_FILES, SearchHit, fuzzy_match, replace_in_document, replace_in_file, search};
 pub use syntax::{
     ByteToken, Highlighted, LineSpans, SyntaxHighlighter, TokenKind, highlight_window, line_spans,
+};
+pub use vcs::{
+    ChangeKind, Commit, CommitError, FileChange, RepoStatus, VersionControl, commit_staged,
 };
 use verdigris_domain::{Buffer, Edit, Result, Transaction, UndoGroup};
 pub use verdigris_domain::{Document, DomainError, LineCol, LineEnding, Selection, Selections};

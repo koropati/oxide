@@ -30,11 +30,14 @@ use iced::{
     event, window,
 };
 use verdigris_application::FileSystem as _;
+use verdigris_application::VersionControl as _;
 use verdigris_application::{
     Close, Command, Highlighted, LineCol, LineEnding, MAX_FILES, SearchHit, Workspace, copy_text,
     cut, execute, highlight_window, replace_in_document, replace_in_file, search, workspace_files,
 };
+use verdigris_application::{Commit, RepoStatus, commit_staged};
 use verdigris_fs::LocalFs;
+use verdigris_git::GitCli;
 use verdigris_syntax::TreeSitter;
 
 use editor::{LINE_HEIGHT, SCROLL_ID};
@@ -117,6 +120,7 @@ const MENUS: [(Menu, &str); 5] = [
 enum View {
     Explorer,
     Search,
+    SourceControl,
 }
 
 /// Everything a menu item, palette command or shortcut can do; all go through `perform`.
@@ -139,6 +143,7 @@ enum Action {
     TogglePanel,
     ShowExplorer,
     ShowSearch,
+    ShowSourceControl,
     QuickOpen,
     CommandPalette,
     About,
@@ -167,6 +172,7 @@ fn menu_items(menu: Menu) -> &'static [(&'static str, &'static str, Action)] {
             ("Command Palette...", "Shift+P", Action::CommandPalette),
             ("Explorer", "Shift+E", Action::ShowExplorer),
             ("Search", "Shift+F", Action::ShowSearch),
+            ("Source Control", "Shift+G", Action::ShowSourceControl),
             ("Toggle Primary Side Bar", "B", Action::ToggleSidebar),
             ("Toggle Panel", "J", Action::TogglePanel),
         ],
@@ -230,6 +236,7 @@ fn shortcut_action(key: &Key, m: Modifiers) -> Option<Action> {
                 ("p", true) => Some(Action::CommandPalette),
                 ("e", true) => Some(Action::ShowExplorer),
                 ("f", true) => Some(Action::ShowSearch),
+                ("g", true) => Some(Action::ShowSourceControl),
                 _ => None,
             }
         }
@@ -274,6 +281,16 @@ struct App {
     // LIMIT: never refreshed while running (no watcher); reopen the folder to pick up new files.
     files: Option<Vec<PathBuf>>,
     search_query: String,
+    /// Git status of the open folder; `None` outside a repository (or without git).
+    repo: Option<RepoStatus>,
+    commit_message: String,
+    /// The file the Timeline shows, and its commits (newest first).
+    timeline_for: Option<PathBuf>,
+    timeline: Vec<Commit>,
+    /// The first git status arrived and no Timeline load is in flight
+    /// (so --screenshot shows decorations and history).
+    git_checked: bool,
+    timeline_loading: bool,
     replace_text: String,
     /// Replace All was clicked once; the next click replaces (it rewrites files).
     replace_armed: bool,
@@ -320,6 +337,18 @@ enum Message {
     ReplaceAll,
     SaveAsInput(String),
     SaveAsSubmit,
+    GitRefresh,
+    GitStatus(Result<Option<RepoStatus>, String>),
+    Stage(Vec<PathBuf>),
+    Unstage(Vec<PathBuf>),
+    /// A stage/unstage finished (error text on failure).
+    GitDone(Result<(), String>),
+    CommitInput(String),
+    CommitSubmit,
+    Committed(Result<String, String>),
+    TimelineLoaded(PathBuf, Result<Vec<Commit>, String>),
+    /// Print a line to the Output panel and show it.
+    ShowInOutput(String),
     Frame(Instant),
     ShotSaved(String),
     /// No-op whose only effect is a redraw (see `redraw_after`).
@@ -345,9 +374,16 @@ enum Message {
 }
 
 impl App {
-    fn boot(config: Config, started: Instant) -> Self {
+    fn boot(config: Config, started: Instant) -> (Self, Task<Message>) {
         // `is_dir` stats the path; the presentation layer is the composition root here.
-        let (root, file) = match &config.path {
+        // Absolute, so Explorer paths compare equal to the absolute paths git reports.
+        // LIMIT: a root reached through a symlink still differs from git's resolved
+        // toplevel; canonicalize both if that shows up.
+        let path = config
+            .path
+            .as_deref()
+            .map(|p| std::path::absolute(p).unwrap_or(p.into()));
+        let (root, file) = match &path {
             Some(p) if p.is_dir() => (p.clone(), None),
             Some(p) => (
                 p.parent()
@@ -367,6 +403,12 @@ impl App {
             palette: None,
             files: None,
             search_query: String::new(),
+            repo: None,
+            commit_message: String::new(),
+            timeline_for: None,
+            timeline: Vec::new(),
+            git_checked: false,
+            timeline_loading: false,
             replace_text: String::new(),
             replace_armed: false,
             save_as: None,
@@ -393,7 +435,8 @@ impl App {
                 app.log(e.to_string());
             }
         }
-        app
+        let git = app.refresh_git();
+        (app, git)
     }
 
     fn root(&self) -> PathBuf {
@@ -406,6 +449,14 @@ impl App {
     }
 
     fn update(&mut self, message: Message) -> Task<Message> {
+        let task = self.update_inner(message);
+        let timeline = self.sync_timeline();
+        // Frames stop once the window is idle, so a pending shot is checked after every update.
+        let shot = self.screenshot().unwrap_or_else(Task::none);
+        Task::batch([task, timeline, shot])
+    }
+
+    fn update_inner(&mut self, message: Message) -> Task<Message> {
         match message {
             Message::Frame(at) => self.on_frame(at),
             Message::Redraw => Task::none(),
@@ -464,6 +515,63 @@ impl App {
                 Task::none()
             }
             Message::SaveAsSubmit => self.submit_save_as(),
+            Message::GitRefresh => self.refresh_git(),
+            Message::GitStatus(result) => {
+                self.git_checked = true;
+                match result {
+                    Ok(repo) => self.repo = repo,
+                    Err(e) => self.log(format!("git: {e}")),
+                }
+                Task::none()
+            }
+            Message::Stage(paths) => self.git_task(move |root| GitCli.stage(&root, &paths)),
+            Message::Unstage(paths) => self.git_task(move |root| GitCli.unstage(&root, &paths)),
+            Message::GitDone(result) => {
+                if let Err(e) = result {
+                    self.log(format!("git: {e}"));
+                }
+                self.refresh_git()
+            }
+            Message::CommitInput(text) => {
+                self.commit_message = text;
+                Task::none()
+            }
+            Message::CommitSubmit => {
+                let Some(status) = self.repo.clone() else {
+                    return Task::none();
+                };
+                let (root, message) = (self.root(), self.commit_message.clone());
+                Task::perform(
+                    async move {
+                        commit_staged(&GitCli, &root, &status, &message).map_err(|e| e.to_string())
+                    },
+                    Message::Committed,
+                )
+            }
+            Message::Committed(result) => {
+                match result {
+                    Ok(summary) => {
+                        self.commit_message.clear();
+                        self.log(summary);
+                        self.timeline_for = None; // the active file's history may have grown
+                    }
+                    Err(e) => self.log(e),
+                }
+                self.refresh_git()
+            }
+            Message::TimelineLoaded(path, result) => {
+                self.timeline_loading = false;
+                if self.timeline_for.as_deref() == Some(path.as_path()) {
+                    // Untracked or new files have no history; that's not worth an error.
+                    self.timeline = result.unwrap_or_default();
+                }
+                Task::none()
+            }
+            Message::ShowInOutput(line) => {
+                self.log(line);
+                self.panel = true;
+                Task::none()
+            }
             Message::Key(keyboard::Event::KeyPressed {
                 key,
                 modifiers,
@@ -650,6 +758,7 @@ impl App {
             }
             Action::ShowExplorer => self.show_view(View::Explorer),
             Action::ShowSearch => self.show_view(View::Search),
+            Action::ShowSourceControl => self.show_view(View::SourceControl),
             Action::QuickOpen => self.open_palette(""),
             Action::CommandPalette => self.open_palette(">"),
             Action::About => {
@@ -661,6 +770,55 @@ impl App {
                 Task::none()
             }
         }
+    }
+
+    /// Re-read git status in the background (after saves, stages, commits).
+    // LIMIT: no file watcher, so edits made outside Verdigris show after the next
+    // refresh (save, view switch, or the refresh button).
+    fn refresh_git(&self) -> Task<Message> {
+        let root = self.root();
+        Task::perform(
+            async move { GitCli.status(&root).map_err(|e| e.to_string()) },
+            Message::GitStatus,
+        )
+    }
+
+    fn git_task(
+        &self,
+        op: impl FnOnce(PathBuf) -> std::io::Result<()> + Send + 'static,
+    ) -> Task<Message> {
+        let root = self.root();
+        Task::perform(
+            async move { op(root).map_err(|e| e.to_string()) },
+            Message::GitDone,
+        )
+    }
+
+    /// Load the Timeline when the active file changes while the Explorer is shown.
+    fn sync_timeline(&mut self) -> Task<Message> {
+        let visible = self.sidebar && self.view == View::Explorer;
+        let active = self
+            .workspace
+            .active()
+            .and_then(|t| t.path())
+            .map(Path::to_path_buf);
+        if !visible || active == self.timeline_for || self.repo.is_none() {
+            return Task::none();
+        }
+        self.timeline_for = active.clone();
+        self.timeline.clear();
+        let Some(file) = active else {
+            return Task::none();
+        };
+        let root = self.root();
+        self.timeline_loading = true;
+        Task::perform(
+            async move {
+                let result = GitCli.history(&root, &file, 50).map_err(|e| e.to_string());
+                (file, result)
+            },
+            |(file, result)| Message::TimelineLoaded(file, result),
+        )
     }
 
     fn show_view(&mut self, view: View) -> Task<Message> {
@@ -675,6 +833,7 @@ impl App {
         match view {
             View::Search => operation::focus(SEARCH_INPUT_ID),
             View::Explorer => Task::none(),
+            View::SourceControl => self.refresh_git(),
         }
     }
 
@@ -770,7 +929,10 @@ impl App {
     // LIMIT: saves on the UI thread; move to a Task (ADR-0002).
     fn save(&mut self) -> Task<Message> {
         match self.workspace.save_active(&LocalFs) {
-            Ok(Some(path)) => self.log(format!("Saved {}", path.display())),
+            Ok(Some(path)) => {
+                self.log(format!("Saved {}", path.display()));
+                return self.refresh_git();
+            }
             // Untitled: VS Code asks for a path, so do we.
             Ok(None) if self.workspace.active().is_some() => return self.open_save_as(),
             Ok(None) => {}
@@ -814,6 +976,7 @@ impl App {
             Ok(()) => {
                 self.save_as = None;
                 self.log(format!("Saved {}", path.display()));
+                return self.refresh_git();
             }
             Err(e) => self.log(e.to_string()),
         }
@@ -871,7 +1034,7 @@ impl App {
         for e in errors {
             self.log(e);
         }
-        self.start_search(query)
+        Task::batch([self.start_search(query), self.refresh_git()])
     }
 
     fn reset_scroll(&mut self) -> Task<Message> {
@@ -906,23 +1069,28 @@ impl App {
         }
     }
 
+    /// `--screenshot`: once the window is up and git status is known, capture it.
+    fn screenshot(&mut self) -> Option<Task<Message>> {
+        let path = self.config.screenshot.clone().filter(|_| {
+            !self.shot_requested
+                && self.git_checked
+                && !self.timeline_loading
+                && self.first_frame_seen
+        })?;
+        self.shot_requested = true;
+        Some(
+            window::latest()
+                .and_then(window::screenshot)
+                .map(move |shot| Message::ShotSaved(write_ppm(&path, &shot))),
+        )
+    }
+
     fn on_frame(&mut self, at: Instant) -> Task<Message> {
         if !self.first_frame_seen {
             self.first_frame_seen = true;
             if self.config.measure {
                 println!("first-frame-ms {}", self.started.elapsed().as_millis());
             }
-        }
-        if let Some(path) = self
-            .config
-            .screenshot
-            .clone()
-            .filter(|_| !self.shot_requested)
-        {
-            self.shot_requested = true;
-            return window::latest()
-                .and_then(window::screenshot)
-                .map(move |shot| Message::ShotSaved(write_ppm(&path, &shot)));
         }
         if self.config.bench_frames == 0 {
             return Task::none();
@@ -1137,9 +1305,41 @@ impl App {
                 ..Default::default()
             })
         };
+        let changes = self.repo.as_ref().map_or(0, |r| r.changes.len());
+        let scm: Element<'_, Message> = if changes == 0 {
+            item(glyph::SOURCE_CONTROL, View::SourceControl).into()
+        } else {
+            // VS Code's count badge in the icon's lower right.
+            let badge = container(
+                text(if changes > 99 {
+                    "99+".into()
+                } else {
+                    changes.to_string()
+                })
+                .size(10)
+                .color(iced::Color::WHITE),
+            )
+            .padding([1, 5])
+            .style(|_| container::Style {
+                background: Some(Background::Color(theme::ACCENT)),
+                border: Border {
+                    radius: 8.0.into(),
+                    ..Border::default()
+                },
+                ..Default::default()
+            });
+            let corner = container(badge)
+                .width(ACTIVITY_WIDTH)
+                .height(48)
+                .align_x(Alignment::End)
+                .align_y(Alignment::End)
+                .padding([6, 6]);
+            stack![item(glyph::SOURCE_CONTROL, View::SourceControl), corner].into()
+        };
         container(column![
             item(glyph::FILES, View::Explorer),
-            item(glyph::SEARCH, View::Search)
+            item(glyph::SEARCH, View::Search),
+            scm
         ])
         .width(ACTIVITY_WIDTH)
         .height(Length::Fill)
@@ -1151,19 +1351,220 @@ impl App {
         let (title, body): (&str, Element<'_, Message>) = match self.view {
             View::Explorer => (
                 "EXPLORER",
-                self.explorer.view(
-                    self.workspace.active().and_then(|t| t.path()),
-                    Message::ToggleDir,
-                    Message::OpenFile,
-                ),
+                column![
+                    self.explorer.view(
+                        self.workspace.active().and_then(|t| t.path()),
+                        self.repo.as_ref(),
+                        Message::ToggleDir,
+                        Message::OpenFile,
+                    ),
+                    self.timeline_view(),
+                ]
+                .into(),
             ),
             View::Search => ("SEARCH", self.search_view()),
+            View::SourceControl => ("SOURCE CONTROL", self.scm_view()),
         };
         let header = container(text(title).size(11).color(theme::FG)).padding([10, 20]);
         container(column![header, body])
             .width(SIDEBAR_WIDTH)
             .height(Length::Fill)
             .style(|_| right_bordered(theme::CHROME))
+            .into()
+    }
+
+    /// Source Control view: commit box, then staged and unstaged changes.
+    fn scm_view(&self) -> Element<'_, Message> {
+        let Some(repo) = &self.repo else {
+            return container(
+                text("The folder currently open doesn't have a git repository (or git isn't installed).")
+                    .size(13)
+                    .color(theme::DESCRIPTION_FG),
+            )
+            .padding([4, 20])
+            .into();
+        };
+        let message = text_input("Message (Enter to commit)", &self.commit_message)
+            .on_input(Message::CommitInput)
+            .on_submit(Message::CommitSubmit)
+            .padding([4, 6])
+            .size(13)
+            .style(input_style);
+        let commit = button(
+            container(
+                row![icon(glyph::CHECK, 14), text("Commit").size(13)]
+                    .spacing(6)
+                    .align_y(Alignment::Center),
+            )
+            .center_x(Length::Fill),
+        )
+        .width(Length::Fill)
+        .padding([4, 0])
+        .on_press(Message::CommitSubmit)
+        .style(|_, status| button::Style {
+            background: Some(Background::Color(
+                if matches!(status, button::Status::Hovered) {
+                    iced::Color::from_rgb8(0x02, 0x6e, 0xc1) // button.hoverBackground
+                } else {
+                    theme::ACCENT
+                },
+            )),
+            text_color: iced::Color::WHITE,
+            border: Border {
+                radius: 2.0.into(),
+                ..Border::default()
+            },
+            ..Default::default()
+        });
+        let section = |title: &'static str,
+                       rows: Vec<(&Path, verdigris_application::ChangeKind)>,
+                       staged: bool| {
+            let paths: Vec<PathBuf> = rows.iter().map(|(p, _)| p.to_path_buf()).collect();
+            let (glyph, all) = if staged {
+                (glyph::REMOVE, Message::Unstage(paths))
+            } else {
+                (glyph::ADD, Message::Stage(paths))
+            };
+            let header = row![
+                text(format!("{title}  {}", rows.len()))
+                    .size(12)
+                    .color(theme::FG)
+                    .width(Length::Fill),
+                icon_button(glyph, false, all)
+            ]
+            .align_y(Alignment::Center);
+            let mut list = column![container(header).padding([2, 12])];
+            for (path, kind) in rows {
+                let rel = path.strip_prefix(&repo.root).unwrap_or(path);
+                let name = rel
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                let dir = rel
+                    .parent()
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                let one = vec![path.to_path_buf()];
+                let toggle = if staged {
+                    Message::Unstage(one)
+                } else {
+                    Message::Stage(one)
+                };
+                let label = row![
+                    text(name).size(13).color(theme::git_color(kind)),
+                    container(
+                        text(dir)
+                            .size(12)
+                            .color(theme::DESCRIPTION_FG)
+                            .wrapping(text::Wrapping::None)
+                    )
+                    .width(Length::Fill)
+                    .clip(true),
+                    text(kind.letter().to_string())
+                        .size(12)
+                        .color(theme::git_color(kind)),
+                ]
+                .spacing(6)
+                .align_y(Alignment::Center);
+                list = list.push(
+                    row![
+                        button(label)
+                            .width(Length::Fill)
+                            .padding([2, 4])
+                            .on_press(Message::OpenFile(path.to_path_buf()))
+                            .style(|_, status| theme::flat(false, status, theme::FG)),
+                        icon_button(glyph, false, toggle),
+                    ]
+                    .padding([0, 12])
+                    .align_y(Alignment::Center),
+                );
+            }
+            list
+        };
+        let mut body = column![
+            row![
+                container(message).width(Length::Fill),
+                icon_button(glyph::REFRESH, false, Message::GitRefresh)
+            ]
+            .spacing(4)
+            .align_y(Alignment::Center)
+            .padding([0, 12]),
+            container(commit).padding([0, 12]),
+        ]
+        .spacing(8);
+        let staged: Vec<_> = repo.staged().collect();
+        if !staged.is_empty() {
+            body = body.push(section("Staged Changes", staged, true));
+        }
+        body = body.push(section("Changes", repo.unstaged().collect(), false));
+        scrollable(body).height(Length::Fill).into()
+    }
+
+    /// Commits that touched the active file (VS Code's Timeline, git source).
+    fn timeline_view(&self) -> Element<'_, Message> {
+        let header = container(text("TIMELINE").size(11).color(theme::FG)).padding([6, 20]);
+        let mut list = column![];
+        match (&self.timeline_for, self.repo.is_some()) {
+            (_, false) => {}
+            (None, true) => {
+                list = list.push(
+                    container(
+                        text("No file selected")
+                            .size(12)
+                            .color(theme::DESCRIPTION_FG),
+                    )
+                    .padding([2, 20]),
+                )
+            }
+            (Some(_), true) if self.timeline.is_empty() => {
+                list = list.push(
+                    container(
+                        text("No commits for this file")
+                            .size(12)
+                            .color(theme::DESCRIPTION_FG),
+                    )
+                    .padding([2, 20]),
+                )
+            }
+            (Some(_), true) => {
+                for c in &self.timeline {
+                    // One line each, as in VS Code; long subjects are clipped.
+                    let line = row![
+                        container(
+                            text(c.subject.clone())
+                                .size(13)
+                                .color(theme::FG)
+                                .wrapping(text::Wrapping::None)
+                        )
+                        .width(Length::Fill)
+                        .clip(true),
+                        text(c.when.clone())
+                            .size(12)
+                            .color(theme::DESCRIPTION_FG)
+                            .wrapping(text::Wrapping::None),
+                    ]
+                    .spacing(6);
+                    let detail = format!(
+                        "{}  {}  {}  {}",
+                        &c.hash[..c.hash.len().min(10)],
+                        c.author,
+                        c.when,
+                        c.subject
+                    );
+                    list = list.push(
+                        button(line)
+                            .width(Length::Fill)
+                            .padding([2, 20])
+                            .on_press(Message::ShowInOutput(detail))
+                            .style(|_, status| theme::flat(false, status, theme::FG)),
+                    );
+                }
+            }
+        }
+        container(column![header, scrollable(list).height(Length::Fill)])
+            .width(Length::Fill)
+            .height(200)
+            .style(|_| top_bordered(theme::CHROME))
             .into()
     }
 
@@ -1462,6 +1863,22 @@ impl App {
 
     fn status_bar(&self) -> Element<'_, Message> {
         let item = |s: String| text(s).size(12).color(theme::FG);
+        // Branch, like VS Code's status bar; clicking opens Source Control.
+        let branch: Element<'_, Message> = match &self.repo {
+            Some(repo) => button(
+                row![
+                    icon(glyph::BRANCH, 14).color(theme::FG),
+                    item(repo.branch.clone().unwrap_or_else(|| "(detached)".into()))
+                ]
+                .spacing(4)
+                .align_y(Alignment::Center),
+            )
+            .padding([0, 4])
+            .on_press(Message::Action(Action::ShowSourceControl))
+            .style(|_, status| theme::flat(false, status, theme::FG))
+            .into(),
+            None => Space::new().width(0).into(),
+        };
         let mut right = row![].spacing(18);
         if let Some(tab) = self.workspace.active() {
             let doc = tab.doc();
@@ -1487,7 +1904,13 @@ impl App {
                 .push(item(language(tab.path()).into()));
         }
         container(
-            row![item(self.message.clone()).width(Length::Fill), right].align_y(Alignment::Center),
+            row![
+                branch,
+                item(self.message.clone()).width(Length::Fill),
+                right
+            ]
+            .spacing(12)
+            .align_y(Alignment::Center),
         )
         .padding([2, 10])
         .height(22)

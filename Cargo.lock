@@ -2576,6 +2576,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "verdigris-git"
+version = "0.2.0"
+dependencies = [
+ "verdigris-application",
+]
+
+[[package]]
 name = "verdigris-syntax"
 version = "0.2.0"
 dependencies = [
@@ -2598,6 +2605,7 @@ dependencies = [
  "iced",
  "verdigris-application",
  "verdigris-fs",
+ "verdigris-git",
  "verdigris-syntax",
 ]
 

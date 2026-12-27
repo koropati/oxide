@@ -68,6 +68,12 @@ pub mod glyph {
     pub const SIDEBAR: char = '\u{ebf3}';
     pub const PANEL: char = '\u{ebf2}';
     pub const REPLACE_ALL: char = '\u{eb3c}';
+    pub const SOURCE_CONTROL: char = '\u{ea68}';
+    pub const BRANCH: char = '\u{ec6f}';
+    pub const ADD: char = '\u{ea60}';
+    pub const REMOVE: char = '\u{eb3b}';
+    pub const CHECK: char = '\u{eab2}';
+    pub const REFRESH: char = '\u{eb37}';
 }
 
 pub fn icon<'a>(glyph: char, size: impl Into<iced::Pixels>) -> text::Text<'a> {
@@ -125,5 +131,17 @@ pub fn token_color(kind: verdigris_application::TokenKind) -> Color {
         K::Constant => rgb(0x4fc1ff),               // variable.other.constant
         K::Operator => rgb(0xd4d4d4),               // keyword.operator
         K::Label => rgb(0xc8c8c8),                  // entity.name.label
+    }
+}
+
+/// gitDecoration.*ResourceForeground defaults from VS Code's git extension.
+pub fn git_color(kind: verdigris_application::ChangeKind) -> Color {
+    use verdigris_application::ChangeKind as K;
+    match kind {
+        K::Modified => rgb(0xe2c08d),
+        K::Added => rgb(0x81b88b),
+        K::Deleted => rgb(0xc74e39),
+        K::Renamed | K::Untracked => rgb(0x73c991),
+        K::Conflicted => rgb(0xe4676b),
     }
 }
