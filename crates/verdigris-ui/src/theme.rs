@@ -67,6 +67,7 @@ pub mod glyph {
     pub const DIRTY: char = '\u{ea71}';
     pub const SIDEBAR: char = '\u{ebf3}';
     pub const PANEL: char = '\u{ebf2}';
+    pub const REPLACE_ALL: char = '\u{eb3c}';
 }
 
 pub fn icon<'a>(glyph: char, size: impl Into<iced::Pixels>) -> text::Text<'a> {

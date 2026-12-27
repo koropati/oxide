@@ -39,7 +39,8 @@ Legenda: ✅ selesai · ⏳ berikutnya · ☐ belum
 - ✅ Tampilan VS Code Dark Modern (warna dari source VS Code, ikon Codicons): title bar dengan menu dan command center, activity bar, Explorer, tab, breadcrumbs, highlight baris aktif, panel, status bar (Ln/Col, indentasi, encoding, EOL, bahasa)
 - ✅ Quick Open (Ctrl+P), Command Palette (Ctrl+Shift+P / F1, `>` di Quick Open), Search di seluruh workspace (Ctrl+Shift+F, di background, hasil bisa diklik)
 - ✅ Mouse di editor: klik, drag untuk seleksi, Shift+klik, Alt+klik (multi-cursor); lebar karakter diukur dari font sistem
-- ☐ Double-click pilih kata, Save As (dialog file), file watcher (`notify`), Replace di Search
+- ✅ Double-click pilih kata; Replace All di Search (buffer untuk file terbuka sebagai satu langkah undo, save atomik untuk lainnya, konfirmasi dua klik); Save As (Ctrl+Shift+S, prompt path di aplikasi, konfirmasi sebelum menimpa)
+- ☐ File watcher (`notify`), dialog file native
 - ✅ Syntax highlighting tree-sitter (Rust, TOML, JSON, Python, JS/JSX, TS/TSX, Bash) dengan warna token VS Code, per jendela layar ([ADR-0004](adr/0004-syntax-highlighting.md)); ketik 6,4 ms/frame
 - ✅ Regresi scroll diperbaiki: 89,5 → 20,8 ms/frame di 1080p (editor lama 18,3 ms). Penyebab: dua lapisan latar penuh di bawah teks yang di-scroll; renderer CPU mengisinya ulang tiap frame. Latar editor kini jadi warna dasar jendela (tema)
 - ☐ Parsing inkremental tree-sitter, Markdown, injection

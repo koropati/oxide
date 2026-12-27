@@ -9,7 +9,7 @@ mod workspace;
 use std::ops::Range;
 
 pub use files::{DirEntry, FileError, FileSystem, list_dir, open, save, workspace_files};
-pub use search::{MAX_FILES, SearchHit, fuzzy_match, search};
+pub use search::{MAX_FILES, SearchHit, fuzzy_match, replace_in_document, replace_in_file, search};
 pub use syntax::{
     ByteToken, Highlighted, LineSpans, SyntaxHighlighter, TokenKind, highlight_window, line_spans,
 };
@@ -63,6 +63,8 @@ pub enum Command {
     AddCursor(usize),
     /// Shift+Click / mouse drag: one selection from the last selection's anchor to `pos`.
     SelectTo(usize),
+    /// Double-click: select the word (or punctuation/whitespace run) at `pos`.
+    SelectWordAt(usize),
     Undo,
     Redo,
 }
@@ -99,6 +101,14 @@ pub fn execute(doc: &mut Document, cmd: Command) -> Result<()> {
         Command::SelectTo(pos) => {
             let anchor = sels.as_slice().last().map_or(0, |s| s.anchor);
             doc.set_selections(Selections::single(Selection::new(anchor, pos)))
+        }
+        Command::SelectWordAt(pos) => {
+            let len = doc.buffer().len_chars();
+            if pos > len {
+                return Err(DomainError::OutOfBounds { offset: pos, len });
+            }
+            let word = doc.buffer().word_range_at(pos);
+            doc.set_selections(Selections::single(Selection::new(word.start, word.end)))
         }
         Command::AddCursor(pos) => {
             let mut all = sels.as_slice().to_vec();
@@ -548,6 +558,14 @@ mod tests {
         run(&mut d, [Command::SelectTo(1)]); // dragging back past the anchor
         assert_eq!(d.selections().as_slice(), &[Selection::new(8, 1)]);
         assert!(execute(&mut d, Command::SelectTo(99)).is_err());
+    }
+
+    #[test]
+    fn select_word_at() {
+        let mut d = Document::new("fn main() {}");
+        run(&mut d, [Command::SelectWordAt(4)]);
+        assert_eq!(d.selections().as_slice(), &[Selection::new(3, 7)]);
+        assert!(execute(&mut d, Command::SelectWordAt(99)).is_err());
     }
 
     #[test]

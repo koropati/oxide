@@ -2,7 +2,11 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::files::{FileError, FileSystem, workspace_files};
+use std::ops::Range;
+
+use verdigris_domain::{Document, DomainError, Edit, Transaction};
+
+use crate::files::{FileError, FileSystem, open, save, workspace_files};
 
 /// Files a search looks at at most; see `workspace_files`.
 pub const MAX_FILES: usize = 20_000;
@@ -64,6 +68,62 @@ pub fn search(
         }
     }
     Ok(hits)
+}
+
+/// Every match of `query` in `text`, as byte ranges, with the same rules as `search`.
+fn matches(text: &str, query: &str) -> Vec<Range<usize>> {
+    let mut out = Vec::new();
+    let mut from = 0;
+    while !query.is_empty()
+        && let Some(i) = find(&text[from..], query)
+    {
+        let start = from + i;
+        out.push(start..start + query.len());
+        from = start + query.len();
+    }
+    out
+}
+
+/// Replace every match in a document as one undoable edit; returns how many.
+pub fn replace_in_document(
+    doc: &mut Document,
+    query: &str,
+    replacement: &str,
+) -> Result<usize, DomainError> {
+    let text = doc.buffer().to_string();
+    let found = matches(&text, query);
+    // Byte ranges to char offsets, walking forward once.
+    let (mut byte, mut ch) = (0, 0);
+    let mut edits = Vec::with_capacity(found.len());
+    for r in &found {
+        ch += text[byte..r.start].chars().count();
+        let len = text[r.clone()].chars().count();
+        edits.push(Edit::replace(ch..ch + len, replacement));
+        ch += len;
+        byte = r.end;
+    }
+    doc.apply(Transaction::new(edits)?)?;
+    Ok(found.len())
+}
+
+/// Replace in a file that isn't open: read, replace, save atomically (BOM and
+/// line endings kept). Files without matches are not rewritten.
+pub fn replace_in_file(
+    fs: &impl FileSystem,
+    path: &Path,
+    query: &str,
+    replacement: &str,
+) -> Result<usize, FileError> {
+    let mut doc = open(fs, path)?;
+    let n =
+        replace_in_document(&mut doc, query, replacement).map_err(|source| FileError::Decode {
+            path: path.into(),
+            source,
+        })?;
+    if n > 0 {
+        save(fs, path, &doc)?;
+    }
+    Ok(n)
 }
 
 fn find(haystack: &str, needle: &str) -> Option<usize> {
@@ -186,6 +246,41 @@ mod tests {
     fn empty_query_and_hit_limit() {
         assert!(search(&fs(), Path::new("."), "", 100).unwrap().is_empty());
         assert_eq!(search(&fs(), Path::new("."), "e", 2).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn replace_matches_what_search_finds_and_undoes_in_one_step() {
+        let mut doc = Document::new("Greeting, café greeting\nGREETING");
+        assert_eq!(replace_in_document(&mut doc, "greeting", "hi").unwrap(), 3);
+        assert_eq!(doc.buffer().to_string(), "hi, café hi\nhi");
+        assert!(doc.undo().unwrap());
+        assert_eq!(
+            doc.buffer().to_string(),
+            "Greeting, café greeting\nGREETING"
+        );
+        assert_eq!(replace_in_document(&mut doc, "absent", "x").unwrap(), 0);
+        assert!(!doc.undo().unwrap()); // a replace with no matches records no undo step
+    }
+
+    #[test]
+    fn replace_in_file_keeps_bom_and_skips_untouched_files() {
+        let fs = MemFs::default();
+        fs.write_atomic(Path::new("a.txt"), b"\xEF\xBB\xBFold\r\nOLD\r\n")
+            .unwrap();
+        fs.write_atomic(Path::new("b.txt"), b"nothing").unwrap();
+        assert_eq!(
+            replace_in_file(&fs, Path::new("a.txt"), "old", "new").unwrap(),
+            2
+        );
+        assert_eq!(
+            fs.read(Path::new("a.txt")).unwrap(),
+            b"\xEF\xBB\xBFnew\r\nnew\r\n"
+        );
+        assert_eq!(
+            replace_in_file(&fs, Path::new("b.txt"), "old", "new").unwrap(),
+            0
+        );
+        assert!(replace_in_file(&fs, Path::new("missing.txt"), "a", "b").is_err());
     }
 
     #[test]
