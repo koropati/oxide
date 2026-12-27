@@ -170,6 +170,23 @@ fn gutter_cols(lines: usize) -> usize {
     lines.to_string().len().max(3) + 4
 }
 
+/// Top-left corner of the cell holding `offset`, in the text area's
+/// coordinates (the same ones `offset_at` takes).
+pub fn cell_origin(doc: &Document, offset: usize, char_width: f32) -> Point {
+    let buffer = doc.buffer();
+    let LineCol { line, col } = buffer.line_col(offset);
+    let visual: usize = buffer
+        .line_text(line)
+        .chars()
+        .take(col)
+        .map(|c| if c == '\t' { 4 } else { 1 })
+        .sum();
+    Point::new(
+        (gutter_cols(buffer.len_lines()) + visual) as f32 * char_width,
+        line as f32 * LINE_HEIGHT,
+    )
+}
+
 /// Char index on a line for a visual column, counting tabs as 4 cells like the renderer.
 // LIMIT: wide (CJK) and combining chars count as one cell; use display widths with the goal column fix.
 pub fn col_for_visual(line: &str, visual: usize) -> usize {
@@ -218,6 +235,9 @@ pub struct Events<M> {
     pub press: fn(Point, KeyModifiers) -> M,
     pub drag: fn(Point) -> M,
     pub double: fn(Point) -> M,
+    /// The pointer rested on a point, then moved on.
+    pub hover: fn(Point) -> M,
+    pub unhover: M,
 }
 
 /// Only the visible lines exist as widgets; spacers stand in for the rest.
@@ -240,6 +260,8 @@ pub fn view<'a, M: Clone + 'a>(
         press: on_press,
         drag: on_drag,
         double: on_double,
+        hover: on_hover,
+        unhover: on_unhover,
     } = events;
     let lines = doc.buffer().len_lines();
     let first = ((top / LINE_HEIGHT).floor() as usize).min(lines);
@@ -309,7 +331,7 @@ pub fn view<'a, M: Clone + 'a>(
         })),
         Space::new().height((lines - last) as f32 * LINE_HEIGHT),
     ];
-    let body = ClickArea::new(body, on_press, on_drag, on_double);
+    let body = ClickArea::new(body, on_press, on_drag, on_double).on_hover(on_hover, on_unhover);
     container(
         scrollable(body)
             .id(SCROLL_ID)

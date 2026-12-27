@@ -2,19 +2,24 @@
 //! landed, and its `on_move` fires on every hover movement (each message
 //! rebuilds the view). This widget reports a press with its position, then
 //! positions only while the left button stays down (a drag), so hovering
-//! costs nothing.
+//! costs nothing. A pointer that rests reports one hover (for language
+//! server hovers), and moving on reports its end once.
 
 use iced::advanced::layout::{self, Layout};
 use iced::advanced::widget::{Operation, Tree, tree};
 use iced::advanced::{Clipboard, Shell, Widget, mouse, overlay, renderer};
 use iced::keyboard::{self, Modifiers};
-use iced::{Element, Event, Length, Point, Rectangle, Size, Vector};
+use iced::{Element, Event, Length, Point, Rectangle, Size, Vector, window};
+
+type PointMessage<'a, M> = Box<dyn Fn(Point) -> M + 'a>;
 
 pub struct ClickArea<'a, M, Theme, R> {
     content: Element<'a, M, Theme, R>,
     on_press: Box<dyn Fn(Point, Modifiers) -> M + 'a>,
     on_drag: Box<dyn Fn(Point) -> M + 'a>,
     on_double: Box<dyn Fn(Point) -> M + 'a>,
+    /// (on rest, on leaving after a rest).
+    on_hover: Option<(PointMessage<'a, M>, M)>,
 }
 
 #[derive(Default)]
@@ -23,7 +28,14 @@ struct State {
     modifiers: Modifiers,
     /// Time and place of the last press, to spot a double-click.
     last_press: Option<(std::time::Instant, Point)>,
+    /// When and where the pointer last moved, until a hover is reported.
+    rest: Option<(std::time::Instant, Point)>,
+    /// A hover was reported and its end not yet.
+    hovering: bool,
 }
+
+/// How long the pointer must rest before a hover (VS Code: 300 ms, plus the request).
+const HOVER_DELAY: std::time::Duration = std::time::Duration::from_millis(400);
 
 /// Two presses closer than this, in time and distance, make a double-click.
 const DOUBLE_CLICK_TIME: std::time::Duration = std::time::Duration::from_millis(400);
@@ -41,11 +53,28 @@ impl<'a, M, Theme, R> ClickArea<'a, M, Theme, R> {
             on_press: Box::new(on_press),
             on_drag: Box::new(on_drag),
             on_double: Box::new(on_double),
+            on_hover: None,
+        }
+    }
+
+    pub fn on_hover(mut self, rest: impl Fn(Point) -> M + 'a, leave: M) -> Self {
+        self.on_hover = Some((Box::new(rest), leave));
+        self
+    }
+}
+
+impl<M: Clone, Theme, R> ClickArea<'_, M, Theme, R> {
+    /// The pointer moved, left or pressed: a reported hover ends.
+    fn end_hover(&self, state: &mut State, shell: &mut Shell<'_, M>) {
+        if std::mem::take(&mut state.hovering)
+            && let Some((_, leave)) = &self.on_hover
+        {
+            shell.publish(leave.clone());
         }
     }
 }
 
-impl<M, Theme, R: renderer::Renderer> Widget<M, Theme, R> for ClickArea<'_, M, Theme, R> {
+impl<M: Clone, Theme, R: renderer::Renderer> Widget<M, Theme, R> for ClickArea<'_, M, Theme, R> {
     fn tag(&self) -> tree::Tag {
         tree::Tag::of::<State>()
     }
@@ -112,6 +141,8 @@ impl<M, Theme, R: renderer::Renderer> Widget<M, Theme, R> for ClickArea<'_, M, T
             Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left))
                 if !shell.is_event_captured() =>
             {
+                state.rest = None;
+                self.end_hover(state, shell);
                 if let Some(p) = cursor.position_in(bounds) {
                     let now = std::time::Instant::now();
                     let double = state.last_press.is_some_and(|(at, q)| {
@@ -140,6 +171,29 @@ impl<M, Theme, R: renderer::Renderer> Widget<M, Theme, R> for ClickArea<'_, M, T
             }
             Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => {
                 state.dragging = false
+            }
+            // Only remembered; a redraw later checks whether the pointer rested.
+            Event::Mouse(mouse::Event::CursorMoved { .. } | mouse::Event::CursorLeft)
+                if self.on_hover.is_some() =>
+            {
+                self.end_hover(state, shell);
+                state.rest = cursor
+                    .position_in(bounds)
+                    .map(|p| (std::time::Instant::now(), p));
+                if let Some((at, _)) = state.rest {
+                    shell.request_redraw_at(at + HOVER_DELAY);
+                }
+            }
+            Event::Window(window::Event::RedrawRequested(now)) => {
+                if let (Some((at, p)), Some((rest, _))) = (state.rest, &self.on_hover) {
+                    if now.duration_since(at) >= HOVER_DELAY {
+                        state.rest = None;
+                        state.hovering = true;
+                        shell.publish(rest(p));
+                    } else {
+                        shell.request_redraw_at(at + HOVER_DELAY);
+                    }
+                }
             }
             _ => {}
         }
@@ -204,7 +258,7 @@ impl<M, Theme, R: renderer::Renderer> Widget<M, Theme, R> for ClickArea<'_, M, T
     }
 }
 
-impl<'a, M: 'a, Theme: 'a, R: renderer::Renderer + 'a> From<ClickArea<'a, M, Theme, R>>
+impl<'a, M: Clone + 'a, Theme: 'a, R: renderer::Renderer + 'a> From<ClickArea<'a, M, Theme, R>>
     for Element<'a, M, Theme, R>
 {
     fn from(area: ClickArea<'a, M, Theme, R>) -> Self {

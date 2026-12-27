@@ -5,7 +5,9 @@ use std::collections::HashMap;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
-use verdigris_domain::LineCol;
+use verdigris_domain::{Document, LineCol};
+
+use crate::fuzzy_match;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Severity {
@@ -30,6 +32,45 @@ pub struct Location {
     pub pos: LineCol,
 }
 
+/// Coarse completion kinds, enough to pick an icon.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CompletionKind {
+    Function,
+    Field,
+    Variable,
+    Type,
+    Interface,
+    Enum,
+    Constant,
+    Module,
+    Keyword,
+    Snippet,
+    Other,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompletionItem {
+    pub label: String,
+    pub kind: CompletionKind,
+    /// E.g. a function's signature.
+    pub detail: Option<String>,
+    /// Text to insert.
+    pub insert: String,
+    /// Where the server wants it to go; the word before the cursor otherwise.
+    pub replace: Option<Range<LineCol>>,
+    /// Order among equally good matches.
+    pub sort: String,
+    /// What typed text is matched against.
+    pub filter: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Completions {
+    /// More typing should ask the server again instead of only filtering.
+    pub incomplete: bool,
+    pub items: Vec<CompletionItem>,
+}
+
 /// What a language server reports back.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LanguageEvent {
@@ -37,6 +78,9 @@ pub enum LanguageEvent {
     Diagnostics(PathBuf, Vec<Diagnostic>),
     /// Answer to `definition` request `id`; empty when nothing was found.
     Definition(u64, Vec<Location>),
+    Completion(u64, Completions),
+    /// Markdown (or plain text); `None` when there is nothing to show.
+    Hover(u64, Option<String>),
     /// A message for the Output panel.
     Log(String),
     /// The server stopped; carries the reason.
@@ -51,6 +95,65 @@ pub trait LanguageClient {
     fn did_save(&mut self, path: &Path);
     fn did_close(&mut self, path: &Path);
     fn definition(&mut self, path: &Path, pos: LineCol) -> u64;
+    fn completion(&mut self, path: &Path, pos: LineCol) -> u64;
+    fn hover(&mut self, path: &Path, pos: LineCol) -> u64;
+}
+
+fn is_word(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
+
+/// The identifier being typed: its start offset and the text from there to
+/// the primary cursor.
+pub fn word_before_cursor(doc: &Document) -> (usize, String) {
+    let head = doc.selections().as_slice().last().map_or(0, |s| s.head);
+    let buffer = doc.buffer();
+    let line_start = buffer.line_start(head);
+    let before: Vec<char> = buffer
+        .slice(line_start..head)
+        .unwrap_or_default()
+        .chars()
+        .collect();
+    let n = before.iter().rev().take_while(|&&c| is_word(c)).count();
+    (head - n, before[before.len() - n..].iter().collect())
+}
+
+/// Whether typing `text` should ask for completions: a word char, or a
+/// member access (`.`, `::`) right before the cursor.
+pub fn triggers_completion(doc: &Document, text: &str) -> bool {
+    let mut chars = text.chars();
+    let (Some(c), None) = (chars.next(), chars.next()) else {
+        return false;
+    };
+    if is_word(c) {
+        return true;
+    }
+    let head = doc.selections().as_slice().last().map_or(0, |s| s.head);
+    let before = doc
+        .buffer()
+        .slice(head.saturating_sub(2)..head)
+        .unwrap_or_default();
+    c == '.' || before == "::"
+}
+
+/// Indices of the items matching `typed`, best first (fuzzy score, then the
+/// server's sort order).
+pub fn rank_completions(items: &[CompletionItem], typed: &str) -> Vec<usize> {
+    let mut ranked: Vec<(i32, usize)> = items
+        .iter()
+        .enumerate()
+        .filter_map(|(i, item)| {
+            if typed.is_empty() {
+                return Some((0, i));
+            }
+            fuzzy_match(typed, &item.filter).map(|(score, _)| (score, i))
+        })
+        .collect();
+    ranked.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| items[a.1].sort.cmp(&items[b.1].sort))
+    });
+    ranked.into_iter().map(|(_, i)| i).collect()
 }
 
 /// Error and warning counts over all files, for the status bar.
@@ -92,6 +195,58 @@ mod tests {
             message: String::new(),
             source: None,
         }
+    }
+
+    fn item(label: &str, sort: &str) -> CompletionItem {
+        CompletionItem {
+            label: label.into(),
+            kind: CompletionKind::Function,
+            detail: None,
+            insert: label.into(),
+            replace: None,
+            sort: sort.into(),
+            filter: label.into(),
+        }
+    }
+
+    #[test]
+    fn ranking() {
+        let items = [item("to_string", "b"), item("trim", "a"), item("len", "c")];
+        assert_eq!(rank_completions(&items, ""), [1, 0, 2]); // server order
+        assert_eq!(rank_completions(&items, "ts"), [0]);
+        assert_eq!(rank_completions(&items, "tr"), [1, 0]); // "tr" is a run in trim
+        assert!(rank_completions(&items, "zz").is_empty());
+    }
+
+    #[test]
+    fn word_and_triggers() {
+        let mut doc = Document::new("let v = self.va");
+        crate::execute(
+            &mut doc,
+            crate::Command::Move {
+                motion: crate::Motion::DocEnd,
+                extend: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(word_before_cursor(&doc), (13, "va".into()));
+        assert!(triggers_completion(&doc, "a"));
+        assert!(!triggers_completion(&doc, " "));
+        assert!(!triggers_completion(&doc, "ab")); // a paste, not typing
+        let doc = Document::new("x");
+        assert_eq!(word_before_cursor(&doc), (0, String::new()));
+        assert!(triggers_completion(&doc, "."));
+        let mut doc = Document::new("std::");
+        crate::execute(
+            &mut doc,
+            crate::Command::Move {
+                motion: crate::Motion::DocEnd,
+                extend: false,
+            },
+        )
+        .unwrap();
+        assert!(triggers_completion(&doc, ":"));
+        assert!(!triggers_completion(&Document::new("a"), ":"));
     }
 
     #[test]

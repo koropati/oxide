@@ -35,11 +35,23 @@ Fase 3 butuh diagnostics, Go to Definition, lalu hover, completion, dan lainnya,
 
 Angka absolut sesi ini lebih tinggi dari ADR sebelumnya karena kondisi mesin; perbandingannya interleaved. Tambahan waktu ketik dengan rust-analyzer berasal dari penyalinan teks penuh per ketikan dan dari rust-analyzer yang memakai CPU di core yang sama. RAM rust-analyzer sendiri (ratusan MiB) ada di proses terpisah dan baru muncul saat file Rust dibuka.
 
+## Tambahan: completion dan hover (2026-12-28)
+
+- **Port**: `completion` dan `hover` mengembalikan id. Jawabannya berupa `LanguageEvent::Completion(id, Completions)` dan `Hover(id, Option<String>)`.
+- **Item completion**: label, jenis (ikon), detail, teks sisipan, dan range pengganti dari server (`textEdit` atau `InsertReplaceEdit.insert`). Client tidak mengklaim dukungan snippet; snippet yang tetap dikirim server diubah jadi teks biasa (`${1:x}` → `x`).
+- **ContentModified (-32801)**: rust-analyzer membatalkan request ketika state-nya berubah, termasuk saat project selesai dimuat. Adapter mengirim ulang request dengan id yang sama, maksimal 3 kali, sesuai anjuran spesifikasi.
+- **Kapan completion diminta**: saat mengetik karakter kata, `.`, atau `::`, dan lewat Ctrl+Space. Request dikirim **setelah** `didChange` di update yang sama. Ketikan berikutnya cukup memfilter ulang secara lokal (fuzzy, lalu `sortText`); request ulang hanya bila daftarnya `isIncomplete` atau ketikan memulai akses member baru. Atas/Bawah memilih, Enter/Tab menerapkan, Esc menutup.
+- **Hover dengan mouse**: `ClickArea` tidak mengirim pesan saat mouse bergerak. Widget itu hanya mencatat posisi dan meminta redraw 400 ms kemudian. Kalau mouse masih diam saat redraw, satu pesan hover dikirim; gerakan berikutnya mengirim satu pesan "selesai". Markdown hover ditampilkan sebagai teks, dengan blok kode memakai font editor.
+
+Tanpa server, scroll, ketik, frame pertama, RAM (37 MiB), dan CPU idle (0%) tidak berubah dibanding build sebelumnya, diukur interleaved.
+
 ## Konsekuensi
 
 - Teks penuh per perubahan. Upgrade: sinkronisasi inkremental (range dari `Transaction`) bila file besar terasa lambat.
 - Garis bawah diagnostics lurus, belum bergelombang. Hint tidak ditandai.
-- Belum ada hover, completion, references, rename, format, code action, atau inlay hint. Port dan adapter sudah siap ditambah request baru.
+- Completion hanya untuk kursor utama. Belum ada panel dokumentasi di samping daftar, belum ada sesi snippet (tab-stop), dan belum ada `completionItem/resolve`.
+- Hover belum memformat markdown (tebal, tautan, daftar) dan belum berwarna sintaks. Kartu hover tertutup begitu mouse bergerak, termasuk saat bergerak ke arah kartu itu sendiri.
+- Belum ada references, rename, format, code action, signature help, atau inlay hint.
 - Belum ada `settings.json`. Server dipilih dari tabel bawaan dan env var.
 - Saat aplikasi ditutup, server di-kill, bukan lewat `shutdown`/`exit`. rust-analyzer juga keluar sendiri bila stdin tertutup.
 - rust-analyzer butuh source library standar (`rust-src`) untuk analisis std. Tanpa itu, sebagian diagnostics tetap muncul tapi ada peringatan sysroot.

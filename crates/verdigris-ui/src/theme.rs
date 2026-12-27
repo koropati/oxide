@@ -75,6 +75,17 @@ pub mod glyph {
     pub const CHECK: char = '\u{eab2}';
     pub const REFRESH: char = '\u{eb37}';
     pub const DIFF: char = '\u{eae1}';
+    pub const SYMBOL_METHOD: char = '\u{ea8c}';
+    pub const SYMBOL_FIELD: char = '\u{eb5f}';
+    pub const SYMBOL_VARIABLE: char = '\u{ea88}';
+    pub const SYMBOL_CLASS: char = '\u{eb5b}';
+    pub const SYMBOL_INTERFACE: char = '\u{eb61}';
+    pub const SYMBOL_ENUM: char = '\u{ea95}';
+    pub const SYMBOL_CONSTANT: char = '\u{eb5d}';
+    pub const SYMBOL_NAMESPACE: char = '\u{ea8b}';
+    pub const SYMBOL_KEYWORD: char = '\u{eb62}';
+    pub const SYMBOL_SNIPPET: char = '\u{eb66}';
+    pub const SYMBOL_MISC: char = '\u{eb63}';
     pub const ERROR: char = '\u{ea87}';
     pub const WARNING: char = '\u{ea6c}';
     pub const INFO: char = '\u{ea74}';
@@ -140,6 +151,32 @@ pub fn token_color(kind: verdigris_application::TokenKind) -> Color {
 }
 
 /// gitDecoration.*ResourceForeground defaults from VS Code's git extension.
+/// editorWidget.background (Dark Modern) and editorWidget.border.
+pub const WIDGET_BG: Color = rgb(0x202020);
+pub const WIDGET_EDGE: Color = rgb(0x454545);
+
+/// Completion icon and its symbolIcon.*Foreground color (VS Code defaults;
+/// constants, modules, keywords and snippets use the plain foreground).
+pub fn completion_icon(kind: verdigris_application::CompletionKind) -> (char, Color) {
+    use verdigris_application::CompletionKind as K;
+    let purple = rgb(0xb180d7);
+    let blue = rgb(0x75beff);
+    let orange = rgb(0xee9d28);
+    match kind {
+        K::Function => (glyph::SYMBOL_METHOD, purple),
+        K::Field => (glyph::SYMBOL_FIELD, blue),
+        K::Variable => (glyph::SYMBOL_VARIABLE, blue),
+        K::Type => (glyph::SYMBOL_CLASS, orange),
+        K::Interface => (glyph::SYMBOL_INTERFACE, blue),
+        K::Enum => (glyph::SYMBOL_ENUM, orange),
+        K::Constant => (glyph::SYMBOL_CONSTANT, FG),
+        K::Module => (glyph::SYMBOL_NAMESPACE, FG),
+        K::Keyword => (glyph::SYMBOL_KEYWORD, FG),
+        K::Snippet => (glyph::SYMBOL_SNIPPET, FG),
+        K::Other => (glyph::SYMBOL_MISC, FG),
+    }
+}
+
 /// editorError/Warning/Info.foreground (also the Problems panel icons).
 pub const ERROR: Color = rgb(0xf14c4c);
 pub const WARNING: Color = rgb(0xcca700);

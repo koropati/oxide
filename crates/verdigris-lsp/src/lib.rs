@@ -14,7 +14,8 @@ use std::thread;
 
 use serde_json::{Value, json};
 use verdigris_application::{
-    Diagnostic, LanguageClient, LanguageEvent, LineCol, Location, Severity,
+    CompletionItem, CompletionKind, Completions, Diagnostic, LanguageClient, LanguageEvent,
+    LineCol, Location, Severity,
 };
 
 pub use protocol::{Encoding, path_to_uri, uri_to_path};
@@ -102,13 +103,22 @@ fn language_id(path: &Path) -> &'static str {
     server_entry(path).map_or("plaintext", |s| s.1)
 }
 
+/// What an answer is for; completions convert positions in their document.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Pending {
+    Definition,
+    Completion(PathBuf),
+    Hover,
+}
+
 #[derive(Default)]
 struct Shared {
     encoding: Mutex<Encoding>,
     /// Open documents, for converting positions.
     texts: Mutex<HashMap<PathBuf, String>>,
-    /// Definition requests awaiting an answer.
-    pending: Mutex<Vec<u64>>,
+    /// Requests awaiting an answer, with the message (resent when the server
+    /// says the content changed under it) and how often it was sent.
+    pending: Mutex<HashMap<u64, (Pending, Value, u8)>>,
 }
 
 impl Shared {
@@ -198,6 +208,9 @@ impl LspClient {
                         "synchronization": {"didSave": true},
                         "publishDiagnostics": {},
                         "definition": {"linkSupport": true},
+                        // Plain insert texts: no snippet placeholders to walk through yet.
+                        "completion": {"completionItem": {"snippetSupport": false}},
+                        "hover": {"contentFormat": ["markdown", "plaintext"]},
                     },
                 },
             },
@@ -320,6 +333,22 @@ impl LanguageClient for LspClient {
     }
 
     fn definition(&mut self, path: &Path, pos: LineCol) -> u64 {
+        self.request("textDocument/definition", path, pos, Pending::Definition)
+    }
+
+    fn completion(&mut self, path: &Path, pos: LineCol) -> u64 {
+        let pending = Pending::Completion(path.to_path_buf());
+        self.request("textDocument/completion", path, pos, pending)
+    }
+
+    fn hover(&mut self, path: &Path, pos: LineCol) -> u64 {
+        self.request("textDocument/hover", path, pos, Pending::Hover)
+    }
+}
+
+impl LspClient {
+    /// A request about one position in a document.
+    fn request(&mut self, method: &str, path: &Path, pos: LineCol, kind: Pending) -> u64 {
         let id = self.next_id;
         self.next_id += 1;
         let encoding = self.shared.encoding();
@@ -327,18 +356,19 @@ impl LanguageClient for LspClient {
             let lines = protocol::lines(text);
             encoding.to_protocol(lines.get(pos.line).copied().unwrap_or(""), pos.col)
         });
-        if let Ok(mut pending) = self.shared.pending.lock() {
-            pending.push(id);
-        }
-        self.send(json!({
+        let message = json!({
             "jsonrpc": "2.0",
             "id": id,
-            "method": "textDocument/definition",
+            "method": method,
             "params": {
                 "textDocument": {"uri": path_to_uri(path)},
                 "position": {"line": pos.line, "character": character},
             },
-        }));
+        });
+        if let Ok(mut pending) = self.shared.pending.lock() {
+            pending.insert(id, (kind, message.clone(), 1));
+        }
+        self.send(message);
         id
     }
 }
@@ -393,20 +423,83 @@ impl Reader {
             return;
         }
         let Some(id) = id else { return };
-        let known = self
+        let Some((kind, request, tries)) = self
             .shared
             .pending
             .lock()
-            .map(|mut p| {
-                let found = p.contains(&id);
-                p.retain(|&x| x != id);
-                found
-            })
-            .unwrap_or(false);
-        if known {
-            let locations = self.locations(&m["result"]);
-            (self.on_event)(LanguageEvent::Definition(id, locations));
+            .ok()
+            .and_then(|mut p| p.remove(&id))
+        else {
+            return;
+        };
+        // ContentModified: the server's view changed (an edit, or the project
+        // finished loading) while it worked; the spec says to ask again.
+        if m["error"]["code"].as_i64() == Some(CONTENT_MODIFIED) && tries < 3 {
+            if let Ok(mut pending) = self.shared.pending.lock() {
+                pending.insert(id, (kind, request.clone(), tries + 1));
+            }
+            let _ = self.replies.send(request);
+            return;
         }
+        // Other errors count as an empty answer.
+        let result = &m["result"];
+        let event = match kind {
+            Pending::Definition => LanguageEvent::Definition(id, self.locations(result)),
+            Pending::Completion(path) => {
+                LanguageEvent::Completion(id, self.completions(&path, result))
+            }
+            Pending::Hover => LanguageEvent::Hover(id, hover_text(result)),
+        };
+        (self.on_event)(event);
+    }
+
+    /// `CompletionList` or `CompletionItem[]`.
+    fn completions(&self, path: &Path, result: &Value) -> Completions {
+        let (incomplete, items) = match result {
+            Value::Array(items) => (false, items.as_slice()),
+            list => (
+                list["isIncomplete"].as_bool().unwrap_or(false),
+                list["items"].as_array().map_or(&[][..], Vec::as_slice),
+            ),
+        };
+        let encoding = self.shared.encoding();
+        let items = self.shared.with_text(path, |text| {
+            let lines = protocol::lines(text);
+            items
+                .iter()
+                .filter_map(|i| {
+                    let label = i["label"].as_str()?.to_string();
+                    let edit = &i["textEdit"];
+                    // TextEdit has `range`; InsertReplaceEdit has `insert` and `replace`.
+                    let range = edit.get("range").or(edit.get("insert"));
+                    let replace = range.and_then(|r| {
+                        Some(
+                            point(&lines, encoding, &r["start"])?
+                                ..point(&lines, encoding, &r["end"])?,
+                        )
+                    });
+                    let raw = edit["newText"]
+                        .as_str()
+                        .or(i["insertText"].as_str())
+                        .unwrap_or(&label);
+                    let insert = if i["insertTextFormat"].as_u64() == Some(2) {
+                        plain_snippet(raw)
+                    } else {
+                        raw.to_string()
+                    };
+                    Some(CompletionItem {
+                        kind: completion_kind(i["kind"].as_u64()),
+                        detail: i["detail"].as_str().map(str::to_string),
+                        sort: i["sortText"].as_str().unwrap_or(&label).to_string(),
+                        filter: i["filterText"].as_str().unwrap_or(&label).to_string(),
+                        insert,
+                        replace,
+                        label,
+                    })
+                })
+                .collect()
+        });
+        Completions { incomplete, items }
     }
 
     fn notification(&mut self, method: &str, params: &Value) {
@@ -482,6 +575,87 @@ impl Reader {
     }
 }
 
+const CONTENT_MODIFIED: i64 = -32801;
+
+fn completion_kind(kind: Option<u64>) -> CompletionKind {
+    use CompletionKind as K;
+    match kind {
+        Some(2..=4) => K::Function,
+        Some(5 | 10) => K::Field,
+        Some(6) => K::Variable,
+        Some(7 | 22 | 25) => K::Type,
+        Some(8) => K::Interface,
+        Some(9) => K::Module,
+        Some(13 | 20) => K::Enum,
+        Some(14) => K::Keyword,
+        Some(15) => K::Snippet,
+        Some(21) => K::Constant,
+        _ => K::Other,
+    }
+}
+
+/// Snippet syntax to plain text: `${1:name}` → `name`, `$1`/`$0` dropped, `\$` → `$`.
+// LIMIT: placeholders become plain text; tab-stops need a snippet session in the editor.
+fn plain_snippet(s: &str) -> String {
+    let mut out = String::new();
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => out.extend(chars.next()),
+            '$' if chars.peek() == Some(&'{') => {
+                chars.next();
+                // Skip the tab-stop number and the colon, keep the default text.
+                while chars.next_if(char::is_ascii_digit).is_some() {}
+                chars.next_if_eq(&':');
+                let mut depth = 1;
+                for c in chars.by_ref() {
+                    match c {
+                        '{' => depth += 1,
+                        '}' => {
+                            depth -= 1;
+                            if depth == 0 {
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                    out.push(c);
+                }
+            }
+            '$' if chars.peek().is_some_and(char::is_ascii_digit) => {
+                while chars.next_if(char::is_ascii_digit).is_some() {}
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Hover `contents`: MarkupContent, a MarkedString, or a list of them.
+fn hover_text(result: &Value) -> Option<String> {
+    fn marked(v: &Value) -> Option<String> {
+        match v {
+            Value::String(s) => Some(s.clone()),
+            v if v.get("language").is_some() => Some(format!(
+                "```{}\n{}\n```",
+                v["language"].as_str()?,
+                v["value"].as_str()?
+            )),
+            v => v["value"].as_str().map(str::to_string),
+        }
+    }
+    let contents = &result["contents"];
+    let text = match contents {
+        Value::Array(parts) => parts
+            .iter()
+            .filter_map(marked)
+            .collect::<Vec<_>>()
+            .join("\n\n"),
+        v => marked(v)?,
+    };
+    (!text.trim().is_empty()).then_some(text)
+}
+
 fn point(lines: &[&str], encoding: Encoding, p: &Value) -> Option<LineCol> {
     let line = usize::try_from(p["line"].as_u64()?).ok()?;
     let units = usize::try_from(p["character"].as_u64()?).ok()?;
@@ -543,7 +717,11 @@ mod tests {
     #[test]
     fn definition_answers_and_server_requests() {
         let (mut r, events, replies) = reader();
-        r.shared.pending.lock().unwrap().push(7);
+        r.shared
+            .pending
+            .lock()
+            .unwrap()
+            .insert(7, (Pending::Definition, Value::Null, 1));
         r.shared
             .texts
             .lock()
@@ -635,8 +813,43 @@ mod tests {
                 _ => {}
             }
         }
+        // Hover on the call; then, after typing "tar" (a change cancels
+        // requests in flight, so it waits), completion.
+        let hover_id = client.hover(&file, at);
+        let mut hover = None;
+        while hover.is_none() && std::time::Instant::now() < deadline {
+            if let Ok(LanguageEvent::Hover(i, text)) =
+                rx.recv_timeout(std::time::Duration::from_secs(1))
+                && i == hover_id
+            {
+                hover = Some(text);
+            }
+        }
+        let typed = "fn target() {}\nfn main() { target(); let x: u32 = \"no\"; tar }\n";
+        client.did_change(&file, 2, typed.into());
+        let completion_id = client.completion(&file, LineCol { line: 1, col: 44 });
+        let mut labels = None;
+        while labels.is_none() && std::time::Instant::now() < deadline {
+            if let Ok(LanguageEvent::Completion(i, list)) =
+                rx.recv_timeout(std::time::Duration::from_secs(1))
+                && i == completion_id
+            {
+                labels = Some(list.items.into_iter().map(|c| c.label).collect::<Vec<_>>());
+            }
+        }
         drop(client);
         let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            hover
+                .clone()
+                .flatten()
+                .is_some_and(|h| h.contains("fn target")),
+            "hover: {hover:?}"
+        );
+        assert!(
+            labels.is_some_and(|l| l.iter().any(|l| l.starts_with("target"))),
+            "completion"
+        );
         assert_eq!(
             definition.unwrap(),
             [Location {
@@ -645,6 +858,71 @@ mod tests {
             }]
         );
         assert!(mismatch, "no type error reported");
+    }
+
+    #[test]
+    fn completion_and_hover_answers() {
+        let (mut r, events, replies) = reader();
+        let path = PathBuf::from("/p/c.rs");
+        r.shared
+            .texts
+            .lock()
+            .unwrap()
+            .insert(path.clone(), "fn f() { s.le }\n".into());
+        r.shared
+            .pending
+            .lock()
+            .unwrap()
+            .insert(3, (Pending::Completion(path.clone()), Value::Null, 1));
+        r.handle(json!({"jsonrpc": "2.0", "id": 3, "result": {"isIncomplete": true, "items": [
+            {"label": "len", "kind": 2, "detail": "fn len(&self) -> usize", "sortText": "1",
+             "textEdit": {"range": {"start": {"line": 0, "character": 11}, "end": {"line": 0, "character": 13}},
+                          "newText": "len()"}},
+            {"label": "push", "insertText": "push(${1:value})$0", "insertTextFormat": 2},
+        ]}}));
+        let LanguageEvent::Completion(3, list) = events.recv().unwrap() else {
+            unreachable!()
+        };
+        assert!(list.incomplete);
+        assert_eq!(list.items[0].insert, "len()");
+        assert_eq!(list.items[0].kind, CompletionKind::Function);
+        assert_eq!(
+            list.items[0].replace,
+            Some(LineCol { line: 0, col: 11 }..LineCol { line: 0, col: 13 })
+        );
+        assert_eq!(list.items[1].insert, "push(value)");
+        assert_eq!(list.items[1].sort, "push");
+
+        r.shared
+            .pending
+            .lock()
+            .unwrap()
+            .insert(4, (Pending::Hover, Value::Null, 1));
+        r.handle(json!({"jsonrpc": "2.0", "id": 4, "result": {
+            "contents": {"kind": "markdown", "value": "```rust\nfn len(&self)\n```"}}}));
+        assert_eq!(
+            events.recv().unwrap(),
+            LanguageEvent::Hover(4, Some("```rust\nfn len(&self)\n```".into()))
+        );
+        r.shared
+            .pending
+            .lock()
+            .unwrap()
+            .insert(5, (Pending::Hover, json!({"id": 5}), 1));
+        // Content modified: sent again (same id) instead of answered.
+        r.handle(json!({"jsonrpc": "2.0", "id": 5,
+            "error": {"code": -32801, "message": "content modified"}}));
+        assert_eq!(replies.try_recv().unwrap(), json!({"id": 5}));
+        assert!(events.try_recv().is_err());
+        r.handle(json!({"jsonrpc": "2.0", "id": 5, "result": null}));
+        assert_eq!(events.recv().unwrap(), LanguageEvent::Hover(5, None));
+    }
+
+    #[test]
+    fn snippets_become_plain_text() {
+        assert_eq!(plain_snippet("push(${1:value})$0"), "push(value)");
+        assert_eq!(plain_snippet("f(${1:a}, ${2:{b}})"), "f(a, {b})");
+        assert_eq!(plain_snippet("cost \\$5 $12x"), "cost $5 x");
     }
 
     #[test]

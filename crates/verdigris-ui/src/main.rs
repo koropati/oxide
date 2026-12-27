@@ -37,8 +37,9 @@ use verdigris_application::{
     search, workspace_files,
 };
 use verdigris_application::{
-    Commit, Diagnostic, DiffLine, DiffLineKind, LanguageClient as _, LanguageEvent, RepoStatus,
-    Revision, Severity, commit_staged, problem_counts, problems, unified_diff,
+    Commit, CompletionItem, Diagnostic, DiffLine, DiffLineKind, LanguageClient as _, LanguageEvent,
+    RepoStatus, Revision, Severity, commit_staged, problem_counts, problems, rank_completions,
+    triggers_completion, unified_diff, word_before_cursor,
 };
 use verdigris_fs::LocalFs;
 use verdigris_git::GitCli;
@@ -316,6 +317,10 @@ struct App {
     /// The Go to Definition request still wanted (newer ones replace it).
     definition_request: Option<u64>,
     panel_tab: PanelTab,
+    completion: Option<CompletionPopup>,
+    /// Ask for completions after this update's changes reach the server.
+    completion_wanted: bool,
+    hover: Option<HoverPopup>,
     /// Quick diff per file, valid for one (document version, `git_gen`).
     diffs: std::cell::RefCell<std::collections::HashMap<PathBuf, QuickDiff>>,
     replace_text: String,
@@ -382,6 +387,10 @@ enum Message {
     /// An event from the named language server.
     Lsp(&'static str, LanguageEvent),
     ShowPanel(PanelTab),
+    /// Accept the completion at this row of the shown list.
+    CompletionPick(usize),
+    EditorHover(iced::Point),
+    EditorUnhover,
     /// Print a line to the Output panel and show it.
     ShowInOutput(String),
     Frame(Instant),
@@ -454,6 +463,9 @@ impl App {
             diagnostics: Default::default(),
             definition_request: None,
             panel_tab: PanelTab::Problems,
+            completion: None,
+            completion_wanted: false,
+            hover: None,
             diffs: Default::default(),
             replace_text: String::new(),
             replace_armed: false,
@@ -499,6 +511,7 @@ impl App {
         let timeline = self.sync_timeline();
         let original = self.sync_original();
         let language = self.sync_language();
+        self.sync_completion();
         // Frames stop once the window is idle, so a pending shot is checked after every update.
         let shot = self.screenshot().unwrap_or_else(Task::none);
         Task::batch([task, timeline, original, language, shot])
@@ -513,11 +526,14 @@ impl App {
                 iced::exit()
             }
             Message::Scrolled(viewport) => {
+                self.hover = None;
                 self.top = viewport.absolute_offset().y;
                 self.height = viewport.bounds().height;
                 Task::none()
             }
             Message::EditorPress(point, modifiers) => {
+                self.completion = None;
+                self.hover = None;
                 let Some(tab) = self.workspace.active() else {
                     return Task::none();
                 };
@@ -540,6 +556,9 @@ impl App {
                 self.run(Command::SelectTo(pos))
             }
             Message::Escape => {
+                if self.completion.take().is_some() || self.hover.take().is_some() {
+                    return Task::none();
+                }
                 if self.save_as.take().is_none()
                     && self.palette.take().is_none()
                     && self.menu.take().is_none()
@@ -666,6 +685,20 @@ impl App {
                 Task::none()
             }
             Message::Lsp(server, event) => self.on_language_event(server, event),
+            Message::CompletionPick(row) => {
+                if let Some(c) = &mut self.completion {
+                    c.selected = row;
+                }
+                self.accept_completion()
+            }
+            Message::EditorHover(point) => {
+                self.request_hover(point);
+                Task::none()
+            }
+            Message::EditorUnhover => {
+                self.hover = None;
+                Task::none()
+            }
             Message::Key(keyboard::Event::KeyPressed {
                 key,
                 modifiers,
@@ -685,10 +718,19 @@ impl App {
                     palette.move_selection(down, len);
                     return Task::none();
                 }
+                self.hover = None;
+                if let Some(task) = self.completion_key(&key, modifiers) {
+                    return task;
+                }
                 if let Some(action) = shortcut_action(&key, modifiers) {
                     return self.perform(action);
                 }
                 match editor::key_command(&key, modifiers, text.as_deref()) {
+                    Some(Command::Type(typed)) => {
+                        let task = self.run(Command::Type(typed.clone()));
+                        self.after_typing(&typed);
+                        task
+                    }
                     Some(cmd) => self.run(cmd),
                     None => Task::none(),
                 }
@@ -1023,6 +1065,29 @@ impl App {
                     None => self.log(format!("{server}: no definition found")),
                 }
             }
+            LanguageEvent::Completion(id, list) => {
+                if let Some(c) = &mut self.completion
+                    && c.request == id
+                {
+                    c.items = list.items;
+                    c.incomplete = list.incomplete;
+                    c.loaded = true;
+                    c.typed = None; // rank again
+                    self.sync_completion();
+                }
+            }
+            LanguageEvent::Hover(id, text) => {
+                if self.hover.as_ref().is_some_and(|h| h.request == id) {
+                    match text {
+                        Some(text) => {
+                            if let Some(h) = &mut self.hover {
+                                h.text = Some(text);
+                            }
+                        }
+                        None => self.hover = None,
+                    }
+                }
+            }
             LanguageEvent::Log(line) => self.log(format!("{server}: {line}")),
             LanguageEvent::Exited(why) => {
                 self.lsp.remove(server);
@@ -1032,6 +1097,182 @@ impl App {
             }
         }
         Task::none()
+    }
+
+    /// The server for the active document, with its path and the primary cursor.
+    fn active_client(&mut self) -> Option<(&mut LspClient, PathBuf, LineCol)> {
+        let tab = self.workspace.active()?;
+        let path = tab.path()?.to_path_buf();
+        let doc = tab.doc();
+        let pos = doc
+            .buffer()
+            .line_col(doc.selections().as_slice().last()?.head);
+        let (name, _) = self.lsp_synced.get(&path)?;
+        Some((self.lsp.get_mut(name)?, path, pos))
+    }
+
+    /// Typing a word char or `.`/`::` opens completions, or asks again when
+    /// the list was incomplete or the char starts a member access; other chars close it.
+    fn after_typing(&mut self, typed: &str) {
+        let Some(tab) = self.workspace.active() else {
+            return;
+        };
+        if !triggers_completion(tab.doc(), typed) {
+            self.completion = None;
+            return;
+        }
+        let word = typed.chars().all(|c| c.is_alphanumeric() || c == '_');
+        self.completion_wanted |= match &self.completion {
+            None => true,
+            Some(c) => !word || c.incomplete,
+        };
+    }
+
+    /// Send a wanted completion request (after `sync_language`, so the server
+    /// has the edit) and re-rank the open list against what is typed now.
+    fn sync_completion(&mut self) {
+        if std::mem::take(&mut self.completion_wanted)
+            && let Some(tab) = self.workspace.active()
+        {
+            let (anchor, _) = word_before_cursor(tab.doc());
+            if let Some((client, path, pos)) = self.active_client() {
+                let request = client.completion(&path, pos);
+                match &mut self.completion {
+                    // Keep showing the old list until the new one arrives.
+                    Some(c) if c.anchor == anchor && c.path == path => c.request = request,
+                    _ => {
+                        self.completion = Some(CompletionPopup {
+                            request,
+                            path,
+                            anchor,
+                            ..CompletionPopup::default()
+                        })
+                    }
+                }
+            }
+        }
+        let Some(c) = &mut self.completion else {
+            return;
+        };
+        let Some(tab) = self.workspace.active() else {
+            self.completion = None;
+            return;
+        };
+        let (anchor, typed) = word_before_cursor(tab.doc());
+        if tab.path() != Some(c.path.as_path()) || anchor != c.anchor {
+            self.completion = None;
+            return;
+        }
+        if c.typed.as_deref() != Some(typed.as_str()) {
+            c.shown = rank_completions(&c.items, &typed);
+            c.selected = 0;
+            c.typed = Some(typed);
+        }
+        if c.loaded && c.shown.is_empty() {
+            self.completion = None;
+        }
+    }
+
+    /// Keys the completion list takes while it shows: arrows, Enter/Tab, Ctrl+Space.
+    fn completion_key(&mut self, key: &Key, m: Modifiers) -> Option<Task<Message>> {
+        if matches!(key, Key::Named(Named::Space)) && m.control() {
+            self.completion_wanted = true;
+            return Some(Task::none());
+        }
+        let c = self.completion.as_mut().filter(|c| !c.shown.is_empty())?;
+        let last = c.shown.len() - 1;
+        match key {
+            Key::Named(Named::ArrowDown) => {
+                c.selected = if c.selected == last {
+                    0
+                } else {
+                    c.selected + 1
+                }
+            }
+            Key::Named(Named::ArrowUp) => {
+                c.selected = if c.selected == 0 {
+                    last
+                } else {
+                    c.selected - 1
+                }
+            }
+            Key::Named(Named::Enter | Named::Tab) if m.is_empty() => {
+                return Some(self.accept_completion());
+            }
+            _ => return None,
+        }
+        Some(Task::none())
+    }
+
+    /// Replace the typed word (or the server's range) with the chosen item.
+    // LIMIT: primary cursor only; other cursors are left as they are.
+    fn accept_completion(&mut self) -> Task<Message> {
+        let Some(c) = self.completion.take() else {
+            return Task::none();
+        };
+        let Some(item) = c.shown.get(c.selected).and_then(|&i| c.items.get(i)) else {
+            return Task::none();
+        };
+        let Some(tab) = self.workspace.active() else {
+            return Task::none();
+        };
+        let doc = tab.doc();
+        let head = doc.selections().as_slice().last().map_or(0, |s| s.head);
+        let start = item
+            .replace
+            .as_ref()
+            .map_or(c.anchor, |r| doc.buffer().char_at(r.start))
+            .min(head);
+        let insert = item.insert.clone();
+        Task::batch([
+            self.run(Command::SetCursor(start)),
+            self.run(Command::SelectTo(head)),
+            self.run(Command::InsertText(insert)),
+        ])
+    }
+
+    /// The pointer rested over the text: ask the server what is there.
+    fn request_hover(&mut self, point: iced::Point) {
+        self.hover = None;
+        if self
+            .completion
+            .as_ref()
+            .is_some_and(|c| !c.shown.is_empty())
+        {
+            return;
+        }
+        let Some(tab) = self.workspace.active() else {
+            return;
+        };
+        let doc = tab.doc();
+        let lines = doc.buffer().len_lines();
+        let offset = editor::offset_at(doc, point, self.char_width);
+        let word = doc.buffer().word_range_at(offset);
+        // Below the last line or past a line's end is not over any word.
+        let cell = editor::cell_origin(doc, word.end, self.char_width);
+        if word.is_empty() || point.y >= lines as f32 * LINE_HEIGHT || point.x > cell.x {
+            return;
+        }
+        let pos = doc.buffer().line_col(word.start);
+        let start = word.start;
+        let Some(tab) = self.workspace.active() else {
+            return;
+        };
+        let Some(path) = tab.path().map(Path::to_path_buf) else {
+            return;
+        };
+        let Some(client) = self
+            .lsp_synced
+            .get(&path)
+            .and_then(|(name, _)| self.lsp.get_mut(name))
+        else {
+            return;
+        };
+        self.hover = Some(HoverPopup {
+            request: client.hover(&path, pos),
+            at: start,
+            text: None,
+        });
     }
 
     fn go_to_definition(&mut self) {
@@ -2096,53 +2337,97 @@ impl App {
             return diff_view(diff);
         }
         match self.workspace.active() {
-            Some(tab) => editor::view(
-                tab.doc(),
-                editor::Marks {
-                    spans: self.spans_for(tab).as_deref(),
-                    changes: &self.changes_for(tab),
-                    diagnostics: tab
-                        .path()
-                        .and_then(|p| self.diagnostics.get(p))
-                        .map_or(&[], Vec::as_slice),
-                },
-                self.char_width,
-                self.top,
-                self.height,
-                editor::Events {
-                    scroll: Message::Scrolled,
-                    press: Message::EditorPress,
-                    drag: Message::EditorDrag,
-                    double: Message::EditorDoubleClick,
-                },
-            ),
-            None => {
-                let hint = |label: &'static str, keys: String| {
-                    row![
-                        text(label)
-                            .size(13)
-                            .color(theme::DESCRIPTION_FG)
-                            .width(170)
-                            .align_x(Alignment::End),
-                        text(keys).size(13).color(theme::FG),
-                    ]
-                    .spacing(16)
-                };
-                container(
-                    column![
-                        hint("Show All Commands", format!("{PRIMARY}Shift+P")),
-                        hint("Go to File", format!("{PRIMARY}P")),
-                        hint("Find in Files", format!("{PRIMARY}Shift+F")),
-                        hint("Toggle Side Bar", format!("{PRIMARY}B")),
-                        hint("New File", format!("{PRIMARY}N")),
-                    ]
-                    .spacing(10),
-                )
-                .center(Length::Fill)
-                .style(|_| theme::filled(theme::EDITOR_BG))
+            Some(tab) => {
+                let editor = self.editor_view(tab);
+                match self.popup(tab) {
+                    Some(popup) => stack![editor, popup].into(),
+                    None => editor,
+                }
+            }
+            None => self.empty_editor(),
+        }
+    }
+
+    /// The completion list under the cursor, or the hover card above the word.
+    // LIMIT: not clamped to the editor's right edge; long rows are clipped there.
+    fn popup(&self, tab: &verdigris_application::Tab) -> Option<Element<'_, Message>> {
+        let doc = tab.doc();
+        let place = |offset: usize, card: Element<'static, Message>, height: f32, above: bool| {
+            let cell = editor::cell_origin(doc, offset, self.char_width);
+            let top = cell.y - self.top;
+            let x = Space::new().width(cell.x.max(0.0));
+            let fits_below = top + LINE_HEIGHT + height <= self.height || top < height;
+            if above && top >= height.min(120.0) || !fits_below {
+                // Bottom-aligned in the space above the line, so it sits right on it.
+                let space = container(card).height(top.max(0.0)).align_y(Alignment::End);
+                column![row![x, space]].into()
+            } else {
+                column![
+                    Space::new().height((top + LINE_HEIGHT).max(0.0)),
+                    row![x, card]
+                ]
                 .into()
             }
+        };
+        if let Some(c) = self.completion.as_ref().filter(|c| !c.shown.is_empty()) {
+            let (card, height) = completion_view(c);
+            return Some(place(c.anchor, card, height, false));
         }
+        let h = self.hover.as_ref()?;
+        let text = h.text.as_deref()?;
+        Some(place(h.at, hover_view(text), HOVER_MAX_HEIGHT, true))
+    }
+
+    fn editor_view<'a>(&'a self, tab: &'a verdigris_application::Tab) -> Element<'a, Message> {
+        editor::view(
+            tab.doc(),
+            editor::Marks {
+                spans: self.spans_for(tab).as_deref(),
+                changes: &self.changes_for(tab),
+                diagnostics: tab
+                    .path()
+                    .and_then(|p| self.diagnostics.get(p))
+                    .map_or(&[], Vec::as_slice),
+            },
+            self.char_width,
+            self.top,
+            self.height,
+            editor::Events {
+                scroll: Message::Scrolled,
+                press: Message::EditorPress,
+                drag: Message::EditorDrag,
+                double: Message::EditorDoubleClick,
+                hover: Message::EditorHover,
+                unhover: Message::EditorUnhover,
+            },
+        )
+    }
+
+    fn empty_editor(&self) -> Element<'_, Message> {
+        let hint = |label: &'static str, keys: String| {
+            row![
+                text(label)
+                    .size(13)
+                    .color(theme::DESCRIPTION_FG)
+                    .width(170)
+                    .align_x(Alignment::End),
+                text(keys).size(13).color(theme::FG),
+            ]
+            .spacing(16)
+        };
+        container(
+            column![
+                hint("Show All Commands", format!("{PRIMARY}Shift+P")),
+                hint("Go to File", format!("{PRIMARY}P")),
+                hint("Find in Files", format!("{PRIMARY}Shift+F")),
+                hint("Toggle Side Bar", format!("{PRIMARY}B")),
+                hint("New File", format!("{PRIMARY}N")),
+            ]
+            .spacing(10),
+        )
+        .center(Length::Fill)
+        .style(|_| theme::filled(theme::EDITOR_BG))
+        .into()
     }
 
     fn panel_view(&self) -> Element<'_, Message> {
@@ -2412,6 +2697,133 @@ fn menu_dropdown(menu: Menu) -> Element<'static, Message> {
 
 /// Gutter markers with the (document version, `git_gen`) they were computed for.
 type QuickDiff = (u64, u64, std::rc::Rc<Vec<LineChange>>);
+
+/// The suggest widget: items from one request, filtered as the word grows.
+#[derive(Debug, Default)]
+struct CompletionPopup {
+    request: u64,
+    path: PathBuf,
+    /// Start of the word being completed.
+    anchor: usize,
+    items: Vec<CompletionItem>,
+    incomplete: bool,
+    /// The answer arrived (an empty list then closes the popup).
+    loaded: bool,
+    /// Indices into `items`, best first, for the text in `typed`.
+    shown: Vec<usize>,
+    typed: Option<String>,
+    selected: usize,
+}
+
+#[derive(Debug)]
+struct HoverPopup {
+    request: u64,
+    /// Start of the hovered word.
+    at: usize,
+    /// Markdown, once the server answered.
+    text: Option<String>,
+}
+
+const COMPLETION_ROWS: usize = 12;
+const COMPLETION_ROW_HEIGHT: f32 = 22.0;
+const HOVER_MAX_HEIGHT: f32 = 260.0;
+
+/// editorSuggestWidget / editorHoverWidget look: widget background, thin border.
+fn widget_card(_: &Theme) -> container::Style {
+    container::Style {
+        background: Some(Background::Color(theme::WIDGET_BG)),
+        border: Border {
+            color: theme::WIDGET_EDGE,
+            width: 1.0,
+            radius: 3.0.into(),
+        },
+        ..Default::default()
+    }
+}
+
+/// Up to `COMPLETION_ROWS` rows around the selection; returns the card and its height.
+fn completion_view(c: &CompletionPopup) -> (Element<'static, Message>, f32) {
+    let first = (c.selected + 1).saturating_sub(COMPLETION_ROWS);
+    let mut rows = column![];
+    for (row, &i) in c.shown.iter().enumerate().skip(first).take(COMPLETION_ROWS) {
+        let Some(item) = c.items.get(i) else { continue };
+        let (glyph, color) = theme::completion_icon(item.kind);
+        let selected = row == c.selected;
+        let line = row![
+            icon(glyph, 14).color(color),
+            container(
+                text(item.label.clone())
+                    .size(13)
+                    .color(theme::FG)
+                    .wrapping(text::Wrapping::None)
+            )
+            .clip(true),
+            Space::new().width(Length::Fill),
+            container(
+                text(item.detail.clone().unwrap_or_default())
+                    .size(12)
+                    .color(theme::DESCRIPTION_FG)
+                    .wrapping(text::Wrapping::None)
+            )
+            .max_width(220)
+            .clip(true),
+        ]
+        .spacing(6)
+        .align_y(Alignment::Center);
+        rows = rows.push(
+            button(line)
+                .width(Length::Fill)
+                .height(COMPLETION_ROW_HEIGHT)
+                .padding([2, 6])
+                .on_press(Message::CompletionPick(row))
+                .style(move |_, status| theme::flat(selected, status, theme::FG)),
+        );
+    }
+    let shown = c.shown.len().min(COMPLETION_ROWS) as f32;
+    let height = shown * COMPLETION_ROW_HEIGHT + 2.0;
+    let card = container(rows)
+        .width(430)
+        .height(height)
+        .padding(1)
+        .style(widget_card);
+    (card.into(), height)
+}
+
+/// Hover markdown as text: code blocks in the editor font, fences and
+/// horizontal rules dropped.
+// LIMIT: no markdown formatting (bold, links, lists) or syntax colors yet.
+fn hover_view(markdown: &str) -> Element<'static, Message> {
+    let mut lines = column![].spacing(2);
+    let mut code = false;
+    for line in markdown.lines() {
+        if line.trim_start().starts_with("```") {
+            code = !code;
+            continue;
+        }
+        // Blank lines only separate blocks: a small gap, not a full line.
+        if !code && line.trim().is_empty() {
+            lines = lines.push(Space::new().height(4));
+            continue;
+        }
+        if !code && line.trim() == "---" {
+            lines = lines.push(
+                container(Space::new().width(Length::Fill).height(1))
+                    .style(|_| theme::filled(theme::WIDGET_EDGE)),
+            );
+            continue;
+        }
+        lines = lines.push(if code {
+            editor::mono(line.replace('\t', "    ")).color(theme::FG)
+        } else {
+            text(line.to_string()).size(13).color(theme::FG)
+        });
+    }
+    container(scrollable(container(lines).padding([6, 10])))
+        .max_width(600)
+        .max_height(HOVER_MAX_HEIGHT)
+        .style(widget_card)
+        .into()
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PanelTab {
