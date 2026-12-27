@@ -27,14 +27,15 @@ ports defined in the application layer. Decisions are recorded in [docs/adr](doc
 
 ## Download
 
-Prebuilt `oxide-cli` binaries for each [release](https://github.com/koropati/oxide/releases):
+Each [release](https://github.com/koropati/oxide/releases) ships the desktop editor (`oxide`) and
+the headless runner (`oxide-cli`):
 
-| Platform | Archive |
-|---|---|
-| Linux x86_64 (static, any distro) | `oxide-cli-<tag>-x86_64-unknown-linux-musl.tar.gz` |
-| Windows x64 | `oxide-cli-<tag>-x86_64-pc-windows-msvc.zip` |
-| macOS Apple Silicon | `oxide-cli-<tag>-aarch64-apple-darwin.tar.gz` |
-| macOS Intel | `oxide-cli-<tag>-x86_64-apple-darwin.tar.gz` |
+| Platform | Editor | CLI |
+|---|---|---|
+| Linux x86_64 | `oxide-<tag>-x86_64-unknown-linux-gnu.tar.gz` (glibc 2.35+) | `oxide-cli-<tag>-x86_64-unknown-linux-musl.tar.gz` (static) |
+| Windows x64 | `oxide-<tag>-x86_64-pc-windows-msvc.zip` | `oxide-cli-<tag>-x86_64-pc-windows-msvc.zip` |
+| macOS Apple Silicon | `oxide-<tag>-aarch64-apple-darwin.tar.gz` | `oxide-cli-<tag>-aarch64-apple-darwin.tar.gz` |
+| macOS Intel | `oxide-<tag>-x86_64-apple-darwin.tar.gz` | `oxide-cli-<tag>-x86_64-apple-darwin.tar.gz` |
 
 Each archive has a `.sha256` file next to it. macOS binaries are not notarized, so Gatekeeper
 may block the first run; `xattr -d com.apple.quarantine oxide-cli` clears that.

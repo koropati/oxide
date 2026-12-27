@@ -1,3 +1,4 @@
+#![cfg_attr(windows, windows_subsystem = "windows")] // no console window behind the editor
 //! Oxide desktop editor (ADR-0001): iced with the CPU renderer (tiny-skia), so
 //! no GPU driver is ever loaded. Edits go through `oxide_application` only.
 //!
