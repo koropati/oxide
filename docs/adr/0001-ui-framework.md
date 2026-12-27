@@ -48,7 +48,8 @@ Spike: `crates/oxide-ui` (binary `oxide`): satu file, baris tervirtualisasi (`un
 | Default (Intel + NVIDIA terpasang) | 135–153 ms | 148–150 MiB | 0,00% |
 | Hanya driver Intel (`VK_DRIVER_FILES`, `__EGL_VENDOR_LIBRARY_FILENAMES`) | 121–168 ms | 79 MiB | 0,00% |
 
-- Run pertama setelah build atau ganti driver: 2–4 s (cache shader/pipeline driver dingin); berikutnya ~150 ms.
+- **GPU diskrit dibangunkan saat start.** Enumerasi semua adapter membuka GPU NVIDIA walau yang dipakai GPU Intel. Saat GPU NVIDIA sedang tidur (runtime PM `suspended`), frame pertama **2.030 ms**; saat sudah aktif, 155 ms. Di laptop hybrid, membuka editor dari kondisi dingin praktis selalu memakan ~2 s dan menyalakan GPU diskrit. Ini melanggar target "startup <150 ms tanpa membebani GPU". Dengan hanya driver Intel yang terlihat, masalah ini tidak muncul.
+- Run pertama setelah build atau ganti driver: 2–4 s (cache shader/pipeline driver dingin, plus efek di atas).
 - Memori anonim milik proses hanya ~30 MiB. Sisanya pustaka driver yang di-map dari disk: driver NVIDIA ~62 MiB, LLVM (Mesa) 25 MiB, Mesa gallium 9 MiB.
 - Penyebab: renderer wgpu di gpui membuat instance dengan backend Vulkan **dan** GL lalu mengenumerasi semua adapter, sehingga semua driver Vulkan dan semua vendor EGL dimuat. Tidak bisa diubah tanpa fork gpui. Laptop hybrid adalah kasus terburuk; di mesin satu GPU target 80 MiB tercapai tipis.
 - Binary release 11,5 MB; crate UI menarik 577 dependensi.
@@ -60,9 +61,35 @@ Spike: `crates/oxide-ui` (binary `oxide`): satu file, baris tervirtualisasi (`un
 - Text system Linux (cosmic-text) mencocokkan nama family persis; tidak ada alias `monospace`. Spike memilih font monospace pertama yang terpasang.
 - gpui tidak menjanjikan MSRV, jadi `oxide-ui` dikecualikan dari job MSRV 1.88 (crate inti tetap 1.88).
 
-### macOS dan Windows
+### Runner CI (workflow `ui-metrics`, 2026-12-27)
 
-Diukur oleh workflow `ui-metrics` di runner CI (tanpa GPU fisik: Windows memakai adapter D3D11 software, macOS GPU tervirtualisasi, Linux lavapipe). Hasil dicatat di sini setelah run pertama.
+Runner tidak punya GPU fisik: Linux memakai lavapipe (Vulkan software) di bawah Xvfb, Windows adapter D3D11 software, macOS GPU tervirtualisasi. Angka ini untuk perbandingan, bukan angka mesin pengguna. Idle 15 s, file 10k baris, 3 run.
+
+| OS | Frame pertama | RSS idle | USS | CPU idle |
+|---|---|---|---|---|
+| Linux (lavapipe) | 3.789 ms dingin, lalu 96–97 ms | 128–140 MiB | 123–135 MiB | 0,0–0,1% |
+| Windows (D3D11 software) | 72–90 ms | 41–45 MiB | 15–16 MiB | 0,3–0,9% |
+| macOS arm64 (GPU virtual) | 1.008 ms dingin, lalu 362–435 ms | 62–67 MiB | n/a | 0% |
+
+USS tidak diukur di macOS: `task_for_pid` dari proses non-root bisa memunculkan dialog otorisasi Developer Tools dan menggantung runner (terjadi di dua run pertama).
+
+### Penilaian gerbang
+
+| Target | Windows | macOS | Linux satu GPU | Linux hybrid NVIDIA |
+|---|---|---|---|---|
+| Frame pertama < 150 ms | ✅ | ❓ (VM 362–435 ms, perlu Mac fisik) | ✅ (121–168 ms) | ❌ (~2 s saat GPU diskrit tidur) |
+| RAM idle < 80 MB | ✅ (41–45 MiB) | ✅ (62–67 MiB) | ✅ tipis (79 MiB) | ❌ (150 MiB) |
+| CPU idle ~0% | ✅ | ✅ | ✅ | ✅ |
+
+Gerbang **belum lulus** untuk Linux di laptop hybrid, dan macOS belum diukur di mesin fisik. Penyebab di Linux ada di gpui sendiri (enumerasi semua adapter dengan backend Vulkan + GL), bukan di kode Oxide.
+
+### Langkah berikutnya
+
+1. Spike pembanding **iced 0.14 dengan renderer `tiny-skia` (CPU)** dengan fitur dan skrip ukur yang sama. Renderer CPU tidak menyentuh driver GPU sama sekali, jadi justru menjawab dua kegagalan di atas; pertanyaannya apakah rendering teks dan scroll tetap lancar.
+2. Laporkan perilaku enumerasi adapter ke upstream gpui (memilih GPU compositor sebelum membuka semua driver).
+3. Ukur di Mac fisik.
+
+Keputusan final diambil setelah langkah 1.
 
 ## Konsekuensi
 

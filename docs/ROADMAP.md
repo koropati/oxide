@@ -31,7 +31,8 @@ Legenda: ✅ selesai · ⏳ berikutnya · ☐ belum
 
 ## Fase 2 — UI lintas platform
 
-- ⏳ Spike framework sesuai ADR-0001: `oxide-ui` (gpui) sudah jalan dan diukur di Linux; pengukuran macOS/Windows lewat workflow `ui-metrics`, lalu finalkan ADR
+- ✅ Spike gpui (`oxide-ui`): jalan di 3 OS dan diukur (workflow `ui-metrics`, hasil di ADR-0001). Gerbang belum lulus di Linux laptop hybrid (GPU diskrit dibangunkan, ~2 s / 150 MiB)
+- ⏳ Spike pembanding iced + `tiny-skia` (renderer CPU) dengan skrip ukur yang sama, lalu finalkan ADR-0001
 - ☐ `oxide-ui`: window, editor view tervirtualisasi, cursor & selection, scroll, IME, clipboard
 - ☐ Tab bar, status bar, command palette, file tree panel (+ file watcher `notify`, debounce, rename-atomik)
 - ☐ Syntax highlighting `tree-sitter` (incremental parse, grammar di-load lazy)
