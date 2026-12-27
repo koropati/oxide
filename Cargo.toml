@@ -13,6 +13,7 @@ verdigris-application = { path = "crates/verdigris-application" }
 verdigris-domain = { path = "crates/verdigris-domain" }
 verdigris-fs = { path = "crates/verdigris-fs" }
 verdigris-git = { path = "crates/verdigris-git" }
+verdigris-lsp = { path = "crates/verdigris-lsp" }
 verdigris-syntax = { path = "crates/verdigris-syntax" }
 # cr_lines only: LSP counts exactly \n, \r\n, \r as line breaks (not FF/VT/NEL/U+2028).
 # Disabling defaults also drops simd, so it is re-enabled explicitly.
@@ -30,6 +31,7 @@ tree-sitter-python = "0.25.0"
 tree-sitter-rust = "0.24.2"
 tree-sitter-toml-ng = "0.7.0"
 tree-sitter-typescript = "0.23.2"
+serde_json = "1.0.157"
 ropey = { version = "1.6.1", default-features = false, features = ["cr_lines", "simd"] }
 thiserror = "2.0.24"
 unicode-segmentation = "1.14.0"

@@ -15,6 +15,7 @@ iced.workspace = true
 verdigris-application.workspace = true
 verdigris-fs.workspace = true
 verdigris-git.workspace = true
+verdigris-lsp.workspace = true
 verdigris-syntax.workspace = true
 
 [lints]

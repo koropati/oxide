@@ -2583,6 +2583,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "verdigris-lsp"
+version = "0.2.0"
+dependencies = [
+ "serde_json",
+ "verdigris-application",
+]
+
+[[package]]
 name = "verdigris-syntax"
 version = "0.2.0"
 dependencies = [
@@ -2606,6 +2614,7 @@ dependencies = [
  "verdigris-application",
  "verdigris-fs",
  "verdigris-git",
+ "verdigris-lsp",
  "verdigris-syntax",
 ]
 

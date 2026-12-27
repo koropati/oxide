@@ -9,7 +9,8 @@ use iced::widget::{
 };
 use iced::{Border, Element, Font, Length, Point, Size};
 use verdigris_application::{
-    Command, Document, Highlighted, LineChange, LineChangeKind, LineCol, Motion, TokenKind,
+    Command, Diagnostic, Document, Highlighted, LineChange, LineChangeKind, LineCol, Motion,
+    Severity, TokenKind,
 };
 
 use crate::click_area::ClickArea;
@@ -103,6 +104,50 @@ pub fn measure_char_width() -> f32 {
     (paragraph.min_bounds().width / 10.0).max(1.0)
 }
 
+/// What the editor draws besides the text. Only read while the widgets are
+/// built, so it needn't outlive them.
+pub struct Marks<'m> {
+    pub spans: Option<&'m Highlighted>,
+    /// Quick diff against the staged copy, sorted by line.
+    pub changes: &'m [LineChange],
+    pub diagnostics: &'m [Diagnostic],
+}
+
+/// Char ranges on `line` to underline, with their severity. Hints get none
+/// (VS Code only dots them); empty ranges still mark one char.
+fn squiggles(
+    diagnostics: &[Diagnostic],
+    line: usize,
+    len: usize,
+) -> Vec<(std::ops::Range<usize>, Severity)> {
+    diagnostics
+        .iter()
+        .filter(|d| {
+            d.severity != Severity::Hint && d.range.start.line <= line && line <= d.range.end.line
+        })
+        .map(|d| {
+            let a = if d.range.start.line == line {
+                d.range.start.col
+            } else {
+                0
+            };
+            let b = if d.range.end.line == line {
+                d.range.end.col
+            } else {
+                len
+            };
+            let (a, b) = (a.min(len), b.min(len));
+            let range = match (a < b, a < len) {
+                (true, _) => a..b,
+                (false, true) => a..a + 1,
+                (false, false) => a.saturating_sub(1)..len,
+            };
+            (range, d.severity)
+        })
+        .filter(|(r, _)| !r.is_empty())
+        .collect()
+}
+
 /// The quick diff marker on `line`. A deletion past the last line shows on it.
 fn change_at(changes: &[LineChange], line: usize, lines: usize) -> Option<LineChangeKind> {
     let last = lines.saturating_sub(1);
@@ -179,15 +224,17 @@ pub struct Events<M> {
 /// Lines holding a cursor get VS Code's current-line border and a bright number.
 pub fn view<'a, M: Clone + 'a>(
     doc: &'a Document,
-    // Only read while the widgets are built, so it needn't outlive them.
-    spans: Option<&Highlighted>,
-    // Quick diff against the staged copy, sorted by line.
-    changes: &[LineChange],
+    marks: Marks<'_>,
     char_width: f32,
     top: f32,
     height: f32,
     events: Events<M>,
 ) -> Element<'a, M> {
+    let Marks {
+        spans,
+        changes,
+        diagnostics,
+    } = marks;
     let Events {
         scroll: on_scroll,
         press: on_press,
@@ -238,7 +285,12 @@ pub fn view<'a, M: Clone + 'a>(
             };
             let element: Element<'a, M> = container(row![
                 number,
-                render_line(doc, line, spans.map_or(&[], |h| h.line(line)))
+                render_line(
+                    doc,
+                    line,
+                    spans.map_or(&[], |h| h.line(line)),
+                    &squiggles(diagnostics, line, doc.buffer().line_len(line)),
+                )
             ])
             .width(Length::Fill)
             .style(move |_| {
@@ -283,6 +335,7 @@ fn render_line<'a, M: 'a>(
     doc: &'a Document,
     line: usize,
     tokens: &[(std::ops::Range<usize>, TokenKind)],
+    squiggles: &[(std::ops::Range<usize>, Severity)],
 ) -> Element<'a, M> {
     let buffer = doc.buffer();
     let start = buffer.char_at(LineCol { line, col: 0 });
@@ -299,7 +352,11 @@ fn render_line<'a, M: 'a>(
                 .map(|p| p - start),
         );
     }
-    for (range, _) in tokens {
+    for range in tokens
+        .iter()
+        .map(|t| &t.0)
+        .chain(squiggles.iter().map(|s| &s.0))
+    {
         cuts.extend([range.start.min(chars.len()), range.end.min(chars.len())]);
     }
     cuts.sort_unstable();
@@ -335,10 +392,16 @@ fn render_line<'a, M: 'a>(
                 .replace('\t', "    "),
         )
         .color(color);
-        spans.push(if selected {
-            segment.background(theme::SELECTION)
-        } else {
-            segment
+        // The most severe diagnostic over this piece draws its line under it.
+        let squiggle = squiggles
+            .iter()
+            .filter(|(r, _)| r.start <= cut && next <= r.end)
+            .map(|(_, s)| *s)
+            .min();
+        spans.push(match (selected, squiggle) {
+            (true, _) => segment.background(theme::SELECTION),
+            (false, Some(severity)) => segment.background(theme::squiggle(severity)),
+            (false, None) => segment,
         });
     }
     pieces.push(paragraph(spans));

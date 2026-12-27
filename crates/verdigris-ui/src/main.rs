@@ -37,10 +37,12 @@ use verdigris_application::{
     search, workspace_files,
 };
 use verdigris_application::{
-    Commit, DiffLine, DiffLineKind, RepoStatus, Revision, commit_staged, unified_diff,
+    Commit, Diagnostic, DiffLine, DiffLineKind, LanguageClient as _, LanguageEvent, RepoStatus,
+    Revision, Severity, commit_staged, problem_counts, problems, unified_diff,
 };
 use verdigris_fs::LocalFs;
 use verdigris_git::GitCli;
+use verdigris_lsp::LspClient;
 use verdigris_syntax::TreeSitter;
 
 use editor::{LINE_HEIGHT, SCROLL_ID};
@@ -149,6 +151,7 @@ enum Action {
     ShowSourceControl,
     QuickOpen,
     CommandPalette,
+    GoToDefinition,
     About,
 }
 
@@ -181,6 +184,7 @@ fn menu_items(menu: Menu) -> &'static [(&'static str, &'static str, Action)] {
         ],
         Menu::Go => &[
             ("Go to File...", "P", Action::QuickOpen),
+            ("Go to Definition", "F12", Action::GoToDefinition),
             ("Next Editor", "Ctrl+Tab", Action::NextTab),
             ("Previous Editor", "Ctrl+Shift+Tab", Action::PrevTab),
         ],
@@ -224,6 +228,7 @@ fn shortcut_action(key: &Key, m: Modifiers) -> Option<Action> {
             Action::NextTab
         }),
         Key::Named(Named::F1) => Some(Action::CommandPalette),
+        Key::Named(Named::F12) => Some(Action::GoToDefinition),
         Key::Character(c) if m.command() && !m.alt() => {
             match (c.to_lowercase().as_str(), m.shift()) {
                 ("n", false) => Some(Action::NewFile),
@@ -301,6 +306,16 @@ struct App {
     original_loading: Option<(PathBuf, u64)>,
     /// Inline diff shown in place of the editor (Source Control → click a file).
     diff: Option<DiffView>,
+    /// Language servers by name, started when a file they serve is opened.
+    lsp: std::collections::HashMap<&'static str, LspClient>,
+    /// Servers that failed to start or stopped; not retried until restart.
+    lsp_failed: std::collections::HashSet<&'static str>,
+    /// Documents the servers know: path → (server, version sent).
+    lsp_synced: std::collections::HashMap<PathBuf, (&'static str, u64)>,
+    diagnostics: std::collections::HashMap<PathBuf, Vec<Diagnostic>>,
+    /// The Go to Definition request still wanted (newer ones replace it).
+    definition_request: Option<u64>,
+    panel_tab: PanelTab,
     /// Quick diff per file, valid for one (document version, `git_gen`).
     diffs: std::cell::RefCell<std::collections::HashMap<PathBuf, QuickDiff>>,
     replace_text: String,
@@ -364,6 +379,9 @@ enum Message {
     OpenChanges(PathBuf, bool),
     ChangesLoaded(DiffView),
     CloseDiff,
+    /// An event from the named language server.
+    Lsp(&'static str, LanguageEvent),
+    ShowPanel(PanelTab),
     /// Print a line to the Output panel and show it.
     ShowInOutput(String),
     Frame(Instant),
@@ -430,6 +448,12 @@ impl App {
             originals: Default::default(),
             original_loading: None,
             diff: None,
+            lsp: Default::default(),
+            lsp_failed: Default::default(),
+            lsp_synced: Default::default(),
+            diagnostics: Default::default(),
+            definition_request: None,
+            panel_tab: PanelTab::Problems,
             diffs: Default::default(),
             replace_text: String::new(),
             replace_armed: false,
@@ -474,9 +498,10 @@ impl App {
         let task = self.update_inner(message);
         let timeline = self.sync_timeline();
         let original = self.sync_original();
+        let language = self.sync_language();
         // Frames stop once the window is idle, so a pending shot is checked after every update.
         let shot = self.screenshot().unwrap_or_else(Task::none);
-        Task::batch([task, timeline, original, shot])
+        Task::batch([task, timeline, original, language, shot])
     }
 
     fn update_inner(&mut self, message: Message) -> Task<Message> {
@@ -633,9 +658,14 @@ impl App {
             }
             Message::ShowInOutput(line) => {
                 self.log(line);
-                self.panel = true;
+                self.show_panel(PanelTab::Output);
                 Task::none()
             }
+            Message::ShowPanel(tab) => {
+                self.show_panel(tab);
+                Task::none()
+            }
+            Message::Lsp(server, event) => self.on_language_event(server, event),
             Message::Key(keyboard::Event::KeyPressed {
                 key,
                 modifiers,
@@ -826,12 +856,16 @@ impl App {
             Action::ShowSourceControl => self.show_view(View::SourceControl),
             Action::QuickOpen => self.open_palette(""),
             Action::CommandPalette => self.open_palette(">"),
+            Action::GoToDefinition => {
+                self.go_to_definition();
+                Task::none()
+            }
             Action::About => {
                 self.log(format!(
                     "Verdigris {}: fast to open, light to keep open. MIT OR Apache-2.0. Icons: Codicons (CC BY 4.0). https://github.com/koropati/verdigris",
                     env!("CARGO_PKG_VERSION")
                 ));
-                self.panel = true;
+                self.show_panel(PanelTab::Output);
                 Task::none()
             }
         }
@@ -884,6 +918,145 @@ impl App {
             },
             |(file, result)| Message::TimelineLoaded(file, result),
         )
+    }
+
+    fn show_panel(&mut self, tab: PanelTab) {
+        self.panel = true;
+        self.panel_tab = tab;
+    }
+
+    /// Keep language servers in step with the open tabs: start a file's server
+    /// on first need, then send opens, changes (by document version) and closes.
+    fn sync_language(&mut self) -> Task<Message> {
+        let root = self.root();
+        let mut tasks = Vec::new();
+        let mut logs = Vec::new();
+        for tab in self.workspace.tabs() {
+            let Some(path) = tab.path() else { continue };
+            let version = tab.doc().version();
+            if self
+                .lsp_synced
+                .get(path)
+                .is_some_and(|(_, v)| *v == version)
+            {
+                continue;
+            }
+            let Some(spec) = verdigris_lsp::server_for(path) else {
+                continue;
+            };
+            if self.lsp_failed.contains(spec.name) {
+                continue;
+            }
+            if !self.lsp.contains_key(spec.name) {
+                let (tx, rx) = iced::futures::channel::mpsc::unbounded();
+                let started = LspClient::start(&spec, &root, move |event| {
+                    let _ = tx.unbounded_send(event);
+                });
+                match started {
+                    Ok(client) => {
+                        self.lsp.insert(spec.name, client);
+                        let name = spec.name;
+                        tasks.push(Task::run(rx, move |event| Message::Lsp(name, event)));
+                        logs.push(format!("Started {}", spec.program));
+                    }
+                    Err(e) => {
+                        self.lsp_failed.insert(spec.name);
+                        logs.push(format!(
+                            "{}: {e}. Install it to get diagnostics and Go to Definition for this language.",
+                            spec.program
+                        ));
+                        continue;
+                    }
+                }
+            }
+            let Some(client) = self.lsp.get_mut(spec.name) else {
+                continue;
+            };
+            let text = tab.doc().buffer().to_string();
+            if self.lsp_synced.contains_key(path) {
+                client.did_change(path, version, text);
+            } else {
+                client.did_open(path, version, text);
+            }
+            self.lsp_synced
+                .insert(path.to_path_buf(), (spec.name, version));
+        }
+        let tabs = self.workspace.tabs();
+        let closed: Vec<PathBuf> = self
+            .lsp_synced
+            .keys()
+            .filter(|p| !tabs.iter().any(|t| t.path() == Some(p.as_path())))
+            .cloned()
+            .collect();
+        for path in closed {
+            if let Some((name, _)) = self.lsp_synced.remove(&path)
+                && let Some(client) = self.lsp.get_mut(name)
+            {
+                client.did_close(&path);
+            }
+        }
+        for line in logs {
+            self.log(line);
+        }
+        Task::batch(tasks)
+    }
+
+    fn on_language_event(&mut self, server: &'static str, event: LanguageEvent) -> Task<Message> {
+        match event {
+            LanguageEvent::Diagnostics(path, items) => {
+                if items.is_empty() {
+                    self.diagnostics.remove(&path);
+                } else {
+                    self.diagnostics.insert(path, items);
+                }
+            }
+            LanguageEvent::Definition(id, locations) => {
+                if self.definition_request != Some(id) {
+                    return Task::none();
+                }
+                self.definition_request = None;
+                match locations.into_iter().next() {
+                    Some(l) => {
+                        return self.update_inner(Message::OpenAt(l.path, l.pos.line, l.pos.col));
+                    }
+                    // rust-analyzer answers empty until the project is loaded.
+                    None => self.log(format!("{server}: no definition found")),
+                }
+            }
+            LanguageEvent::Log(line) => self.log(format!("{server}: {line}")),
+            LanguageEvent::Exited(why) => {
+                self.lsp.remove(server);
+                self.lsp_failed.insert(server);
+                self.lsp_synced.retain(|_, (s, _)| *s != server);
+                self.log(format!("{server} stopped: {why}"));
+            }
+        }
+        Task::none()
+    }
+
+    fn go_to_definition(&mut self) {
+        let Some(tab) = self.workspace.active() else {
+            return;
+        };
+        let Some(path) = tab.path().map(Path::to_path_buf) else {
+            return;
+        };
+        let doc = tab.doc();
+        let pos = doc
+            .selections()
+            .as_slice()
+            .last()
+            .map_or(LineCol { line: 0, col: 0 }, |s| {
+                doc.buffer().line_col(s.head)
+            });
+        let client = self
+            .lsp_synced
+            .get(&path)
+            .and_then(|(name, _)| self.lsp.get_mut(name));
+        match client {
+            Some(client) => self.definition_request = Some(client.definition(&path, pos)),
+            None => self.log("No language server for this file".into()),
+        }
     }
 
     /// Load the active file's staged copy when it is missing or older than the
@@ -1034,6 +1207,12 @@ impl App {
         match self.workspace.save_active(&LocalFs) {
             Ok(Some(path)) => {
                 self.log(format!("Saved {}", path.display()));
+                // Servers run their slower checks (rust-analyzer: cargo check) on save.
+                if let Some((name, _)) = self.lsp_synced.get(&path)
+                    && let Some(client) = self.lsp.get_mut(name)
+                {
+                    client.did_save(&path);
+                }
                 return self.refresh_git();
             }
             // Untitled: VS Code asks for a path, so do we.
@@ -1919,8 +2098,14 @@ impl App {
         match self.workspace.active() {
             Some(tab) => editor::view(
                 tab.doc(),
-                self.spans_for(tab).as_deref(),
-                &self.changes_for(tab),
+                editor::Marks {
+                    spans: self.spans_for(tab).as_deref(),
+                    changes: &self.changes_for(tab),
+                    diagnostics: tab
+                        .path()
+                        .and_then(|p| self.diagnostics.get(p))
+                        .map_or(&[], Vec::as_slice),
+                },
                 self.char_width,
                 self.top,
                 self.height,
@@ -1961,37 +2146,118 @@ impl App {
     }
 
     fn panel_view(&self) -> Element<'_, Message> {
-        let tab = column![
-            text("OUTPUT").size(11).color(theme::FG),
-            container(Space::new().width(52).height(1)).style(|_| theme::filled(theme::ACCENT)),
-        ]
-        .spacing(4);
+        let (errors, warnings) = problem_counts(&self.diagnostics);
+        let tab = |label: String, underline: f32, tab: PanelTab| {
+            let on = self.panel_tab == tab;
+            let mut title = column![text(label).size(11).color(if on {
+                theme::FG
+            } else {
+                theme::DESCRIPTION_FG
+            })]
+            .spacing(4);
+            if on {
+                title = title.push(
+                    container(Space::new().width(underline).height(1))
+                        .style(|_| theme::filled(theme::ACCENT)),
+                );
+            }
+            mouse_area(title).on_press(Message::ShowPanel(tab))
+        };
+        let count = errors + warnings;
         let header = row![
-            tab,
+            tab(
+                if count > 0 {
+                    format!("PROBLEMS  {count}")
+                } else {
+                    "PROBLEMS".into()
+                },
+                if count > 0 { 82.0 } else { 62.0 },
+                PanelTab::Problems
+            ),
+            tab("OUTPUT".into(), 52.0, PanelTab::Output),
             Space::new().width(Length::Fill),
             icon_button(glyph::CLOSE, false, Message::Action(Action::TogglePanel))
         ]
-        .align_y(Alignment::Center);
-        let lines = column(
-            self.output
-                .iter()
-                .map(|l| editor::mono(l.clone()).color(theme::FG).into()),
-        );
-        container(
-            column![
-                header,
-                scrollable(lines)
-                    .anchor_bottom()
-                    .height(Length::Fill)
-                    .width(Length::Fill)
+        .spacing(20)
+        .align_y(Alignment::Start);
+        let body: Element<'_, Message> = match self.panel_tab {
+            PanelTab::Output => scrollable(column(
+                self.output
+                    .iter()
+                    .map(|l| editor::mono(l.clone()).color(theme::FG).into()),
+            ))
+            .anchor_bottom()
+            .height(Length::Fill)
+            .width(Length::Fill)
+            .into(),
+            PanelTab::Problems => scrollable(self.problems_view())
+                .height(Length::Fill)
+                .width(Length::Fill)
+                .into(),
+        };
+        container(column![header, body].spacing(6))
+            .padding([6, 16])
+            .height(PANEL_HEIGHT)
+            .width(Length::Fill)
+            .style(|_| top_bordered(theme::CHROME))
+            .into()
+    }
+
+    /// Problems panel: one row per diagnostic, click to jump to it.
+    // LIMIT: flat list (VS Code groups by file) and capped at 500 rows.
+    fn problems_view(&self) -> Element<'_, Message> {
+        let list = problems(&self.diagnostics);
+        if list.is_empty() {
+            let note = if self.lsp.is_empty() {
+                "No problems. Diagnostics come from a language server, started when a file it serves is opened."
+            } else {
+                "No problems have been detected in the workspace."
+            };
+            return text(note).size(12).color(theme::DESCRIPTION_FG).into();
+        }
+        let root = self.explorer.root();
+        let mut rows = column![];
+        for (path, d) in list.into_iter().take(500) {
+            let (glyph, color) = match d.severity {
+                Severity::Error => (glyph::ERROR, theme::ERROR),
+                Severity::Warning => (glyph::WARNING, theme::WARNING),
+                Severity::Information | Severity::Hint => (glyph::INFO, theme::INFO),
+            };
+            let place = format!(
+                "{}{}  [Ln {}, Col {}]",
+                d.source
+                    .as_deref()
+                    .map_or(String::new(), |s| format!("{s}  ")),
+                path.strip_prefix(root).unwrap_or(path).display(),
+                d.range.start.line + 1,
+                d.range.start.col + 1
+            );
+            let line = row![
+                icon(glyph, 14).color(color),
+                text(d.message.lines().next().unwrap_or_default().to_string())
+                    .size(13)
+                    .color(theme::FG)
+                    .wrapping(text::Wrapping::None),
+                text(place)
+                    .size(12)
+                    .color(theme::DESCRIPTION_FG)
+                    .wrapping(text::Wrapping::None),
             ]
-            .spacing(6),
-        )
-        .padding([6, 16])
-        .height(PANEL_HEIGHT)
-        .width(Length::Fill)
-        .style(|_| top_bordered(theme::CHROME))
-        .into()
+            .spacing(6)
+            .align_y(Alignment::Center);
+            rows = rows.push(
+                button(container(line).clip(true))
+                    .width(Length::Fill)
+                    .padding([1, 4])
+                    .on_press(Message::OpenAt(
+                        path.to_path_buf(),
+                        d.range.start.line,
+                        d.range.start.col,
+                    ))
+                    .style(|_, status| theme::flat(false, status, theme::FG)),
+            );
+        }
+        rows.into()
     }
 
     fn status_bar(&self) -> Element<'_, Message> {
@@ -2012,6 +2278,20 @@ impl App {
             .into(),
             None => Space::new().width(0).into(),
         };
+        let (errors, warnings) = problem_counts(&self.diagnostics);
+        let problems = button(
+            row![
+                icon(glyph::ERROR, 14).color(theme::FG),
+                item(errors.to_string()),
+                icon(glyph::WARNING, 14).color(theme::FG),
+                item(warnings.to_string()),
+            ]
+            .spacing(4)
+            .align_y(Alignment::Center),
+        )
+        .padding([0, 4])
+        .on_press(Message::ShowPanel(PanelTab::Problems))
+        .style(|_, status| theme::flat(false, status, theme::FG));
         let mut right = row![].spacing(18);
         if let Some(tab) = self.workspace.active() {
             let doc = tab.doc();
@@ -2039,7 +2319,14 @@ impl App {
         container(
             row![
                 branch,
-                item(self.message.clone()).width(Length::Fill),
+                problems,
+                // One line, clipped: server messages can be long.
+                container(
+                    item(self.message.lines().next().unwrap_or_default().to_string())
+                        .wrapping(text::Wrapping::None)
+                )
+                .width(Length::Fill)
+                .clip(true),
                 right
             ]
             .spacing(12)
@@ -2125,6 +2412,12 @@ fn menu_dropdown(menu: Menu) -> Element<'static, Message> {
 
 /// Gutter markers with the (document version, `git_gen`) they were computed for.
 type QuickDiff = (u64, u64, std::rc::Rc<Vec<LineChange>>);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PanelTab {
+    Problems,
+    Output,
+}
 
 #[derive(Debug, Clone)]
 struct DiffView {
@@ -2418,6 +2711,10 @@ mod tests {
         assert_eq!(
             shortcut_action(&Key::Named(Named::F1), Modifiers::empty()),
             Some(Action::CommandPalette)
+        );
+        assert_eq!(
+            shortcut_action(&Key::Named(Named::F12), Modifiers::empty()),
+            Some(Action::GoToDefinition)
         );
         assert_eq!(
             shortcut_action(&ch("s"), Modifiers::COMMAND | Modifiers::SHIFT),
