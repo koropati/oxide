@@ -41,7 +41,7 @@ Legenda: ✅ selesai · ⏳ berikutnya · ☐ belum
 - ✅ Mouse di editor: klik, drag untuk seleksi, Shift+klik, Alt+klik (multi-cursor); lebar karakter diukur dari font sistem
 - ☐ Double-click pilih kata, Save As (dialog file), file watcher (`notify`), Replace di Search
 - ✅ Syntax highlighting tree-sitter (Rust, TOML, JSON, Python, JS/JSX, TS/TSX, Bash) dengan warna token VS Code, per jendela layar ([ADR-0004](adr/0004-syntax-highlighting.md)); ketik 6,4 ms/frame
-- ☐ **Regresi scroll**: 18,6 → 88 ms/frame di 1080p sejak UI VS Code (PR #14); selidiki dan kembalikan ke < 20 ms
+- ✅ Regresi scroll diperbaiki: 89,5 → 20,8 ms/frame di 1080p (editor lama 18,3 ms). Penyebab: dua lapisan latar penuh di bawah teks yang di-scroll; renderer CPU mengisinya ulang tiap frame. Latar editor kini jadi warna dasar jendela (tema)
 - ☐ Parsing inkremental tree-sitter, Markdown, injection
 - ☐ Loader tema JSON VS Code (JSONC) dan keymap VS Code (`key`/`mac`/`when` subset)
 

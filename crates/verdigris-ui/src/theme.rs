@@ -39,6 +39,21 @@ pub const MENU_BG: Color = rgb(0x1f1f1f);
 pub const FIND_MATCH: Color = Color::from_rgba8(0xea, 0x5c, 0x00, 0x55 as f32 / 255.0);
 pub const DESCRIPTION_FG: Color = rgb(0x9d9d9d);
 
+/// The app theme: the window is cleared to the editor background, so the
+/// editor and the window need no background fills of their own. Fills under
+/// the scrolling text are repainted every frame on the CPU renderer.
+pub fn palette() -> iced::theme::Palette {
+    iced::theme::Palette {
+        background: EDITOR_BG,
+        text: FG,
+        primary: ACCENT,
+        // Used only by iced's built-in widget styles; VS Code's test/warning/error hues.
+        success: rgb(0x73c991),
+        warning: rgb(0xcca700),
+        danger: rgb(0xf14c4c),
+    }
+}
+
 /// Codicons (CC BY 4.0, see assets/CODICONS-LICENSE.md), loaded in `main`.
 pub const ICON_FONT: Font = Font::with_name("codicon");
 

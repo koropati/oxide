@@ -209,7 +209,6 @@ pub fn view<'a, M: Clone + 'a>(
             .height(Length::Fill)
             .width(Length::Fill),
     )
-    .style(|_| filled(theme::EDITOR_BG))
     .into()
 }
 
