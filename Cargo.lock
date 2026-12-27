@@ -2543,7 +2543,7 @@ checksum = "8d309bcbf7a8c8c9b320728bfe9b8c49c0f177e26fd5bff47528db4cb7df8ddc"
 
 [[package]]
 name = "verdigris-application"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "criterion",
  "thiserror 2.0.24",
@@ -2552,7 +2552,7 @@ dependencies = [
 
 [[package]]
 name = "verdigris-cli"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "verdigris-application",
  "verdigris-fs",
@@ -2560,7 +2560,7 @@ dependencies = [
 
 [[package]]
 name = "verdigris-domain"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "ropey",
  "thiserror 2.0.24",
@@ -2569,7 +2569,7 @@ dependencies = [
 
 [[package]]
 name = "verdigris-fs"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "ignore",
  "verdigris-application",
@@ -2577,14 +2577,14 @@ dependencies = [
 
 [[package]]
 name = "verdigris-git"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "verdigris-application",
 ]
 
 [[package]]
 name = "verdigris-lsp"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "serde_json",
  "verdigris-application",
@@ -2592,7 +2592,7 @@ dependencies = [
 
 [[package]]
 name = "verdigris-syntax"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "tree-sitter",
  "tree-sitter-bash",
@@ -2608,7 +2608,7 @@ dependencies = [
 
 [[package]]
 name = "verdigris-ui"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "iced",
  "verdigris-application",
