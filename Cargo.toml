@@ -12,7 +12,9 @@ rust-version = "1.88"
 oxide-application = { path = "crates/oxide-application" }
 oxide-domain = { path = "crates/oxide-domain" }
 oxide-fs = { path = "crates/oxide-fs" }
-ropey = "1.6.1"
+# cr_lines only: LSP counts exactly \n, \r\n, \r as line breaks (not FF/VT/NEL/U+2028).
+# Disabling defaults also drops simd, so it is re-enabled explicitly.
+ropey = { version = "1.6.1", default-features = false, features = ["cr_lines", "simd"] }
 thiserror = "2.0.24"
 
 [workspace.lints.rust]

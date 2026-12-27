@@ -7,7 +7,23 @@ use std::ops::Range;
 
 pub use files::{FileError, FileSystem, open, save};
 use oxide_domain::{Buffer, Edit, Result, Transaction};
-pub use oxide_domain::{Document, DomainError, LineEnding, Selection, Selections};
+pub use oxide_domain::{Document, DomainError, LineCol, LineEnding, Selection, Selections};
+
+/// Where a cursor goes; see [`Command::Move`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Motion {
+    Left,
+    Right,
+    Up,
+    Down,
+    WordLeft,
+    WordRight,
+    /// Home (smart: first non-blank, then column 0).
+    LineStart,
+    LineEnd,
+    DocStart,
+    DocEnd,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
@@ -19,12 +35,18 @@ pub enum Command {
     DeleteBackward,
     /// Delete key.
     DeleteForward,
-    MoveLeft {
+    /// Ctrl+Backspace.
+    DeleteWordBackward,
+    /// Ctrl+Delete.
+    DeleteWordForward,
+    /// Move every cursor; with `extend` the anchor stays (Shift held).
+    Move {
+        motion: Motion,
         extend: bool,
     },
-    MoveRight {
-        extend: bool,
-    },
+    SelectAll,
+    /// Expand each selection to whole lines, including the line break.
+    SelectLine,
     /// Replace all cursors with one at a char offset (Click).
     SetCursor(usize),
     /// Add a cursor at a char offset (Alt+Click).
@@ -48,11 +70,19 @@ pub fn execute(doc: &mut Document, cmd: Command) -> Result<()> {
         }
         Command::DeleteBackward => delete(doc, |b, s| b.prev_boundary(s.head)..s.head),
         Command::DeleteForward => delete(doc, |b, s| s.head..b.next_boundary(s.head)),
-        Command::MoveLeft { extend } => {
-            move_cursors(doc, extend, Selection::start, Buffer::prev_boundary)
-        }
-        Command::MoveRight { extend } => {
-            move_cursors(doc, extend, Selection::end, Buffer::next_boundary)
+        Command::DeleteWordBackward => delete(doc, |b, s| b.prev_word_start(s.head)..s.head),
+        Command::DeleteWordForward => delete(doc, |b, s| s.head..b.next_word_end(s.head)),
+        Command::Move { motion, extend } => move_cursors(doc, motion, extend),
+        Command::SelectAll => doc.set_selections(Selections::single(Selection::new(
+            0,
+            doc.buffer().len_chars(),
+        ))),
+        Command::SelectLine => {
+            let b = doc.buffer();
+            let lines = sels
+                .iter()
+                .map(|s| Selection::new(b.line_start(s.start()), b.next_line_start(s.end())));
+            doc.set_selections(Selections::new(lines.collect())?)
         }
         Command::SetCursor(pos) => doc.set_selections(Selections::single(Selection::cursor(pos))),
         Command::AddCursor(pos) => {
@@ -88,24 +118,36 @@ fn delete(
     )?)
 }
 
-/// Without `extend`, a non-empty selection collapses to its `collapse_to` side
-/// instead of moving (VS Code behaviour).
-fn move_cursors(
-    doc: &mut Document,
-    extend: bool,
-    collapse_to: fn(&Selection) -> usize,
-    step: fn(&Buffer, usize) -> usize,
-) -> Result<()> {
-    let moved = doc
-        .selections()
-        .iter()
-        .map(|s| match (extend, s.is_empty()) {
-            (false, false) => Selection::cursor(collapse_to(s)),
-            (false, true) => Selection::cursor(step(doc.buffer(), s.head)),
-            (true, _) => Selection::new(s.anchor, step(doc.buffer(), s.head)),
-        })
-        .collect();
-    doc.set_selections(Selections::new(moved)?)
+fn move_cursors(doc: &mut Document, motion: Motion, extend: bool) -> Result<()> {
+    let b = doc.buffer();
+    let moved = doc.selections().iter().map(|s| {
+        // VS Code: Left/Right on a selection collapse it instead of moving.
+        match (motion, extend || s.is_empty()) {
+            (Motion::Left, false) => return Selection::cursor(s.start()),
+            (Motion::Right, false) => return Selection::cursor(s.end()),
+            _ => {}
+        }
+        let goal = || s.goal.unwrap_or_else(|| b.line_col(s.head).col);
+        let (head, goal) = match motion {
+            Motion::Left => (b.prev_boundary(s.head), None),
+            Motion::Right => (b.next_boundary(s.head), None),
+            Motion::Up => (b.vertical(s.head, goal(), false), Some(goal())),
+            Motion::Down => (b.vertical(s.head, goal(), true), Some(goal())),
+            Motion::WordLeft => (b.prev_word_start(s.head), None),
+            Motion::WordRight => (b.next_word_end(s.head), None),
+            Motion::LineStart => (b.smart_home(s.head), None),
+            Motion::LineEnd => (b.line_end(s.head), None),
+            Motion::DocStart => (0, None),
+            Motion::DocEnd => (b.len_chars(), None),
+        };
+        Selection {
+            anchor: if extend { s.anchor } else { head },
+            head,
+            goal,
+        }
+    });
+    let moved = Selections::new(moved.collect())?;
+    doc.set_selections(moved)
 }
 
 #[cfg(test)]
@@ -182,22 +224,131 @@ mod tests {
         run(
             &mut d,
             [
-                Command::MoveRight { extend: true },
-                Command::MoveRight { extend: true },
+                Command::Move {
+                    motion: Motion::Right,
+                    extend: true,
+                },
+                Command::Move {
+                    motion: Motion::Right,
+                    extend: true,
+                },
             ],
         );
         assert_eq!(d.selections().as_slice(), &[Selection::new(2, 4)]);
-        run(&mut d, [Command::MoveLeft { extend: false }]); // collapse to start
+        run(
+            &mut d,
+            [Command::Move {
+                motion: Motion::Left,
+                extend: false,
+            }],
+        ); // collapse to start
         assert_eq!(d.selections().as_slice(), &[Selection::cursor(2)]);
         run(
             &mut d,
             [
-                Command::MoveLeft { extend: false },
-                Command::MoveLeft { extend: false },
-                Command::MoveLeft { extend: false },
+                Command::Move {
+                    motion: Motion::Left,
+                    extend: false,
+                },
+                Command::Move {
+                    motion: Motion::Left,
+                    extend: false,
+                },
+                Command::Move {
+                    motion: Motion::Left,
+                    extend: false,
+                },
             ],
         );
         assert_eq!(heads(&d), [0]); // clamped at start
+    }
+
+    fn mv(motion: Motion) -> Command {
+        Command::Move {
+            motion,
+            extend: false,
+        }
+    }
+
+    #[test]
+    fn vertical_movement_keeps_goal_column_per_cursor() {
+        let mut d = doc_with_cursors("abcdef\nxy\nabcdef\n", &[5]);
+        run(&mut d, [mv(Motion::Down)]);
+        assert_eq!(heads(&d), [9]); // clamped to "xy" end
+        run(&mut d, [mv(Motion::Down)]);
+        assert_eq!(heads(&d), [15]); // back to column 5
+        run(&mut d, [mv(Motion::Left), mv(Motion::Up)]);
+        assert_eq!(heads(&d), [9]); // horizontal move reset the goal to column 4 -> clamped 2
+
+        let mut d = doc_with_cursors("ab\ncd\nef", &[1, 4]);
+        run(
+            &mut d,
+            [Command::Move {
+                motion: Motion::Down,
+                extend: true,
+            }],
+        );
+        assert_eq!(
+            d.selections()
+                .as_slice()
+                .iter()
+                .map(|s| (s.anchor, s.head))
+                .collect::<Vec<_>>(),
+            [(1, 4), (4, 7)]
+        );
+    }
+
+    #[test]
+    fn word_line_and_document_motions() {
+        let mut d = doc_with_cursors("    let x = 1;", &[14]);
+        run(&mut d, [mv(Motion::WordLeft)]);
+        assert_eq!(heads(&d), [13]);
+        run(&mut d, [mv(Motion::LineStart)]);
+        assert_eq!(heads(&d), [4]);
+        run(&mut d, [mv(Motion::LineStart)]);
+        assert_eq!(heads(&d), [0]);
+        run(&mut d, [mv(Motion::WordRight), mv(Motion::LineEnd)]);
+        assert_eq!(heads(&d), [14]);
+        run(&mut d, [mv(Motion::DocStart)]);
+        assert_eq!(heads(&d), [0]);
+        run(
+            &mut d,
+            [Command::Move {
+                motion: Motion::DocEnd,
+                extend: true,
+            }],
+        );
+        assert_eq!(d.selections().as_slice(), &[Selection::new(0, 14)]);
+    }
+
+    #[test]
+    fn delete_by_word_multi_cursor() {
+        let mut d = doc_with_cursors("foo bar\nbaz qux", &[7, 15]);
+        run(&mut d, [Command::DeleteWordBackward]);
+        assert_eq!(d.buffer().to_string(), "foo \nbaz ");
+        run(
+            &mut d,
+            [
+                Command::Undo,
+                Command::SetCursor(0),
+                Command::DeleteWordForward,
+            ],
+        );
+        assert_eq!(d.buffer().to_string(), " bar\nbaz qux");
+    }
+
+    #[test]
+    fn select_all_and_select_line() {
+        let mut d = doc_with_cursors("one\r\ntwo\r\nthree", &[1]);
+        run(&mut d, [Command::SelectLine]);
+        assert_eq!(d.selections().as_slice(), &[Selection::new(0, 5)]); // includes \r\n
+        run(&mut d, [Command::SetCursor(11), Command::SelectLine]);
+        assert_eq!(d.selections().as_slice(), &[Selection::new(10, 15)]); // last line: to doc end
+        run(
+            &mut d,
+            [Command::SelectAll, Command::InsertText("x".into())],
+        );
+        assert_eq!(d.buffer().to_string(), "x");
     }
 
     #[test]

@@ -7,11 +7,18 @@ use crate::{DomainError, Result, Transaction};
 pub struct Selection {
     pub anchor: usize,
     pub head: usize,
+    /// Column that vertical movement aims for, so moving through a short line
+    /// and back returns to the original column. Any other change clears it.
+    pub goal: Option<usize>,
 }
 
 impl Selection {
     pub fn new(anchor: usize, head: usize) -> Self {
-        Self { anchor, head }
+        Self {
+            anchor,
+            head,
+            goal: None,
+        }
     }
 
     pub fn cursor(pos: usize) -> Self {

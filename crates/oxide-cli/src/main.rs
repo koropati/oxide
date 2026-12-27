@@ -5,7 +5,7 @@
 use std::path::Path;
 use std::process::ExitCode;
 
-use oxide_application::{Command, Document, execute, open, save};
+use oxide_application::{Command, Document, LineCol, Motion, execute, open, save};
 use oxide_fs::LocalFs;
 
 const USAGE: &str = "usage: oxide-cli <file> <script-file>
@@ -13,10 +13,13 @@ const USAGE: &str = "usage: oxide-cli <file> <script-file>
 Script: one command per line; blank lines and lines starting with '#' are ignored.
   insert <text>     type text at every cursor (escapes: \\n \\r \\t \\\\)
   newline           insert the file's own line ending (Enter)
-  backspace | delete
-  left | right | select-left | select-right
-  goto <offset>     single cursor at char offset
-  cursor <offset>   add a cursor at char offset
+  backspace | delete | backspace-word | delete-word
+  left | right | up | down | word-left | word-right | home | end | doc-start | doc-end
+                    move every cursor; prefix with `select-` to extend (select-up, ...)
+  select-all | select-line
+  goto <pos>        single cursor at <pos>
+  cursor <pos>      add a cursor at <pos>
+                    <pos> is a char offset (0-based) or <line>:<col> (1-based, clamped)
   undo | redo
   save              write the file back (atomic; keeps BOM and line endings)";
 
@@ -65,7 +68,7 @@ fn run(
             continue;
         }
         let at = |e: String| format!("line {}: {e}", i + 1);
-        match parse(line).map_err(at)? {
+        match parse(line, doc).map_err(at)? {
             Step::Edit(cmd) => execute(doc, cmd).map_err(|e| at(e.to_string()))?,
             Step::Save => save(doc).map_err(at)?,
         }
@@ -73,31 +76,65 @@ fn run(
     Ok(())
 }
 
-fn parse(line: &str) -> Result<Step, String> {
+fn parse(line: &str, doc: &Document) -> Result<Step, String> {
     let (name, arg) = line.split_once(' ').unwrap_or((line, ""));
-    let offset = || {
-        arg.trim()
-            .parse::<usize>()
-            .map_err(|_| format!("`{name}` needs a char offset, got `{arg}`"))
+    let pos = || {
+        position(doc, arg)
+            .ok_or_else(|| format!("`{name}` needs <offset> or <line>:<col>, got `{arg}`"))
     };
-    if name == "save" {
-        return Ok(Step::Save);
+    let (extend, motion_name) = match name.strip_prefix("select-") {
+        Some(rest) => (true, rest),
+        None => (false, name),
+    };
+    if let Some(motion) = motion(motion_name) {
+        return Ok(Step::Edit(Command::Move { motion, extend }));
     }
     Ok(Step::Edit(match name {
+        "save" => return Ok(Step::Save),
         "newline" => Command::InsertNewline,
         "insert" => Command::InsertText(unescape(arg)?),
         "backspace" => Command::DeleteBackward,
         "delete" => Command::DeleteForward,
-        "left" => Command::MoveLeft { extend: false },
-        "right" => Command::MoveRight { extend: false },
-        "select-left" => Command::MoveLeft { extend: true },
-        "select-right" => Command::MoveRight { extend: true },
-        "goto" => Command::SetCursor(offset()?),
-        "cursor" => Command::AddCursor(offset()?),
+        "backspace-word" => Command::DeleteWordBackward,
+        "delete-word" => Command::DeleteWordForward,
+        "select-all" => Command::SelectAll,
+        "select-line" => Command::SelectLine,
+        "goto" => Command::SetCursor(pos()?),
+        "cursor" => Command::AddCursor(pos()?),
         "undo" => Command::Undo,
         "redo" => Command::Redo,
         _ => return Err(format!("unknown command `{name}`")),
     }))
+}
+
+fn motion(name: &str) -> Option<Motion> {
+    Some(match name {
+        "left" => Motion::Left,
+        "right" => Motion::Right,
+        "up" => Motion::Up,
+        "down" => Motion::Down,
+        "word-left" => Motion::WordLeft,
+        "word-right" => Motion::WordRight,
+        "home" => Motion::LineStart,
+        "end" => Motion::LineEnd,
+        "doc-start" => Motion::DocStart,
+        "doc-end" => Motion::DocEnd,
+        _ => return None,
+    })
+}
+
+/// `<offset>` as-is (bounds-checked later), or 1-based `<line>:<col>` clamped like an editor's "Go to Line".
+fn position(doc: &Document, arg: &str) -> Option<usize> {
+    let arg = arg.trim();
+    let Some((line, col)) = arg.split_once(':') else {
+        return arg.parse().ok();
+    };
+    let (line, col): (usize, usize) = (line.parse().ok()?, col.parse().ok()?);
+    let lc = LineCol {
+        line: line.checked_sub(1)?,
+        col: col.checked_sub(1)?,
+    };
+    Some(doc.buffer().char_at(lc))
 }
 
 fn unescape(s: &str) -> Result<String, String> {
@@ -152,6 +189,32 @@ mod tests {
     }
 
     #[test]
+    fn line_col_positions_and_motions() {
+        let text = "fn a() {\r\n    x\r\n}\r\n";
+        // 1-based line:col, clamped past the line end; then add `;` at both line ends.
+        assert_eq!(
+            run(text, "goto 2:99\ninsert ;").unwrap(),
+            "fn a() {\r\n    x;\r\n}\r\n"
+        );
+        assert_eq!(
+            run(text, "goto 2:1\nhome\nselect-end\ninsert y").unwrap(),
+            "fn a() {\r\n    y\r\n}\r\n"
+        );
+        assert_eq!(
+            run(text, "goto 1:1\ndown\ndown\nselect-line\nbackspace").unwrap(),
+            "fn a() {\r\n    x\r\n"
+        );
+        assert_eq!(
+            run(
+                "a b c",
+                "doc-end\nbackspace-word\nword-left\nselect-word-right\ninsert Z"
+            )
+            .unwrap(),
+            "a Z "
+        );
+    }
+
+    #[test]
     fn insert_keeps_inner_spaces_and_unicode() {
         assert_eq!(run("", "insert  fn 🦀() {}\\t").unwrap(), " fn 🦀() {}\t");
     }
@@ -164,7 +227,11 @@ mod tests {
         );
         assert_eq!(
             run("", "\ngoto x").unwrap_err(),
-            "line 2: `goto` needs a char offset, got `x`"
+            "line 2: `goto` needs <offset> or <line>:<col>, got `x`"
+        );
+        assert_eq!(
+            run("", "cursor 0:1").unwrap_err(),
+            "line 1: `cursor` needs <offset> or <line>:<col>, got `0:1`"
         );
         assert_eq!(
             run("ab", "goto 9").unwrap_err(),

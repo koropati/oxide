@@ -7,7 +7,7 @@ mod document;
 mod edit;
 mod selection;
 
-pub use buffer::Buffer;
+pub use buffer::{Buffer, LineCol};
 pub use document::{Document, LineEnding};
 pub use edit::{Edit, Transaction};
 pub use selection::{Selection, Selections};

@@ -39,13 +39,16 @@ cargo run -p oxide-cli -- <file> <script-file>
 ```
 
 The edited text is printed to stdout; the file changes only if the script says `save`.
-The script holds one command per line (`insert <text>`, `newline`, `backspace`, `delete`, `left`,
-`right`, `select-left`, `select-right`, `goto <offset>`, `cursor <offset>`, `undo`, `redo`, `save`).
-Run `oxide-cli` without arguments for the full syntax. For example, this adds `;` at two places at once:
+The script holds one command per line: editing (`insert <text>`, `newline`, `backspace`,
+`delete`, `backspace-word`, `delete-word`), movement (`left`, `right`, `up`, `down`, `word-left`,
+`word-right`, `home`, `end`, `doc-start`, `doc-end`, each with a `select-` variant), `select-all`,
+`select-line`, cursors (`goto <pos>`, `cursor <pos>`, where `<pos>` is a char offset or a 1-based
+`<line>:<col>`), `undo`, `redo` and `save`. Run `oxide-cli` without arguments for the full syntax.
+For example, this adds `;` to the end of lines 2 and 3 at once:
 
 ```
-goto 25
-cursor 39
+goto 2:999
+cursor 3:999
 insert ;
 save
 ```

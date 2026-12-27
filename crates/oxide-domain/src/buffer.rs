@@ -5,6 +5,30 @@ use ropey::Rope;
 
 use crate::{DomainError, Edit, Result, Transaction};
 
+/// 0-based line and column; the column counts chars, not bytes or display cells.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LineCol {
+    pub line: usize,
+    pub col: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CharClass {
+    Space,
+    Word,
+    Punct,
+}
+
+fn class(c: char) -> CharClass {
+    if c.is_whitespace() {
+        CharClass::Space
+    } else if c.is_alphanumeric() || c == '_' {
+        CharClass::Word
+    } else {
+        CharClass::Punct
+    }
+}
+
 /// Text storage. Rope-backed, so edits are O(log n) regardless of file size.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Buffer {
@@ -63,6 +87,132 @@ impl Buffer {
             pos + 2
         } else {
             pos + 1
+        }
+    }
+
+    /// Line breaks are exactly `\n`, `\r\n` and `\r` (the LSP definition).
+    /// A trailing break starts one more, empty, line.
+    pub fn len_lines(&self) -> usize {
+        self.rope.len_lines()
+    }
+
+    pub fn line_col(&self, pos: usize) -> LineCol {
+        let pos = pos.min(self.len_chars());
+        let line = self.rope.char_to_line(pos);
+        LineCol {
+            line,
+            col: pos - self.rope.line_to_char(line),
+        }
+    }
+
+    /// Clamps like editors do: past the last line means the last line,
+    /// past the line end means the line end.
+    pub fn char_at(&self, lc: LineCol) -> usize {
+        let line = lc.line.min(self.len_lines().saturating_sub(1));
+        self.rope.line_to_char(line) + lc.col.min(self.line_len(line))
+    }
+
+    /// Chars on the line, excluding its line break.
+    pub fn line_len(&self, line: usize) -> usize {
+        let Some(s) = self.rope.get_line(line) else {
+            return 0;
+        };
+        let mut n = s.len_chars();
+        if n > 0 && s.char(n - 1) == '\n' {
+            n -= 1;
+        }
+        if n > 0 && s.char(n - 1) == '\r' {
+            n -= 1;
+        }
+        n
+    }
+
+    /// One line up or down, aiming for column `goal`. Up on the first line goes to
+    /// the document start, down on the last line to the document end.
+    // LIMIT: goal is a char column, so tabs and wide (CJK) chars drift; switch to
+    // display columns once the UI measures text (Fase 2).
+    pub fn vertical(&self, pos: usize, goal: usize, down: bool) -> usize {
+        let line = self.line_col(pos).line;
+        match (down, line) {
+            (false, 0) => 0,
+            (true, l) if l + 1 >= self.len_lines() => self.len_chars(),
+            (false, l) => self.char_at(LineCol {
+                line: l - 1,
+                col: goal,
+            }),
+            (true, l) => self.char_at(LineCol {
+                line: l + 1,
+                col: goal,
+            }),
+        }
+    }
+
+    /// Ctrl+Right: skip whitespace, then one run of word chars or of punctuation.
+    pub fn next_word_end(&self, pos: usize) -> usize {
+        let class_at = |i| self.rope.get_char(i).map(class);
+        let mut pos = pos.min(self.len_chars());
+        while class_at(pos) == Some(CharClass::Space) {
+            pos += 1;
+        }
+        if let Some(k) = class_at(pos) {
+            while class_at(pos) == Some(k) {
+                pos += 1;
+            }
+        }
+        pos
+    }
+
+    /// Ctrl+Left: mirror of [`Buffer::next_word_end`].
+    pub fn prev_word_start(&self, pos: usize) -> usize {
+        let class_before = |i: usize| {
+            i.checked_sub(1)
+                .and_then(|j| self.rope.get_char(j))
+                .map(class)
+        };
+        let mut pos = pos.min(self.len_chars());
+        while class_before(pos) == Some(CharClass::Space) {
+            pos -= 1;
+        }
+        if let Some(k) = class_before(pos) {
+            while class_before(pos) == Some(k) {
+                pos -= 1;
+            }
+        }
+        pos
+    }
+
+    pub fn line_start(&self, pos: usize) -> usize {
+        self.rope.line_to_char(self.line_col(pos).line)
+    }
+
+    pub fn line_end(&self, pos: usize) -> usize {
+        let line = self.line_col(pos).line;
+        self.rope.line_to_char(line) + self.line_len(line)
+    }
+
+    /// Home: first non-blank char of the line, or column 0 when already there.
+    pub fn smart_home(&self, pos: usize) -> usize {
+        let start = self.line_start(pos);
+        let blanks = self
+            .rope
+            .chars_at(start)
+            .take_while(|c| *c == ' ' || *c == '\t')
+            .count();
+        let first = start + blanks;
+        if pos.min(self.len_chars()) == first {
+            start
+        } else {
+            first
+        }
+    }
+
+    /// Start of the line after the one containing `pos` (document end on the last line).
+    pub fn next_line_start(&self, pos: usize) -> usize {
+        let line = self.line_col(pos).line + 1;
+        if line >= self.len_lines() {
+            self.len_chars()
+        } else {
+            self.rope.line_to_char(line)
         }
     }
 
@@ -154,6 +304,63 @@ mod tests {
             b.slice(1..9),
             Err(DomainError::OutOfBounds { offset: 9, len: 3 })
         );
+    }
+
+    #[test]
+    fn lines_follow_lsp_line_breaks() {
+        let b = Buffer::from_text("a\r\nb\rc\nd\x0Ce\u{2028}f");
+        assert_eq!(b.len_lines(), 4); // form feed and U+2028 are not line breaks
+        assert_eq!(
+            (0..4).map(|l| b.line_len(l)).collect::<Vec<_>>(),
+            [1, 1, 1, 5]
+        );
+        assert_eq!(b.line_col(3), LineCol { line: 1, col: 0 });
+        assert_eq!(b.line_col(99), LineCol { line: 3, col: 5 });
+        assert_eq!(Buffer::from_text("x\n").len_lines(), 2);
+        assert_eq!(Buffer::default().len_lines(), 1);
+    }
+
+    #[test]
+    fn char_at_clamps() {
+        let b = Buffer::from_text("ab\r\ncdef");
+        assert_eq!(b.char_at(LineCol { line: 1, col: 2 }), 6);
+        assert_eq!(b.char_at(LineCol { line: 0, col: 9 }), 2); // before \r\n, not inside it
+        assert_eq!(b.char_at(LineCol { line: 9, col: 0 }), 4);
+    }
+
+    #[test]
+    fn vertical_aims_for_goal_column() {
+        let b = Buffer::from_text("abcdef\nxy\nabcdef");
+        assert_eq!(b.vertical(5, 5, true), 9); // short line: clamp to its end
+        assert_eq!(b.vertical(9, 5, true), 15); // goal restored on the long line
+        assert_eq!(b.vertical(2, 2, false), 0);
+        assert_eq!(b.vertical(12, 2, true), 16); // last line: document end
+    }
+
+    #[test]
+    fn word_boundaries() {
+        let b = Buffer::from_text("let foo_bar = a.b;  ");
+        assert_eq!(b.next_word_end(0), 3);
+        assert_eq!(b.next_word_end(3), 11); // underscore is a word char
+        assert_eq!(b.next_word_end(11), 13); // punctuation run
+        assert_eq!(b.next_word_end(17), 18);
+        assert_eq!(b.next_word_end(18), 20); // trailing blanks reach the end
+        assert_eq!(b.prev_word_start(11), 4);
+        assert_eq!(b.prev_word_start(4), 0);
+        assert_eq!(b.prev_word_start(0), 0);
+        assert_eq!(Buffer::from_text("héllo wörld").next_word_end(0), 5); // Unicode letters
+    }
+
+    #[test]
+    fn home_end_and_line_starts() {
+        let b = Buffer::from_text("x\n\t  foo\r\n");
+        assert_eq!(b.smart_home(8), 5); // first non-blank
+        assert_eq!(b.smart_home(5), 2); // already there: column 0
+        assert_eq!(b.line_end(3), 8); // stops before \r\n
+        assert_eq!(b.line_start(8), 2);
+        assert_eq!(b.next_line_start(0), 2);
+        assert_eq!(b.next_line_start(5), 10); // last line is the empty one after \r\n
+        assert_eq!(b.next_line_start(10), 10);
     }
 
     #[test]
