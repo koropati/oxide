@@ -10,7 +10,7 @@ Legenda: ✅ selesai · ⏳ berikutnya · ☐ belum
 - ✅ `oxide-application`: `Command` + `execute()` (insert, backspace, delete, move ±extend, set/add cursor, undo, redo)
 - ✅ ADR-0001 pilihan framework UI
 - ✅ `oxide-cli`: headless runner `oxide-cli <file> <script>` (format skrip: `oxide-cli` tanpa argumen), dengan integration test yang menjalankan binary sungguhan
-- ⏳ CI matrix GitHub Actions (`.github/workflows/ci.yml`): Linux, Windows, macOS + MSRV 1.88. Workflow sudah ditulis, tapi belum pernah dijalankan karena repo belum punya remote
+- ✅ CI matrix GitHub Actions (`.github/workflows/ci.yml`): Linux, Windows, macOS + MSRV 1.88, hijau di run pertama
 
 **Keluar bila**: CLI headless lulus integration test di ketiga OS lewat CI.
 
