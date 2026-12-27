@@ -17,7 +17,7 @@ Clean Architecture, enforced by the crate graph:
 |---|---|---|
 | `oxide-domain` | Entities: rope buffer, transactions, multi-cursor selections, grapheme-aware navigation, grouped undo/redo | `ropey`, `thiserror`, `unicode-segmentation` only |
 | `oxide-application` | Use cases: `Command` + `execute()`, `open`/`save`, `FileSystem` port | `oxide-domain`, `thiserror` |
-| `oxide-fs` | Infrastructure: local disk adapter with atomic saves | `oxide-application` |
+| `oxide-fs` | Infrastructure: local disk adapter with atomic saves and gitignore-aware listing | `oxide-application`, `ignore` |
 | `oxide-cli` | Presentation: headless runner | `oxide-application`, `oxide-fs` |
 
 Infrastructure adapters (filesystem, LSP, DAP, extensions, AI providers) implement
@@ -36,7 +36,11 @@ cargo clippy --workspace --all-targets -- -D warnings
 
 ```sh
 cargo run -p oxide-cli -- <file> <script-file>
+cargo run -p oxide-cli -- tree <dir> [depth]
 ```
+
+`tree` lists a folder the way the editor's explorer will: folders first, gitignored entries
+flagged `(ignored)` and not expanded, `.git` and friends hidden.
 
 The edited text is printed to stdout; the file changes only if the script says `save`.
 The script holds one command per line: editing (`type <text>`, `insert <text>`, `newline`, `backspace`,

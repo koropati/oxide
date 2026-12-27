@@ -1,14 +1,18 @@
 //! Headless runner: `oxide-cli <file> <script-file>` opens the file, applies the script,
-//! and prints the edited text to stdout. Drives the editor only through
-//! `oxide_application` use cases, like the UI will.
+//! and prints the edited text to stdout; `oxide-cli tree <dir>` prints the project tree.
+//! Drives the editor only through `oxide_application` use cases, like the UI will.
 
 use std::path::Path;
 use std::process::ExitCode;
 
-use oxide_application::{Command, Document, LineCol, Motion, execute, open, save};
+use oxide_application::{Command, Document, LineCol, Motion, execute, list_dir, open, save};
 use oxide_fs::LocalFs;
 
+const DEFAULT_TREE_DEPTH: usize = 3;
+
 const USAGE: &str = "usage: oxide-cli <file> <script-file>
+       oxide-cli tree <dir> [depth]   print the project tree (default depth 3; a file
+                                      named `tree` can still be edited as ./tree)
 
 Script: one command per line; blank lines and lines starting with '#' are ignored.
   type <text>       type text at every cursor; consecutive typing undoes as one step
@@ -27,11 +31,18 @@ Script: one command per line; blank lines and lines starting with '#' are ignore
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let [file, script] = args.as_slice() else {
-        eprintln!("{USAGE}");
-        return ExitCode::from(2);
+    let result = match args.as_slice() {
+        [cmd, dir] if cmd == "tree" => tree(Path::new(dir), DEFAULT_TREE_DEPTH),
+        [cmd, dir, depth] if cmd == "tree" && depth.parse::<usize>().is_ok_and(|d| d > 0) => {
+            tree(Path::new(dir), depth.parse().unwrap_or(DEFAULT_TREE_DEPTH))
+        }
+        [file, script] => open_run_print(Path::new(file), Path::new(script)),
+        _ => {
+            eprintln!("{USAGE}");
+            return ExitCode::from(2);
+        }
     };
-    match open_run_print(Path::new(file), Path::new(script)) {
+    match result {
         Ok(out) => {
             print!("{out}");
             ExitCode::SUCCESS
@@ -52,6 +63,35 @@ fn open_run_print(file: &Path, script: &Path) -> Result<String, String> {
         save(&LocalFs, file, d).map_err(|e| e.to_string())
     })?;
     Ok(doc.buffer().to_string())
+}
+
+/// Folders expand up to `depth` levels, one `list_dir` per folder like the UI's lazy
+/// tree. Gitignored folders are listed but never expanded (think `target/`).
+fn tree(dir: &Path, depth: usize) -> Result<String, String> {
+    let mut out = String::new();
+    tree_level(dir, depth, 0, &mut out).map_err(|e| e.to_string())?;
+    Ok(out)
+}
+
+fn tree_level(
+    dir: &Path,
+    depth: usize,
+    level: usize,
+    out: &mut String,
+) -> Result<(), oxide_application::FileError> {
+    let indent = "  ".repeat(level);
+    for e in list_dir(&LocalFs, dir)? {
+        let slash = if e.is_dir { "/" } else { "" };
+        let flag = if e.ignored { "  (ignored)" } else { "" };
+        out.push_str(&format!("{indent}{}{slash}{flag}\n", e.name()));
+        if e.is_dir && !e.ignored && level + 1 < depth {
+            // One unreadable folder should not hide the rest of the tree.
+            if let Err(err) = tree_level(&e.path, depth, level + 1, out) {
+                out.push_str(&format!("{indent}  (unreadable: {err})\n"));
+            }
+        }
+    }
+    Ok(())
 }
 
 enum Step {

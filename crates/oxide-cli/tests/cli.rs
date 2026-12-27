@@ -1,7 +1,7 @@
 //! End-to-end: real binary, real files, real exit codes.
 #![allow(clippy::unwrap_used)] // test-only helpers below sit outside #[test] fns
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 fn temp_file(name: &str, contents: impl AsRef<[u8]>) -> PathBuf {
@@ -10,7 +10,7 @@ fn temp_file(name: &str, contents: impl AsRef<[u8]>) -> PathBuf {
     path
 }
 
-fn oxide(args: &[&std::path::Path]) -> Output {
+fn oxide(args: &[&Path]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_oxide-cli"))
         .args(args)
         .output()
@@ -61,6 +61,37 @@ fn bad_script_fails_with_line_number() {
     let out = oxide(&[&input, &script]);
     assert_eq!(out.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&out.stderr).contains("line 2: unknown command `explode`"));
+}
+
+#[test]
+fn tree_lists_lazily_with_gitignore_flags() {
+    let root = std::env::temp_dir().join(format!("oxide-cli-{}-tree", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    for d in [".git", "src/deep/deeper", "target/debug"] {
+        std::fs::create_dir_all(root.join(d)).unwrap();
+    }
+    for (f, body) in [
+        (".gitignore", "target/\n"),
+        ("README.md", ""),
+        ("src/main.rs", ""),
+        ("src/deep/deeper/x.rs", ""),
+    ] {
+        std::fs::write(root.join(f), body).unwrap();
+    }
+
+    let out = oxide(&[Path::new("tree"), &root, Path::new("3")]);
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let expected =
+        "src/\n  deep/\n    deeper/\n  main.rs\ntarget/  (ignored)\n.gitignore\nREADME.md\n";
+    assert_eq!(String::from_utf8(out.stdout).unwrap(), expected);
+
+    let out = oxide(&[Path::new("tree"), &root, Path::new("0")]);
+    assert_eq!(out.status.code(), Some(2)); // depth must be at least 1
+    let _ = std::fs::remove_dir_all(&root);
 }
 
 #[test]

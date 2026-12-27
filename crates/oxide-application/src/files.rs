@@ -1,4 +1,4 @@
-//! Open/save use cases and the filesystem port they need.
+//! Open/save and folder-listing use cases, and the filesystem port they need.
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -11,6 +11,27 @@ pub trait FileSystem {
     fn read(&self, path: &Path) -> io::Result<Vec<u8>>;
     /// Replace the file so readers see either the old or the new contents, never a mix.
     fn write_atomic(&self, path: &Path, contents: &[u8]) -> io::Result<()>;
+    /// Direct children of `dir`, unsorted. Version-control metadata (`.git`, ...)
+    /// is left out; gitignored entries are included and flagged.
+    fn list_dir(&self, dir: &Path) -> io::Result<Vec<DirEntry>>;
+}
+
+/// One child in the project tree. Paths may be non-UTF-8; only display is lossy.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DirEntry {
+    pub path: PathBuf,
+    pub is_dir: bool,
+    /// Matched by `.gitignore` (or `.ignore` / git exclude): shown dimmed, never auto-expanded.
+    pub ignored: bool,
+}
+
+impl DirEntry {
+    pub fn name(&self) -> std::borrow::Cow<'_, str> {
+        self.path
+            .file_name()
+            .unwrap_or(self.path.as_os_str())
+            .to_string_lossy()
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -32,6 +53,19 @@ pub fn open(fs: &impl FileSystem, path: &Path) -> Result<Document, FileError> {
     })
 }
 
+/// One folder level for the project tree (expanded lazily, one call per folder),
+/// sorted like VS Code's explorer: folders first, then case-insensitive by name.
+// LIMIT: plain case-insensitive order, so `file10` sorts before `file2`; add natural
+// (numeric-aware) comparison if users notice.
+pub fn list_dir(fs: &impl FileSystem, dir: &Path) -> Result<Vec<DirEntry>, FileError> {
+    let mut entries = fs.list_dir(dir).map_err(|source| FileError::Io {
+        path: dir.into(),
+        source,
+    })?;
+    entries.sort_by_cached_key(|e| (!e.is_dir, e.name().to_lowercase(), e.name().into_owned()));
+    Ok(entries)
+}
+
 pub fn save(fs: &impl FileSystem, path: &Path, doc: &Document) -> Result<(), FileError> {
     fs.write_atomic(path, &doc.to_bytes())
         .map_err(|source| FileError::Io {
@@ -49,9 +83,13 @@ mod tests {
     use crate::{Command, execute};
 
     #[derive(Default)]
-    struct MemFs(RefCell<HashMap<PathBuf, Vec<u8>>>);
+    struct MemFs(RefCell<HashMap<PathBuf, Vec<u8>>>, Vec<DirEntry>);
 
     impl FileSystem for MemFs {
+        fn list_dir(&self, _dir: &Path) -> io::Result<Vec<DirEntry>> {
+            Ok(self.1.clone())
+        }
+
         fn read(&self, path: &Path) -> io::Result<Vec<u8>> {
             self.0
                 .borrow()
@@ -79,6 +117,31 @@ mod tests {
         save(&fs, path, &doc).unwrap();
 
         assert_eq!(fs.read(path).unwrap(), b"\xEF\xBB\xBFone\r\ntwo\r\n");
+    }
+
+    #[test]
+    fn list_dir_sorts_folders_first_case_insensitive() {
+        let entry = |name: &str, is_dir| DirEntry {
+            path: PathBuf::from("p").join(name),
+            is_dir,
+            ignored: false,
+        };
+        let fs = MemFs(
+            RefCell::default(),
+            vec![
+                entry("b.rs", false),
+                entry("Zeta", true),
+                entry("A.md", false),
+                entry("alpha", true),
+                entry("a.md", false),
+            ],
+        );
+        let names: Vec<_> = list_dir(&fs, Path::new("p"))
+            .unwrap()
+            .iter()
+            .map(|e| e.name().into_owned())
+            .collect();
+        assert_eq!(names, ["alpha", "Zeta", "A.md", "a.md", "b.rs"]);
     }
 
     #[test]

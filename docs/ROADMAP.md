@@ -22,7 +22,8 @@ Legenda: ✅ selesai · ⏳ berikutnya · ☐ belum
 - ✅ Undo grouping: ketikan (`Command::Type`) dan backspace/delete berurutan jadi satu langkah undo sampai cursor bergerak atau ada edit lain; paste (`InsertText`) dan hapus seleksi selalu langkah sendiri
 - ✅ Port `FileSystem` di application + adapter `oxide-fs` (sinkron, dijalankan di luar UI thread; lihat ADR-0002): buka/simpan UTF-8 ± BOM, deteksi line ending + `InsertNewline`, save atomik (temp + fsync + rename, symlink diikuti, permission dipertahankan, file read-only ditolak), CLI `save`
 - ☐ Encoding non-UTF-8 (UTF-16, legacy) via `encoding_rs`: saat ini ditolak dengan error, bukan dirusak
-- ☐ Project tree: scan direktori lazy, `.gitignore` (crate `ignore`), file watcher (`notify`)
+- ✅ Project tree: `list_dir` lazy satu level per folder, urut folder dulu lalu nama (case-insensitive); entri gitignore (`.gitignore`, `.ignore`, `.git/info/exclude`, global excludes via crate `ignore`) tetap tampil dengan tanda `ignored` seperti VS Code; `.git`/`.svn`/`.hg`/`.jj`/`.DS_Store`/`Thumbs.db` disembunyikan (default `files.exclude` VS Code); CLI `tree <dir> [depth]`
+- ☐ File watcher (`notify`): dipindah ke Fase 2, karena konsumen pertamanya adalah panel file tree di UI
 - ☐ Benchmark criterion: edit di file 100 MB, 10k cursor
 
 **Keluar bila**: buka/edit/simpan file 100 MB lewat CLI tanpa memblok; benchmark tercatat.
@@ -31,7 +32,7 @@ Legenda: ✅ selesai · ⏳ berikutnya · ☐ belum
 
 - ☐ Spike framework sesuai ADR-0001: ukur startup dan RAM idle di 3 OS, lalu finalkan ADR
 - ☐ `oxide-ui`: window, editor view tervirtualisasi, cursor & selection, scroll, IME, clipboard
-- ☐ Tab bar, status bar, command palette, file tree panel
+- ☐ Tab bar, status bar, command palette, file tree panel (+ file watcher `notify`, debounce, rename-atomik)
 - ☐ Syntax highlighting `tree-sitter` (incremental parse, grammar di-load lazy)
 - ☐ Loader tema JSON VS Code (JSONC) dan keymap VS Code (`key`/`mac`/`when` subset)
 
