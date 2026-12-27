@@ -96,6 +96,37 @@ pub fn execute(doc: &mut Document, cmd: Command) -> Result<()> {
     }
 }
 
+/// Text for Copy: each selection, or its whole line (with line break) when the
+/// selection is empty, as VS Code does by default. Multiple cursors join with
+/// the document's line ending, except after a part that already ends a line.
+// LIMIT: pasting doesn't spread one clipboard line per cursor, and a copied whole
+// line pastes at the cursor rather than above the line (VS Code does both).
+pub fn copy_text(doc: &Document) -> String {
+    let buffer = doc.buffer();
+    let mut out = String::new();
+    for (i, s) in doc.selections().iter().enumerate() {
+        if i > 0 && !out.ends_with(['\n', '\r']) {
+            out.push_str(doc.line_ending().as_str());
+        }
+        let range = if s.is_empty() {
+            buffer.line_start(s.head)..buffer.next_line_start(s.head)
+        } else {
+            s.range()
+        };
+        out.push_str(&buffer.slice(range).unwrap_or_default());
+    }
+    out
+}
+
+/// Cut: [`copy_text`], then delete what it copied, as one undo step.
+pub fn cut(doc: &mut Document) -> Result<String> {
+    let text = copy_text(doc);
+    delete(doc, None, |b, s| {
+        b.line_start(s.head)..b.next_line_start(s.head)
+    })?;
+    Ok(text)
+}
+
 /// Replace every selection with `text`.
 fn insert(doc: &mut Document, text: &str, group: Option<UndoGroup>) -> Result<()> {
     let edits = doc
@@ -443,6 +474,56 @@ mod tests {
         let mut d = doc_with_cursors("ok\u{1F44D}\u{1F3FD}", &[4]);
         run(&mut d, [Command::DeleteBackward]);
         assert_eq!(d.buffer().to_string(), "ok");
+    }
+
+    #[test]
+    fn copy_selection_or_whole_line() {
+        let mut d = Document::new("one\ntwo\nthree");
+        d.set_selections(Selections::single(Selection::new(4, 7)))
+            .unwrap();
+        assert_eq!(copy_text(&d), "two");
+        run(&mut d, [Command::SetCursor(5)]);
+        assert_eq!(copy_text(&d), "two\n"); // empty selection: the line, with its break
+        run(&mut d, [Command::SetCursor(10)]);
+        assert_eq!(copy_text(&d), "three"); // last line has no break
+    }
+
+    #[test]
+    fn copy_multi_cursor_joins_with_document_line_ending() {
+        let mut d = Document::new("ab\r\ncd\r\n");
+        d.set_selections(
+            Selections::new(vec![Selection::new(0, 1), Selection::new(4, 5)]).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(copy_text(&d), "a\r\nc");
+    }
+
+    #[test]
+    fn cut_lines_and_undo_in_one_step() {
+        let mut d = doc_with_cursors("one\ntwo\nthree\n", &[1, 5]);
+        assert_eq!(cut(&mut d).unwrap(), "one\ntwo\n"); // whole lines: no doubled break
+        assert_eq!(d.buffer().to_string(), "three\n");
+        run(&mut d, [Command::Undo]);
+        assert_eq!(d.buffer().to_string(), "one\ntwo\nthree\n");
+    }
+
+    #[test]
+    fn cut_selection_then_paste_moves_text() {
+        let mut d = Document::new("hello world");
+        d.set_selections(Selections::single(Selection::new(0, 6)))
+            .unwrap();
+        let text = cut(&mut d).unwrap();
+        run(
+            &mut d,
+            [
+                Command::Move {
+                    motion: Motion::DocEnd,
+                    extend: false,
+                },
+                Command::InsertText(format!(" {text}")),
+            ],
+        );
+        assert_eq!(d.buffer().to_string(), "world hello ");
     }
 
     #[test]

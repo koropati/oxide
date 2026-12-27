@@ -34,7 +34,7 @@ Legenda: ✅ selesai · ⏳ berikutnya · ☐ belum
 - ✅ Spike gpui (`oxide-ui`): jalan di 3 OS dan diukur (workflow `ui-metrics`, hasil di ADR-0001). Gerbang belum lulus di Linux laptop hybrid (GPU diskrit dibangunkan, ~2 s / 150 MiB)
 - ✅ Spike pembanding iced + `tiny-skia` (renderer CPU); ADR-0001 **Accepted: iced**, startup 54–63 ms, RAM idle 27 MiB, tanpa driver GPU. Spike gpui dihapus
 - ☐ Renderer wgpu opsional (`ICED_BACKEND=wgpu`) untuk layar 4K/Retina, setelah diukur di perangkat fisik
-- ⏳ `oxide-ui` (iced): ✅ window, editor view tervirtualisasi, cursor & selection, scroll mengikuti cursor; ☐ mouse (klik, drag, Alt+klik), clipboard, IME, buka/simpan di background
+- ⏳ `oxide-ui` (iced): ✅ window, editor view tervirtualisasi, cursor & selection, scroll mengikuti cursor; ✅ clipboard (copy/cut baris penuh tanpa seleksi, paste sebagai satu langkah undo); ☐ mouse (klik, drag, Alt+klik), IME, buka/simpan di background
 - ☐ Tab bar, status bar, command palette, file tree panel (+ file watcher `notify`, debounce, rename-atomik)
 - ☐ Syntax highlighting `tree-sitter` (incremental parse, grammar di-load lazy)
 - ☐ Loader tema JSON VS Code (JSONC) dan keymap VS Code (`key`/`mac`/`when` subset)
