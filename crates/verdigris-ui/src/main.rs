@@ -10,6 +10,7 @@
 //! - `--bench-scroll N` / `--bench-type N`: fullscreen; each frame scrolls one line
 //!   (full repaint) or types one char (small repaint); prints frame times, then exits
 
+mod click_area;
 mod editor;
 mod explorer;
 mod palette;
@@ -280,6 +281,8 @@ struct App {
     // LIMIT: one scroll position shared by all tabs (reset on switch); keep one per tab.
     top: f32,
     height: f32,
+    /// Measured monospace cell width, for mapping clicks to columns.
+    char_width: f32,
     started: Instant,
     config: Config,
     first_frame_seen: bool,
@@ -293,6 +296,9 @@ enum Message {
     /// Escape, seen even when a text input captured it.
     Escape,
     Scrolled(Viewport),
+    /// Left press in the text area (position in its coordinates); see `click_area`.
+    EditorPress(iced::Point, Modifiers),
+    EditorDrag(iced::Point),
     Frame(Instant),
     ShotSaved(String),
     /// No-op whose only effect is a redraw (see `redraw_after`).
@@ -348,6 +354,7 @@ impl App {
             pending_discard: None,
             top: 0.0,
             height: 1200.0,
+            char_width: editor::measure_char_width(),
             started,
             config,
             first_frame_seen: false,
@@ -384,6 +391,28 @@ impl App {
                 self.top = viewport.absolute_offset().y;
                 self.height = viewport.bounds().height;
                 Task::none()
+            }
+            Message::EditorPress(point, modifiers) => {
+                let Some(tab) = self.workspace.active() else {
+                    return Task::none();
+                };
+                let pos = editor::offset_at(tab.doc(), point, self.char_width);
+                // VS Code: Alt+Click adds a cursor (Option on macOS), Shift+Click extends.
+                let cmd = if modifiers.alt() {
+                    Command::AddCursor(pos)
+                } else if modifiers.shift() {
+                    Command::SelectTo(pos)
+                } else {
+                    Command::SetCursor(pos)
+                };
+                self.run(cmd)
+            }
+            Message::EditorDrag(point) => {
+                let Some(tab) = self.workspace.active() else {
+                    return Task::none();
+                };
+                let pos = editor::offset_at(tab.doc(), point, self.char_width);
+                self.run(Command::SelectTo(pos))
             }
             Message::Escape => {
                 if self.palette.take().is_none() {
@@ -1141,7 +1170,14 @@ impl App {
 
     fn editor_area(&self) -> Element<'_, Message> {
         match self.workspace.active() {
-            Some(tab) => editor::view(tab.doc(), self.top, self.height, Message::Scrolled),
+            Some(tab) => editor::view(
+                tab.doc(),
+                self.top,
+                self.height,
+                Message::Scrolled,
+                Message::EditorPress,
+                Message::EditorDrag,
+            ),
             None => {
                 let hint = |label: &'static str, keys: String| {
                     row![

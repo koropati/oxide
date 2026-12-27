@@ -57,6 +57,8 @@ pub enum Command {
     SetCursor(usize),
     /// Add a cursor at a char offset (Alt+Click).
     AddCursor(usize),
+    /// Shift+Click / mouse drag: one selection from the last selection's anchor to `pos`.
+    SelectTo(usize),
     Undo,
     Redo,
 }
@@ -90,6 +92,10 @@ pub fn execute(doc: &mut Document, cmd: Command) -> Result<()> {
             doc.set_selections(Selections::new(lines.collect())?)
         }
         Command::SetCursor(pos) => doc.set_selections(Selections::single(Selection::cursor(pos))),
+        Command::SelectTo(pos) => {
+            let anchor = sels.as_slice().last().map_or(0, |s| s.anchor);
+            doc.set_selections(Selections::single(Selection::new(anchor, pos)))
+        }
         Command::AddCursor(pos) => {
             let mut all = sels.as_slice().to_vec();
             all.push(Selection::cursor(pos));
@@ -528,6 +534,16 @@ mod tests {
             ],
         );
         assert_eq!(d.buffer().to_string(), "world hello ");
+    }
+
+    #[test]
+    fn select_to_extends_from_the_last_anchor() {
+        let mut d = doc_with_cursors("hello world", &[2, 8]);
+        run(&mut d, [Command::SelectTo(10)]);
+        assert_eq!(d.selections().as_slice(), &[Selection::new(8, 10)]);
+        run(&mut d, [Command::SelectTo(1)]); // dragging back past the anchor
+        assert_eq!(d.selections().as_slice(), &[Selection::new(8, 1)]);
+        assert!(execute(&mut d, Command::SelectTo(99)).is_err());
     }
 
     #[test]

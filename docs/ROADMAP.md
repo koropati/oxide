@@ -38,7 +38,8 @@ Legenda: ✅ selesai · ⏳ berikutnya · ☐ belum
 - ✅ Workbench: menu bar (File/Edit/View/Help), explorer (tree lazy, gitignore diredupkan), tab dengan penanda belum-disimpan dan proteksi tutup, toggle sidebar (Ctrl+B) dan panel Output (Ctrl+J), status bar; RAM idle 30 MiB, frame pertama ~75 ms
 - ✅ Tampilan VS Code Dark Modern (warna dari source VS Code, ikon Codicons): title bar dengan menu dan command center, activity bar, Explorer, tab, breadcrumbs, highlight baris aktif, panel, status bar (Ln/Col, indentasi, encoding, EOL, bahasa)
 - ✅ Quick Open (Ctrl+P), Command Palette (Ctrl+Shift+P / F1, `>` di Quick Open), Search di seluruh workspace (Ctrl+Shift+F, di background, hasil bisa diklik)
-- ☐ Mouse di editor (klik, drag, Alt+klik), Save As (dialog file), file watcher (`notify`), Replace di Search
+- ✅ Mouse di editor: klik, drag untuk seleksi, Shift+klik, Alt+klik (multi-cursor); lebar karakter diukur dari font sistem
+- ☐ Double-click pilih kata, Save As (dialog file), file watcher (`notify`), Replace di Search
 - ☐ Syntax highlighting `tree-sitter` (incremental parse, grammar di-load lazy)
 - ☐ Loader tema JSON VS Code (JSONC) dan keymap VS Code (`key`/`mac`/`when` subset)
 

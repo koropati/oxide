@@ -1,0 +1,190 @@
+//! Mouse input for the text area. `mouse_area` can't tell *where* a click
+//! landed, and its `on_move` fires on every hover movement (each message
+//! rebuilds the view). This widget reports a press with its position, then
+//! positions only while the left button stays down (a drag), so hovering
+//! costs nothing.
+
+use iced::advanced::layout::{self, Layout};
+use iced::advanced::widget::{Operation, Tree, tree};
+use iced::advanced::{Clipboard, Shell, Widget, mouse, overlay, renderer};
+use iced::keyboard::{self, Modifiers};
+use iced::{Element, Event, Length, Point, Rectangle, Size, Vector};
+
+pub struct ClickArea<'a, M, Theme, R> {
+    content: Element<'a, M, Theme, R>,
+    on_press: Box<dyn Fn(Point, Modifiers) -> M + 'a>,
+    on_drag: Box<dyn Fn(Point) -> M + 'a>,
+}
+
+#[derive(Default)]
+struct State {
+    dragging: bool,
+    modifiers: Modifiers,
+}
+
+impl<'a, M, Theme, R> ClickArea<'a, M, Theme, R> {
+    pub fn new(
+        content: impl Into<Element<'a, M, Theme, R>>,
+        on_press: impl Fn(Point, Modifiers) -> M + 'a,
+        on_drag: impl Fn(Point) -> M + 'a,
+    ) -> Self {
+        Self {
+            content: content.into(),
+            on_press: Box::new(on_press),
+            on_drag: Box::new(on_drag),
+        }
+    }
+}
+
+impl<M, Theme, R: renderer::Renderer> Widget<M, Theme, R> for ClickArea<'_, M, Theme, R> {
+    fn tag(&self) -> tree::Tag {
+        tree::Tag::of::<State>()
+    }
+
+    fn state(&self) -> tree::State {
+        tree::State::new(State::default())
+    }
+
+    fn children(&self) -> Vec<Tree> {
+        vec![Tree::new(&self.content)]
+    }
+
+    fn diff(&self, tree: &mut Tree) {
+        tree.diff_children(std::slice::from_ref(&self.content));
+    }
+
+    fn size(&self) -> Size<Length> {
+        self.content.as_widget().size()
+    }
+
+    fn layout(&mut self, tree: &mut Tree, renderer: &R, limits: &layout::Limits) -> layout::Node {
+        self.content
+            .as_widget_mut()
+            .layout(&mut tree.children[0], renderer, limits)
+    }
+
+    fn operate(
+        &mut self,
+        tree: &mut Tree,
+        layout: Layout<'_>,
+        renderer: &R,
+        operation: &mut dyn Operation,
+    ) {
+        self.content
+            .as_widget_mut()
+            .operate(&mut tree.children[0], layout, renderer, operation);
+    }
+
+    fn update(
+        &mut self,
+        tree: &mut Tree,
+        event: &Event,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        renderer: &R,
+        clipboard: &mut dyn Clipboard,
+        shell: &mut Shell<'_, M>,
+        viewport: &Rectangle,
+    ) {
+        self.content.as_widget_mut().update(
+            &mut tree.children[0],
+            event,
+            layout,
+            cursor,
+            renderer,
+            clipboard,
+            shell,
+            viewport,
+        );
+        let state: &mut State = tree.state.downcast_mut();
+        let bounds = layout.bounds();
+        match event {
+            Event::Keyboard(keyboard::Event::ModifiersChanged(m)) => state.modifiers = *m,
+            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left))
+                if !shell.is_event_captured() =>
+            {
+                if let Some(p) = cursor.position_in(bounds) {
+                    state.dragging = true;
+                    shell.publish((self.on_press)(p, state.modifiers));
+                    shell.capture_event();
+                }
+            }
+            // While dragging, follow the pointer even outside the area (selecting past the edge).
+            Event::Mouse(mouse::Event::CursorMoved { .. }) if state.dragging => {
+                if let Some(p) = cursor.position() {
+                    shell.publish((self.on_drag)(Point::new(p.x - bounds.x, p.y - bounds.y)));
+                }
+            }
+            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => {
+                state.dragging = false
+            }
+            _ => {}
+        }
+    }
+
+    fn mouse_interaction(
+        &self,
+        tree: &Tree,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+        renderer: &R,
+    ) -> mouse::Interaction {
+        match self.content.as_widget().mouse_interaction(
+            &tree.children[0],
+            layout,
+            cursor,
+            viewport,
+            renderer,
+        ) {
+            mouse::Interaction::None if cursor.is_over(layout.bounds()) => mouse::Interaction::Text,
+            other => other,
+        }
+    }
+
+    fn draw(
+        &self,
+        tree: &Tree,
+        renderer: &mut R,
+        theme: &Theme,
+        style: &renderer::Style,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+    ) {
+        self.content.as_widget().draw(
+            &tree.children[0],
+            renderer,
+            theme,
+            style,
+            layout,
+            cursor,
+            viewport,
+        );
+    }
+
+    fn overlay<'b>(
+        &'b mut self,
+        tree: &'b mut Tree,
+        layout: Layout<'b>,
+        renderer: &R,
+        viewport: &Rectangle,
+        translation: Vector,
+    ) -> Option<overlay::Element<'b, M, Theme, R>> {
+        self.content.as_widget_mut().overlay(
+            &mut tree.children[0],
+            layout,
+            renderer,
+            viewport,
+            translation,
+        )
+    }
+}
+
+impl<'a, M: 'a, Theme: 'a, R: renderer::Renderer + 'a> From<ClickArea<'a, M, Theme, R>>
+    for Element<'a, M, Theme, R>
+{
+    fn from(area: ClickArea<'a, M, Theme, R>) -> Self {
+        Element::new(area)
+    }
+}
