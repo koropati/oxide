@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use iced::widget::{Space, button, column, container, row, scrollable, text};
 use iced::{Element, Length};
-use verdigris_application::{DirEntry, list_dir};
+use verdigris_application::{DirEntry, RepoStatus, list_dir};
 use verdigris_fs::LocalFs;
 
 use crate::theme::{self, glyph, icon};
@@ -74,6 +74,7 @@ impl Explorer {
     pub fn view<'a, M: Clone + 'a>(
         &'a self,
         active: Option<&'a Path>,
+        repo: Option<&RepoStatus>,
         on_dir: impl Fn(PathBuf) -> M + 'a,
         on_file: impl Fn(PathBuf) -> M + 'a,
     ) -> Element<'a, M> {
@@ -105,15 +106,36 @@ impl Explorer {
             } else {
                 Space::new().width(14).into()
             };
-            let color = if entry.ignored {
-                theme::DESCRIPTION_FG
-            } else {
-                theme::FG
+            // Git decoration: the file's own state, or for a folder the first
+            // change found inside it (VS Code colors such folders too).
+            let change = repo.and_then(|r| {
+                if entry.is_dir {
+                    r.changes
+                        .iter()
+                        .find(|c| c.path.starts_with(&entry.path))
+                        .and_then(|c| c.unstaged.or(c.staged))
+                } else {
+                    r.decoration(&entry.path)
+                }
+            });
+            let color = match change {
+                Some(kind) => theme::git_color(kind),
+                None if entry.ignored => theme::DESCRIPTION_FG,
+                None => theme::FG,
+            };
+            let letter: Element<'a, M> = match change.filter(|_| !entry.is_dir) {
+                Some(kind) => text(kind.letter().to_string()).size(12).color(color).into(),
+                None => Space::new().width(0).into(),
             };
             let label = row![
                 Space::new().width(8.0 + depth as f32 * INDENT),
                 twisty,
-                text(entry.name().into_owned()).size(13).color(color)
+                text(entry.name().into_owned())
+                    .size(13)
+                    .color(color)
+                    .width(Length::Fill),
+                letter,
+                Space::new().width(12)
             ]
             .spacing(4)
             .align_y(iced::Alignment::Center);

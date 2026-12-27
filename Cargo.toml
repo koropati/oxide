@@ -12,6 +12,7 @@ rust-version = "1.88"
 verdigris-application = { path = "crates/verdigris-application" }
 verdigris-domain = { path = "crates/verdigris-domain" }
 verdigris-fs = { path = "crates/verdigris-fs" }
+verdigris-git = { path = "crates/verdigris-git" }
 verdigris-syntax = { path = "crates/verdigris-syntax" }
 # cr_lines only: LSP counts exactly \n, \r\n, \r as line breaks (not FF/VT/NEL/U+2028).
 # Disabling defaults also drops simd, so it is re-enabled explicitly.

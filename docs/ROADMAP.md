@@ -43,6 +43,8 @@ Legenda: ✅ selesai · ⏳ berikutnya · ☐ belum
 - ☐ File watcher (`notify`), dialog file native
 - ✅ Syntax highlighting tree-sitter (Rust, TOML, JSON, Python, JS/JSX, TS/TSX, Bash) dengan warna token VS Code, per jendela layar ([ADR-0004](adr/0004-syntax-highlighting.md)); ketik 6,4 ms/frame
 - ✅ Regresi scroll diperbaiki: 89,5 → 20,8 ms/frame di 1080p (editor lama 18,3 ms). Penyebab: dua lapisan latar penuh di bawah teks yang di-scroll; renderer CPU mengisinya ulang tiap frame. Latar editor kini jadi warna dasar jendela (tema)
+- ✅ Integrasi git lewat CLI `git` ([ADR-0005](adr/0005-git-cli.md)): warna dan huruf status di Explorer (folder ikut berwarna), branch di status bar, view Source Control (Ctrl+Shift+G: stage/unstage per file atau semua, commit), Timeline riwayat file aktif di bawah Explorer
+- ☐ Git lanjutan: diff view, gutter baris berubah, ganti branch, push/pull, discard, file watcher untuk refresh otomatis
 - ☐ Parsing inkremental tree-sitter, Markdown, injection
 - ☐ Loader tema JSON VS Code (JSONC) dan keymap VS Code (`key`/`mac`/`when` subset)
 

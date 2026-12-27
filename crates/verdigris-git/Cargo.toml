@@ -1,0 +1,13 @@
+[package]
+name = "verdigris-git"
+description = "Git adapter for Verdigris: runs the git CLI, like VS Code (ADR-0005)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+verdigris-application.workspace = true
+
+[lints]
+workspace = true

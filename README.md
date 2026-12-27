@@ -28,7 +28,9 @@ Clean Architecture, enforced by the crate graph:
 | `verdigris-application` | Use cases: `Command` + `execute()`, `open`/`save`, `FileSystem` port | `verdigris-domain`, `thiserror` |
 | `verdigris-fs` | Infrastructure: local disk adapter with atomic saves and gitignore-aware listing | `verdigris-application`, `ignore` |
 | `verdigris-cli` | Presentation: headless runner | `verdigris-application`, `verdigris-fs` |
-| `verdigris-ui` | Presentation: desktop editor (iced, CPU renderer) | `verdigris-application`, `verdigris-fs`, `iced` |
+| `verdigris-syntax` | Infrastructure: syntax highlighting adapter | `verdigris-application`, `tree-sitter` |
+| `verdigris-git` | Infrastructure: version control adapter that runs the system `git` | `verdigris-application` |
+| `verdigris-ui` | Presentation: desktop editor (iced, CPU renderer) | `verdigris-application`, `verdigris-fs`, `verdigris-syntax`, `verdigris-git`, `iced` |
 
 Infrastructure adapters (filesystem, LSP, DAP, extensions, AI providers) implement
 ports defined in the application layer. Decisions are recorded in [docs/adr](docs/adr).
