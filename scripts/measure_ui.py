@@ -1,6 +1,9 @@
 """Measure the Oxide editor: time to first frame, idle memory, idle CPU.
 
-Usage: python scripts/measure_ui.py <oxide-binary> [file] [--idle SECONDS] [--runs N]
+Usage: python scripts/measure_ui.py <binary> [file] [--idle SECONDS] [--runs N] [--bench FRAMES]
+
+With --bench, also runs the binary's `--bench-scroll` / `--bench-type` loops (one
+line scrolled or one char typed per frame, fullscreen) and reports frame times.
 Needs `psutil`. Works on Linux, macOS and Windows.
 
 RSS counts shared libraries (GPU drivers can be ~100 MiB of it); USS is memory
@@ -59,6 +62,7 @@ def main():
     ap.add_argument("file", nargs="?")
     ap.add_argument("--idle", type=float, default=30)
     ap.add_argument("--runs", type=int, default=3)
+    ap.add_argument("--bench", type=int, default=0)
     a = ap.parse_args()
     print("| run | first frame (ms) | RSS (MiB) | USS (MiB) | idle CPU (%) |")
     print("|---|---|---|---|---|")
@@ -71,6 +75,19 @@ def main():
         else:
             uss = "n/a" if r["uss_mib"] is None else f"{r['uss_mib']:.0f}"
             print(f"| {run} | {r['first_frame_ms']} | {r['rss_mib']:.0f} | {uss} | {r['idle_cpu_pct']:.2f} |", flush=True)
+    if a.bench:
+        print()
+        print("| loop | frames | avg (ms) | p95 (ms) | max (ms) |")
+        print("|---|---|---|---|---|")
+        for mode in ("scroll", "type"):
+            args = [a.binary, f"--bench-{mode}", str(a.bench)] + ([a.file] if a.file else [])
+            try:
+                out = subprocess.run(args, capture_output=True, text=True, timeout=120).stdout.split()
+                # "frames N avg-ms X p95-ms Y max-ms Z"
+                print(f"| {mode} | {out[1]} | {out[3]} | {out[5]} | {out[7]} |", flush=True)
+            except (subprocess.TimeoutExpired, IndexError):
+                ok = False
+                print(f"| {mode} | no result (no frame callbacks or crash) | | | |", flush=True)
     raise SystemExit(0 if ok else 1)
 
 

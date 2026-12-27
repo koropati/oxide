@@ -1,11 +1,9 @@
 [package]
 name = "oxide-ui"
-description = "Oxide desktop editor (gpui). Fase 2 spike, see ADR-0001."
+description = "Oxide desktop editor (iced, CPU renderer by default; ADR-0001)."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-# No rust-version: gpui tracks the latest stable Rust and declares no MSRV.
-# The core crates keep MSRV 1.88; CI checks it with this crate excluded.
 publish = false
 
 [[bin]]
@@ -13,8 +11,7 @@ name = "oxide"
 path = "src/main.rs"
 
 [dependencies]
-gpui.workspace = true
-gpui_platform.workspace = true
+iced.workspace = true
 oxide-application.workspace = true
 oxide-fs.workspace = true
 

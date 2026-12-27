@@ -8,16 +8,13 @@ on:
       tag:
         description: Existing release tag to build and attach binaries to (e.g. v0.1.0)
         required: true
-  # Exercise build + package (no upload) whenever this workflow changes.
-  pull_request:
-    paths: [.github/workflows/release.yml]
 
 permissions:
   contents: write
 
 env:
   CARGO_TERM_COLOR: always
-  TAG: ${{ github.event.release.tag_name || inputs.tag || 'pr-check' }}
+  TAG: ${{ github.event.release.tag_name || inputs.tag }}
 
 jobs:
   build:
@@ -45,6 +42,12 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: ${{ matrix.target }}
+
+      # Releases are the only place the three OSes get tested (CI is manual), so
+      # a failing core test stops the upload. UI crates are not part of the CLI.
+      - name: Test core crates
+        if: ${{ !matrix.cross }}
+        run: cargo test --locked -p oxide-domain -p oxide-application -p oxide-fs -p oxide-cli
 
       - name: Build
         shell: bash
@@ -86,7 +89,6 @@ jobs:
           echo "ARCHIVE=$archive" >> "$GITHUB_ENV"
 
       - name: Upload to release
-        if: github.event_name != 'pull_request'
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
