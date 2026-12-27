@@ -8,7 +8,7 @@ mod edit;
 mod selection;
 
 pub use buffer::Buffer;
-pub use document::Document;
+pub use document::{Document, LineEnding};
 pub use edit::{Edit, Transaction};
 pub use selection::{Selection, Selections};
 
@@ -22,6 +22,8 @@ pub enum DomainError {
     OverlappingEdits(usize),
     #[error("selection set must not be empty")]
     EmptySelections,
+    #[error("not valid UTF-8 (invalid byte at {valid_up_to})")]
+    NotUtf8 { valid_up_to: usize },
 }
 
 pub type Result<T> = std::result::Result<T, DomainError>;

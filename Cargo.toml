@@ -11,6 +11,7 @@ rust-version = "1.88"
 [workspace.dependencies]
 oxide-application = { path = "crates/oxide-application" }
 oxide-domain = { path = "crates/oxide-domain" }
+oxide-fs = { path = "crates/oxide-fs" }
 ropey = "1.6.1"
 thiserror = "2.0.24"
 
