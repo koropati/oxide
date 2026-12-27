@@ -23,6 +23,7 @@ jobs:
       matrix:
         os: [ubuntu-latest, windows-latest, macos-latest]
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
@@ -42,11 +43,12 @@ jobs:
         shell: bash
         run: for i in $(seq 0 9999); do echo "    let value_$i = compute(\"héllo\", $i); // line $i"; done > sample.rs
       - name: Measure
+        timeout-minutes: 6 # 3 runs x ~30 s; anything longer is a hang
         shell: bash
         run: |
           bin=target/release/oxide
           [[ "$RUNNER_OS" == Windows ]] && bin=target/release/oxide.exe
-          run=(python scripts/measure_ui.py "$bin" sample.rs --idle 15 --runs 3)
+          run=(python -u scripts/measure_ui.py "$bin" sample.rs --idle 15 --runs 3)
           # Force X11 under Xvfb; there is no Wayland compositor on the runner.
           [[ "$RUNNER_OS" == Linux ]] && run=(env -u WAYLAND_DISPLAY xvfb-run -a -s "-screen 0 1280x800x24" "${run[@]}")
           { echo "### ${{ matrix.os }}"; "${run[@]}"; } | tee -a "$GITHUB_STEP_SUMMARY"

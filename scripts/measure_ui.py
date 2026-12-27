@@ -4,11 +4,14 @@ Usage: python scripts/measure_ui.py <oxide-binary> [file] [--idle SECONDS] [--ru
 Needs `psutil`. Works on Linux, macOS and Windows.
 
 RSS counts shared libraries (GPU drivers can be ~100 MiB of it); USS is memory
-unique to the process, i.e. what closing it would actually free.
+unique to the process, i.e. what closing it would actually free. USS is skipped
+on macOS: it needs task_for_pid, which can block on a Developer Tools
+authorization prompt when not root.
 """
 import argparse
 import queue
 import subprocess
+import sys
 import threading
 import time
 
@@ -37,11 +40,12 @@ def measure(binary, file, idle):
         p = psutil.Process(proc.pid)
         p.cpu_percent(None)
         cpu = p.cpu_percent(interval=10)
-        mem = p.memory_full_info()
+        rss = p.memory_info().rss
+        uss = None if sys.platform == "darwin" else p.memory_full_info().uss / MIB
         return {
             "first_frame_ms": int(line.split()[1]),
-            "rss_mib": mem.rss / MIB,
-            "uss_mib": mem.uss / MIB,
+            "rss_mib": rss / MIB,
+            "uss_mib": uss,
             "idle_cpu_pct": cpu,
         }
     finally:
@@ -65,7 +69,8 @@ def main():
             ok = False
             print(f"| {run} | {r['error']} | | | |")
         else:
-            print(f"| {run} | {r['first_frame_ms']} | {r['rss_mib']:.0f} | {r['uss_mib']:.0f} | {r['idle_cpu_pct']:.2f} |")
+            uss = "n/a" if r["uss_mib"] is None else f"{r['uss_mib']:.0f}"
+            print(f"| {run} | {r['first_frame_ms']} | {r['rss_mib']:.0f} | {uss} | {r['idle_cpu_pct']:.2f} |", flush=True)
     raise SystemExit(0 if ok else 1)
 
 
