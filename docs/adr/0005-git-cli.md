@@ -41,11 +41,27 @@ Workbench gaya VS Code butuh status git (warna dan huruf di Explorer, nama branc
 
 Scroll naik sekitar 1 ms (~5%). Penyebabnya panel Timeline (50 entri) yang ikut digambar ulang di sidebar, karena renderer CPU menggambar ulang seluruh jendela setiap frame.
 
+## Tambahan: quick diff dan diff view (2026-12-28)
+
+- `VersionControl::original(file, Revision)` membaca isi file dari index atau HEAD lewat `git cat-file blob <rev>:./<nama>`. Ini blob mentah, tanpa textconv dan filter.
+- Diff baris (Myers) ada di `verdigris-application` (`line_diff`), tanpa crate baru:
+  - Prefix dan suffix yang sama dibuang dulu, karena edit biasanya lokal.
+  - Di atas 1000 baris berbeda, bagian tengah dianggap satu perubahan supaya memori tetap O(D²).
+- Marker gutter membandingkan buffer dengan versi **index**, sama seperti VS Code. Hasilnya di-cache per (versi dokumen, generasi status git). Isi index dimuat ulang di background setelah setiap status git.
+- Diff view: perubahan yang belum di-stage membandingkan index dengan buffer yang terbuka (atau file di disk). Perubahan staged membandingkan HEAD dengan index. Tampilannya inline dengan 3 baris konteks dan maksimal 3000 baris.
+
+| Ketik per frame (interleaved, layar terkunci) | Sebelum | Sesudah |
+|---|---|---|
+| main.rs, 2.493 baris | 2,1 ms | 2,6 ms |
+| 9.972 baris | 2,0 ms | 2,8 ms |
+
+Scroll, frame pertama, dan RAM tidak berubah. Dokumen di atas 4 juta karakter tidak mendapat marker, karena diff menyalin seluruh teks setiap edit.
+
 ## Konsekuensi
 
 - Butuh git ≥ 2.23 (`git restore`). Untuk git yang lebih lama, operasi gagal dengan pesan dari git di panel Output.
 - Belum ada file watcher. Perubahan dari luar Verdigris baru terlihat setelah refresh berikutnya: simpan file, buka Source Control, atau tombol refresh.
-- Belum ada diff view, branch switch, push/pull, stash, atau discard changes.
+- Belum ada diff side-by-side, warna sintaks di diff, revert per hunk, branch switch, push/pull, stash, atau discard changes.
 - Root yang dibuka lewat symlink bisa tidak cocok dengan toplevel git yang sudah di-resolve. Kalau ini terjadi, canonicalize kedua sisi.
 - Setiap `status` memanggil satu proses git (~2,5 ms untuk repo ini, 55 file, di background). Untuk repo besar ada beberapa upgrade yang bisa dipertimbangkan: `core.fsmonitor`, `--untracked-files=normal`, atau debounce.
 

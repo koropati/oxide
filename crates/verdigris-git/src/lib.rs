@@ -5,7 +5,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use verdigris_application::{ChangeKind, Commit, FileChange, RepoStatus, VersionControl};
+use verdigris_application::{ChangeKind, Commit, FileChange, RepoStatus, Revision, VersionControl};
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct GitCli;
@@ -201,6 +201,28 @@ impl VersionControl for GitCli {
             .to_string())
     }
 
+    // LIMIT: the raw blob, without clean/smudge filters (an LFS file shows its pointer).
+    fn original(&self, file: &Path, revision: Revision) -> io::Result<Option<String>> {
+        let (Some(dir), Some(name)) = (file.parent(), file.file_name()) else {
+            return Ok(None);
+        };
+        // `:./name` is the index entry relative to the working directory.
+        let rev = match revision {
+            Revision::Index => "",
+            Revision::Head => "HEAD",
+        };
+        let mut cmd = git(dir);
+        cmd.args(["cat-file", "blob"])
+            .arg(format!("{rev}:./{}", name.to_string_lossy()));
+        let out = cmd.output()?;
+        // Untracked, outside a repository, or not UTF-8 text: nothing to compare.
+        Ok(out
+            .status
+            .success()
+            .then(|| String::from_utf8(out.stdout).ok())
+            .flatten())
+    }
+
     fn history(&self, dir: &Path, file: &Path, limit: usize) -> io::Result<Vec<Commit>> {
         let mut cmd = git(dir);
         cmd.args([
@@ -326,6 +348,26 @@ u UU N... 100644 100644 100644 100644 a b c both.txt\0\
         let s = vcs.status(&dir).unwrap().unwrap();
         assert_eq!(s.decoration(&top.join("a.txt")), Some(ChangeKind::Modified));
         assert_eq!(s.staged().count(), 0);
+        // The staged copy, not the working tree.
+        assert_eq!(
+            vcs.original(&file, Revision::Index).unwrap().as_deref(),
+            Some("one\n")
+        );
+        std::fs::write(&file, "three\n").unwrap();
+        vcs.stage(&dir, std::slice::from_ref(&file)).unwrap();
+        assert_eq!(
+            vcs.original(&file, Revision::Index).unwrap().as_deref(),
+            Some("three\n")
+        );
+        assert_eq!(
+            vcs.original(&file, Revision::Head).unwrap().as_deref(),
+            Some("one\n")
+        );
+        std::fs::write(dir.join("new.txt"), "x").unwrap();
+        assert_eq!(
+            vcs.original(&dir.join("new.txt"), Revision::Index).unwrap(),
+            None
+        );
 
         let log = vcs.history(&dir, &file, 10).unwrap();
         assert_eq!(log.len(), 1);

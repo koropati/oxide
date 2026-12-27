@@ -74,6 +74,8 @@ pub mod glyph {
     pub const REMOVE: char = '\u{eb3b}';
     pub const CHECK: char = '\u{eab2}';
     pub const REFRESH: char = '\u{eb37}';
+    pub const DIFF: char = '\u{eae1}';
+    pub const GO_TO_FILE: char = '\u{ea94}';
 }
 
 pub fn icon<'a>(glyph: char, size: impl Into<iced::Pixels>) -> text::Text<'a> {
@@ -135,6 +137,20 @@ pub fn token_color(kind: verdigris_application::TokenKind) -> Color {
 }
 
 /// gitDecoration.*ResourceForeground defaults from VS Code's git extension.
+/// diffEditor.insertedLineBackground / removedLineBackground (VS Code defaults).
+pub const DIFF_INSERTED: Color = Color::from_rgba8(155, 185, 85, 0.2);
+pub const DIFF_REMOVED: Color = Color::from_rgba8(255, 0, 0, 0.2);
+
+/// editorGutter.{added,modified,deleted}Background (Dark Modern).
+pub fn gutter_color(kind: verdigris_application::LineChangeKind) -> Color {
+    use verdigris_application::LineChangeKind as K;
+    match kind {
+        K::Added => rgb(0x2ea043),
+        K::Modified => rgb(0x0078d4),
+        K::Deleted => rgb(0xf85149),
+    }
+}
+
 pub fn git_color(kind: verdigris_application::ChangeKind) -> Color {
     use verdigris_application::ChangeKind as K;
     match kind {

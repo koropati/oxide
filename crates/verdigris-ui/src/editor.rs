@@ -8,7 +8,9 @@ use iced::widget::{
     Space, column, container, keyed_column, rich_text, row, scrollable, span, text,
 };
 use iced::{Border, Element, Font, Length, Point, Size};
-use verdigris_application::{Command, Document, Highlighted, LineCol, Motion, TokenKind};
+use verdigris_application::{
+    Command, Document, Highlighted, LineChange, LineChangeKind, LineCol, Motion, TokenKind,
+};
 
 use crate::click_area::ClickArea;
 use crate::theme::{self, filled};
@@ -101,6 +103,23 @@ pub fn measure_char_width() -> f32 {
     (paragraph.min_bounds().width / 10.0).max(1.0)
 }
 
+/// The quick diff marker on `line`. A deletion past the last line shows on it.
+fn change_at(changes: &[LineChange], line: usize, lines: usize) -> Option<LineChangeKind> {
+    let last = lines.saturating_sub(1);
+    let span = |c: &LineChange| match c.kind {
+        LineChangeKind::Deleted => {
+            let s = c.lines.start.min(last);
+            s..s + 1
+        }
+        _ => c.lines.clone(),
+    };
+    let i = changes.partition_point(|c| span(c).end <= line);
+    changes
+        .get(i)
+        .filter(|c| span(c).contains(&line))
+        .map(|c| c.kind)
+}
+
 /// Columns of the line-number gutter (number plus padding), as drawn by `view`.
 fn gutter_cols(lines: usize) -> usize {
     lines.to_string().len().max(3) + 4
@@ -162,6 +181,9 @@ pub fn view<'a, M: Clone + 'a>(
     doc: &'a Document,
     // Only read while the widgets are built, so it needn't outlive them.
     spans: Option<&Highlighted>,
+    // Quick diff against the staged copy, sorted by line.
+    changes: &[LineChange],
+    char_width: f32,
     top: f32,
     height: f32,
     events: Events<M>,
@@ -187,11 +209,33 @@ pub fn view<'a, M: Clone + 'a>(
         // widget state (shaped text), so only newly visible lines get shaped.
         keyed_column((first..last).map(|line| {
             let current = cursor_lines.contains(&line);
-            let number = mono(format!("{:>gutter$}    ", line + 1)).color(if current {
+            let color = if current {
                 theme::LINE_NUMBER_ACTIVE
             } else {
                 theme::LINE_NUMBER
-            });
+            };
+            let number: Element<'a, M> = match change_at(changes, line, lines) {
+                None => mono(format!("{:>gutter$}    ", line + 1))
+                    .color(color)
+                    .into(),
+                // The bar sits in the padding, so the gutter keeps its width.
+                Some(kind) => {
+                    let deleted = kind == LineChangeKind::Deleted;
+                    let bar = container(
+                        Space::new()
+                            .width(if deleted { 6 } else { 3 })
+                            .height(if deleted { 4.0 } else { LINE_HEIGHT }),
+                    )
+                    .style(move |_| filled(theme::gutter_color(kind)));
+                    // Fixed width, not a `stack` over spaces: stack layers lose
+                    // their content inside the scrolled view on the CPU renderer.
+                    row![
+                        mono(format!("{:>gutter$} ", line + 1)).color(color),
+                        container(bar).padding([0, 3]).width(3.0 * char_width),
+                    ]
+                    .into()
+                }
+            };
             let element: Element<'a, M> = container(row![
                 number,
                 render_line(doc, line, spans.map_or(&[], |h| h.line(line)))
@@ -313,6 +357,35 @@ fn paragraph<'a, M: 'a>(spans: Vec<text::Span<'a, (), Font>>) -> Element<'a, M> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gutter_marker_lookup() {
+        use LineChangeKind::*;
+        let c = |kind, lines| LineChange { kind, lines };
+        let changes = [
+            c(Added, 0..2),
+            c(Deleted, 4..4),
+            c(Modified, 6..7),
+            c(Deleted, 9..9),
+        ];
+        let at = |line| change_at(&changes, line, 9);
+        let got: Vec<_> = (0..9).map(at).collect();
+        assert_eq!(
+            got,
+            [
+                Some(Added),
+                Some(Added),
+                None,
+                None,
+                Some(Deleted),
+                None,
+                Some(Modified),
+                None,
+                Some(Deleted)
+            ]
+        ); // the deletion at the end shows on the last line
+        assert_eq!(change_at(&[], 0, 1), None);
+    }
 
     #[test]
     fn typing_and_shortcuts() {
