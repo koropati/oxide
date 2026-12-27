@@ -831,8 +831,10 @@ impl App {
         if self.panel {
             body = body.push(self.panel_view());
         }
-        let base =
-            container(body.push(self.status_bar())).style(|_| theme::filled(theme::EDITOR_BG));
+        // No background fill: the window's clear color is already the editor
+        // background (see `theme::palette`), and on the CPU renderer every
+        // stacked full-size fill is repainted under scrolled text each frame.
+        let base = container(body.push(self.status_bar()));
 
         if let Some(palette) = &self.palette {
             let items = palette.items(self.explorer.root(), &palette_commands());
@@ -1483,7 +1485,7 @@ fn main() -> iced::Result {
     })
     .font(CODICON_TTF)
     .subscription(App::subscription)
-    .theme(Theme::Dark)
+    .theme(Theme::custom("Verdigris Dark Modern", theme::palette()))
     .window(window)
     .run()
 }
