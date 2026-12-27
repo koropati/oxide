@@ -11,7 +11,9 @@ use oxide_fs::LocalFs;
 const USAGE: &str = "usage: oxide-cli <file> <script-file>
 
 Script: one command per line; blank lines and lines starting with '#' are ignored.
-  insert <text>     type text at every cursor (escapes: \\n \\r \\t \\\\)
+  type <text>       type text at every cursor; consecutive typing undoes as one step
+  insert <text>     paste text at every cursor; its own undo step
+                    (both accept escapes: \\n \\r \\t \\\\)
   newline           insert the file's own line ending (Enter)
   backspace | delete | backspace-word | delete-word
   left | right | up | down | word-left | word-right | home | end | doc-start | doc-end
@@ -92,6 +94,7 @@ fn parse(line: &str, doc: &Document) -> Result<Step, String> {
     Ok(Step::Edit(match name {
         "save" => return Ok(Step::Save),
         "newline" => Command::InsertNewline,
+        "type" => Command::Type(unescape(arg)?),
         "insert" => Command::InsertText(unescape(arg)?),
         "backspace" => Command::DeleteBackward,
         "delete" => Command::DeleteForward,

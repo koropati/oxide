@@ -18,8 +18,8 @@ Legenda: ✅ selesai · ⏳ berikutnya · ☐ belum
 
 - ✅ (dimajukan ke Fase 0) rope buffer, undo/redo, multi-cursor
 - ✅ Navigasi baris/kolom (up/down dengan kolom "sticky" per cursor), word movement & hapus per kata, smart Home/End, select all/line, CLI `goto <line>:<col>`. Line break = `\n`/`\r\n`/`\r` persis LSP (ropey `cr_lines`, tanpa `unicode_lines`)
-- ☐ Grapheme cluster (`unicode-segmentation`) menggantikan langkah per-char
-- ☐ Undo grouping (ketikan berurutan dalam satu revisi)
+- ✅ Grapheme cluster (`unicode-segmentation`, ADR-0003) menggantikan langkah per-char: emoji, bendera, tanda diakritik, dan `\r\n` bergerak/terhapus sebagai satu unit; batas kata mengikuti `wordSeparators` VS Code
+- ✅ Undo grouping: ketikan (`Command::Type`) dan backspace/delete berurutan jadi satu langkah undo sampai cursor bergerak atau ada edit lain; paste (`InsertText`) dan hapus seleksi selalu langkah sendiri
 - ✅ Port `FileSystem` di application + adapter `oxide-fs` (sinkron, dijalankan di luar UI thread; lihat ADR-0002): buka/simpan UTF-8 ± BOM, deteksi line ending + `InsertNewline`, save atomik (temp + fsync + rename, symlink diikuti, permission dipertahankan, file read-only ditolak), CLI `save`
 - ☐ Encoding non-UTF-8 (UTF-16, legacy) via `encoding_rs`: saat ini ditolak dengan error, bukan dirusak
 - ☐ Project tree: scan direktori lazy, `.gitignore` (crate `ignore`), file watcher (`notify`)

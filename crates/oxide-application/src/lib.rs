@@ -6,7 +6,7 @@ mod files;
 use std::ops::Range;
 
 pub use files::{FileError, FileSystem, open, save};
-use oxide_domain::{Buffer, Edit, Result, Transaction};
+use oxide_domain::{Buffer, Edit, Result, Transaction, UndoGroup};
 pub use oxide_domain::{Document, DomainError, LineCol, LineEnding, Selection, Selections};
 
 /// Where a cursor goes; see [`Command::Move`].
@@ -27,7 +27,9 @@ pub enum Motion {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
-    /// Replace every selection with the text (typing / paste).
+    /// Keyboard/IME input at every cursor. Consecutive typing undoes as one step.
+    Type(String),
+    /// Paste or programmatic insert at every cursor; always its own undo step.
     InsertText(String),
     /// Enter: inserts the document's line ending.
     InsertNewline,
@@ -58,20 +60,19 @@ pub enum Command {
 pub fn execute(doc: &mut Document, cmd: Command) -> Result<()> {
     let sels = doc.selections().clone();
     match cmd {
-        Command::InsertText(text) => {
-            let edits = sels
-                .iter()
-                .map(|s| Edit::replace(s.range(), text.as_str()))
-                .collect();
-            doc.apply(Transaction::new(edits)?)
-        }
+        Command::Type(text) => insert(doc, &text, Some(UndoGroup::Typing)),
+        Command::InsertText(text) => insert(doc, &text, None),
         Command::InsertNewline => {
             execute(doc, Command::InsertText(doc.line_ending().as_str().into()))
         }
-        Command::DeleteBackward => delete(doc, |b, s| b.prev_boundary(s.head)..s.head),
-        Command::DeleteForward => delete(doc, |b, s| s.head..b.next_boundary(s.head)),
-        Command::DeleteWordBackward => delete(doc, |b, s| b.prev_word_start(s.head)..s.head),
-        Command::DeleteWordForward => delete(doc, |b, s| s.head..b.next_word_end(s.head)),
+        Command::DeleteBackward => delete(doc, Some(UndoGroup::Deleting), |b, s| {
+            b.prev_boundary(s.head)..s.head
+        }),
+        Command::DeleteForward => delete(doc, Some(UndoGroup::Deleting), |b, s| {
+            s.head..b.next_boundary(s.head)
+        }),
+        Command::DeleteWordBackward => delete(doc, None, |b, s| b.prev_word_start(s.head)..s.head),
+        Command::DeleteWordForward => delete(doc, None, |b, s| s.head..b.next_word_end(s.head)),
         Command::Move { motion, extend } => move_cursors(doc, motion, extend),
         Command::SelectAll => doc.set_selections(Selections::single(Selection::new(
             0,
@@ -95,11 +96,24 @@ pub fn execute(doc: &mut Document, cmd: Command) -> Result<()> {
     }
 }
 
-/// Non-empty selections delete themselves; cursors delete the range `at_cursor` gives.
+/// Replace every selection with `text`.
+fn insert(doc: &mut Document, text: &str, group: Option<UndoGroup>) -> Result<()> {
+    let edits = doc
+        .selections()
+        .iter()
+        .map(|s| Edit::replace(s.range(), text))
+        .collect();
+    commit(doc, Transaction::new(edits)?, group)
+}
+
+/// Non-empty selections delete themselves (own undo step); cursors delete the
+/// range `at_cursor` gives (grouped with `group`).
 fn delete(
     doc: &mut Document,
+    group: Option<UndoGroup>,
     at_cursor: impl Fn(&Buffer, &Selection) -> Range<usize>,
 ) -> Result<()> {
+    let group = group.filter(|_| doc.selections().iter().all(Selection::is_empty));
     let mut ranges: Vec<Range<usize>> = Vec::new();
     for s in doc.selections().iter() {
         let r = if s.is_empty() {
@@ -113,9 +127,18 @@ fn delete(
             _ => ranges.push(r),
         }
     }
-    doc.apply(Transaction::new(
-        ranges.into_iter().map(Edit::delete).collect(),
-    )?)
+    commit(
+        doc,
+        Transaction::new(ranges.into_iter().map(Edit::delete).collect())?,
+        group,
+    )
+}
+
+fn commit(doc: &mut Document, tx: Transaction, group: Option<UndoGroup>) -> Result<()> {
+    match group {
+        Some(g) => doc.apply_grouped(tx, g),
+        None => doc.apply(tx),
+    }
 }
 
 fn move_cursors(doc: &mut Document, motion: Motion, extend: bool) -> Result<()> {
@@ -349,6 +372,77 @@ mod tests {
             [Command::SelectAll, Command::InsertText("x".into())],
         );
         assert_eq!(d.buffer().to_string(), "x");
+    }
+
+    #[test]
+    fn typing_and_backspacing_undo_in_runs() {
+        let mut d = Document::new("");
+        let ty = |t: &str| Command::Type(t.into());
+        run(
+            &mut d,
+            [
+                ty("h"),
+                ty("i"),
+                ty(" "),
+                ty("x"),
+                Command::DeleteBackward,
+                Command::DeleteBackward,
+            ],
+        );
+        assert_eq!(d.buffer().to_string(), "hi");
+        run(&mut d, [Command::Undo]); // both backspaces
+        assert_eq!(d.buffer().to_string(), "hi x");
+        run(&mut d, [Command::Undo]); // the whole typing run
+        assert_eq!(d.buffer().to_string(), "");
+
+        // Paste is its own step; a cursor move splits typing runs.
+        let mut d = Document::new("");
+        run(
+            &mut d,
+            [
+                ty("a"),
+                Command::InsertText("PASTE".into()),
+                ty("b"),
+                mv(Motion::Left),
+                ty("c"),
+            ],
+        );
+        assert_eq!(d.buffer().to_string(), "aPASTEcb");
+        let undo_steps: Vec<String> = (0..4)
+            .map(|_| {
+                run(&mut d, [Command::Undo]);
+                d.buffer().to_string()
+            })
+            .collect();
+        assert_eq!(undo_steps, ["aPASTEb", "aPASTE", "a", ""]);
+    }
+
+    #[test]
+    fn deleting_a_selection_is_its_own_step() {
+        let mut d = doc_with_cursors("abcd", &[4]);
+        run(
+            &mut d,
+            [
+                Command::DeleteBackward,
+                Command::Move {
+                    motion: Motion::Left,
+                    extend: true,
+                },
+            ],
+        );
+        run(&mut d, [Command::DeleteBackward, Command::DeleteBackward]);
+        assert_eq!(d.buffer().to_string(), "a");
+        run(&mut d, [Command::Undo]);
+        assert_eq!(d.buffer().to_string(), "ab"); // only the cursor backspace after the selection delete
+        run(&mut d, [Command::Undo]);
+        assert_eq!(d.buffer().to_string(), "abc");
+    }
+
+    #[test]
+    fn backspace_removes_whole_emoji() {
+        let mut d = doc_with_cursors("ok\u{1F44D}\u{1F3FD}", &[4]);
+        run(&mut d, [Command::DeleteBackward]);
+        assert_eq!(d.buffer().to_string(), "ok");
     }
 
     #[test]
