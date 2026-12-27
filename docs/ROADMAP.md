@@ -17,7 +17,7 @@ Legenda: ✅ selesai · ⏳ berikutnya · ☐ belum
 ## Fase 1 — Core text engine & file I/O
 
 - ✅ (dimajukan ke Fase 0) rope buffer, undo/redo, multi-cursor
-- ☐ Navigasi baris/kolom (up/down dengan kolom "sticky"), word movement, select all/line
+- ✅ Navigasi baris/kolom (up/down dengan kolom "sticky" per cursor), word movement & hapus per kata, smart Home/End, select all/line, CLI `goto <line>:<col>`. Line break = `\n`/`\r\n`/`\r` persis LSP (ropey `cr_lines`, tanpa `unicode_lines`)
 - ☐ Grapheme cluster (`unicode-segmentation`) menggantikan langkah per-char
 - ☐ Undo grouping (ketikan berurutan dalam satu revisi)
 - ✅ Port `FileSystem` di application + adapter `oxide-fs` (sinkron, dijalankan di luar UI thread; lihat ADR-0002): buka/simpan UTF-8 ± BOM, deteksi line ending + `InsertNewline`, save atomik (temp + fsync + rename, symlink diikuti, permission dipertahankan, file read-only ditolak), CLI `save`
