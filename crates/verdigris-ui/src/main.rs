@@ -3404,6 +3404,14 @@ fn main() -> iced::Result {
         size: Size::new(1280.0, 800.0),
         fullscreen: config.bench_frames > 0,
         icon: window::icon::from_rgba(ICON_RGBA.to_vec(), 64, 64).ok(),
+        // Wayland app_id / X11 WM_CLASS on Linux: lets desktops match the window
+        // to verdigris.desktop (title bar and taskbar icon, grouping). Wayland has
+        // no window icon of its own, so without it the desktop shows a generic one.
+        #[cfg(target_os = "linux")]
+        platform_specific: window::settings::PlatformSpecific {
+            application_id: "verdigris".into(),
+            ..Default::default()
+        },
         ..Default::default()
     };
     iced::application(
@@ -3412,8 +3420,7 @@ fn main() -> iced::Result {
         App::view,
     )
     .title("Verdigris")
-    // Wayland app_id / X11 WM_CLASS: lets desktops match the window to
-    // verdigris.desktop (icon, taskbar grouping). iced leaves it unset otherwise.
+    // The same id for the BSDs, where iced reads it from here instead.
     .settings(Settings {
         id: Some("verdigris".into()),
         ..Settings::default()
