@@ -7,6 +7,21 @@
 
 <p align="center"><strong>Fast to open. Light to keep open.</strong></p>
 
+<p align="center">
+  <img src="docs/screenshots/editor.png" alt="Verdigris editing a Rust file, with git change markers in the gutter" width="900">
+</p>
+
+<table>
+  <tr>
+    <td><img src="docs/screenshots/command-palette.png" alt="Command palette"></td>
+    <td><img src="docs/screenshots/source-control.png" alt="Source Control view with changed files"></td>
+  </tr>
+  <tr>
+    <td align="center">Command palette (<code>Ctrl+Shift+P</code>)</td>
+    <td align="center">Source Control (<code>Ctrl+Shift+G</code>)</td>
+  </tr>
+</table>
+
 Verdigris is an open-source code editor for Linux, macOS and Windows, written in Rust: it opens in
 about 60 ms, idles at around 27 MB of RAM, and never touches your GPU. (Measured on Linux with
 `scripts/measure_ui.py`; see [ADR-0001](docs/adr/0001-ui-framework.md).)
