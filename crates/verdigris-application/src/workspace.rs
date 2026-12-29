@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use verdigris_domain::{Document, Edit, Transaction};
 
-use crate::files::{FileError, FileSystem, open, save};
+use crate::files::{FileError, FileSystem, fingerprint, open_fingerprinted};
 
 /// One open editor: a document, where it lives, and what was last saved.
 #[derive(Debug, Clone)]
@@ -16,6 +16,9 @@ pub struct Tab {
     saved_version: u64,
     /// Shows a file it can't edit (an image, a binary): no text, never saved.
     viewer: bool,
+    /// Fingerprint of the file as last read or written here; a save finding
+    /// something else on disk is a conflict.
+    disk: Option<u64>,
 }
 
 impl Tab {
@@ -71,6 +74,48 @@ pub enum Reload {
     Conflict,
     /// The file is gone or can't be read as text any more.
     Missing,
+}
+
+/// Write the tab's text to `path`; it is then saved and that is the disk's content.
+fn write(fs: &impl FileSystem, path: &Path, tab: &mut Tab) -> Result<(), FileError> {
+    let bytes = tab.doc.to_bytes();
+    fs.write_atomic(path, &bytes)
+        .map_err(|source| FileError::Io {
+            path: path.into(),
+            source,
+        })?;
+    tab.saved_version = tab.doc.version();
+    tab.disk = Some(fingerprint(&bytes));
+    Ok(())
+}
+
+/// Bring `tab` to its file's text; with unsaved changes only when `force`d.
+fn reload_tab(tab: &mut Tab, fs: &impl FileSystem, force: bool) -> Reload {
+    let Some(path) = tab.path.clone() else {
+        return Reload::Unchanged;
+    };
+    let Ok((disk, print)) = open_fingerprinted(fs, &path) else {
+        return Reload::Missing;
+    };
+    let (old, new) = (tab.doc.buffer().to_string(), disk.buffer().to_string());
+    if old == new {
+        // The disk caught up with the tab (or someone wrote the same text).
+        tab.disk = Some(print);
+        if force {
+            tab.saved_version = tab.doc.version();
+        }
+        return Reload::Unchanged;
+    }
+    if tab.is_dirty() && !force {
+        return Reload::Conflict;
+    }
+    let applied = Transaction::new(vec![minimal_edit(&old, &new)]).and_then(|tx| tab.doc.apply(tx));
+    if applied.is_err() {
+        return Reload::Unchanged;
+    }
+    tab.saved_version = tab.doc.version();
+    tab.disk = Some(print);
+    Reload::Reloaded
 }
 
 /// The one edit that turns `old` into `new`: everything between their common
@@ -136,13 +181,14 @@ impl Workspace {
             self.active = Some(i);
             return Ok(());
         }
-        let doc = open(fs, path)?;
+        let (doc, disk) = open_fingerprinted(fs, path)?;
         self.push(Tab {
             id: 0,
             path: Some(path.to_path_buf()),
             doc,
             saved_version: 0,
             viewer: false,
+            disk: Some(disk),
         });
         Ok(())
     }
@@ -163,6 +209,7 @@ impl Workspace {
             doc: Document::new(""),
             saved_version: 0,
             viewer: true,
+            disk: None,
         });
     }
 
@@ -173,6 +220,7 @@ impl Workspace {
             doc: Document::new(""),
             saved_version: 0,
             viewer: false,
+            disk: None,
         });
     }
 
@@ -232,9 +280,8 @@ impl Workspace {
         if tab.viewer {
             return Ok(());
         }
-        save(fs, path, &tab.doc)?;
+        write(fs, path, tab)?;
         tab.path = Some(path.to_path_buf());
-        tab.saved_version = tab.doc.version();
         Ok(())
     }
 
@@ -249,37 +296,51 @@ impl Workspace {
         else {
             return Reload::Unchanged;
         };
-        let Ok(disk) = open(fs, path) else {
-            return Reload::Missing;
-        };
-        let (old, new) = (tab.doc.buffer().to_string(), disk.buffer().to_string());
-        if old == new {
-            return Reload::Unchanged;
+        reload_tab(tab, fs, false)
+    }
+
+    /// File: Revert File: the active tab takes the file's text from disk,
+    /// unsaved changes or not (one undo step brings them back).
+    pub fn revert_active(&mut self, fs: &impl FileSystem) -> Reload {
+        match self.active_mut().filter(|t| !t.viewer && t.path.is_some()) {
+            Some(tab) => reload_tab(tab, fs, true),
+            None => Reload::Unchanged,
         }
-        if tab.is_dirty() {
-            return Reload::Conflict;
-        }
-        let applied =
-            Transaction::new(vec![minimal_edit(&old, &new)]).and_then(|tx| tab.doc.apply(tx));
-        if applied.is_err() {
-            return Reload::Unchanged;
-        }
-        tab.saved_version = tab.doc.version();
-        Reload::Reloaded
     }
 
     /// Save the active tab. `Ok(None)` when there is nothing to save to
     /// (no tab, or an untitled one).
     // LIMIT: no "Save As" yet, so untitled tabs cannot be saved; needs a file dialog.
+    /// A file changed on disk since it was opened or last saved is not
+    /// overwritten: that is `FileError::Conflict` (see `overwrite_active`).
     pub fn save_active(&mut self, fs: &impl FileSystem) -> Result<Option<PathBuf>, FileError> {
+        self.save_active_checked(fs, false)
+    }
+
+    /// Save over whatever is on disk now (the conflict's "Overwrite").
+    pub fn overwrite_active(&mut self, fs: &impl FileSystem) -> Result<Option<PathBuf>, FileError> {
+        self.save_active_checked(fs, true)
+    }
+
+    fn save_active_checked(
+        &mut self,
+        fs: &impl FileSystem,
+        overwrite: bool,
+    ) -> Result<Option<PathBuf>, FileError> {
         let Some(tab) = self.active_mut() else {
             return Ok(None);
         };
         let Some(path) = tab.path.clone().filter(|_| !tab.viewer) else {
             return Ok(None);
         };
-        save(fs, &path, &tab.doc)?;
-        tab.saved_version = tab.doc.version();
+        // A file that is gone or unreadable now is simply written again.
+        if !overwrite && let (Some(known), Ok(now)) = (tab.disk, fs.read(&path)) {
+            let now = fingerprint(&now);
+            if now != known && now != fingerprint(&tab.doc.to_bytes()) {
+                return Err(FileError::Conflict { path });
+            }
+        }
+        write(fs, &path, tab)?;
         Ok(Some(path))
     }
 }
@@ -369,6 +430,54 @@ mod tests {
             Reload::Unchanged,
             "not open"
         );
+    }
+
+    #[test]
+    fn saving_over_a_file_changed_elsewhere_is_a_conflict() {
+        let fs = fs_with(&[("a.rs", "one")]);
+        let mut w = Workspace::default();
+        w.open(&fs, Path::new("a.rs")).unwrap();
+        let edit = |w: &mut Workspace, text: &str| {
+            let doc = w.active_mut().unwrap().doc_mut();
+            execute(doc, Command::SelectAll).unwrap();
+            execute(doc, Command::InsertText(text.into())).unwrap();
+        };
+        edit(&mut w, "mine");
+        // Someone else writes the file while it has unsaved changes.
+        fs.write_atomic(Path::new("a.rs"), b"theirs").unwrap();
+        assert_eq!(w.reload(&fs, Path::new("a.rs")), Reload::Conflict);
+        assert!(matches!(
+            w.save_active(&fs),
+            Err(FileError::Conflict { .. })
+        ));
+        assert_eq!(
+            fs.read(Path::new("a.rs")).unwrap(),
+            b"theirs",
+            "not overwritten"
+        );
+        // Overwrite takes ours; later saves are plain again.
+        assert_eq!(w.overwrite_active(&fs).unwrap(), Some("a.rs".into()));
+        assert_eq!(fs.read(Path::new("a.rs")).unwrap(), b"mine");
+        edit(&mut w, "mine 2");
+        assert!(w.save_active(&fs).is_ok());
+
+        // Revert takes theirs, undoably; the disk is then what the tab knows.
+        fs.write_atomic(Path::new("a.rs"), b"theirs again").unwrap();
+        edit(&mut w, "mine 3");
+        assert_eq!(w.revert_active(&fs), Reload::Reloaded);
+        let tab = w.active().unwrap();
+        assert_eq!(tab.doc().buffer().to_string(), "theirs again");
+        assert!(!tab.is_dirty());
+        edit(&mut w, "after revert");
+        assert!(w.save_active(&fs).is_ok());
+
+        // The same text arriving on disk is no conflict; a deleted file is written again.
+        edit(&mut w, "same");
+        fs.write_atomic(Path::new("a.rs"), b"same").unwrap();
+        assert!(w.save_active(&fs).is_ok());
+        fs.0.borrow_mut().remove(Path::new("a.rs"));
+        assert!(w.save_active(&fs).is_ok());
+        assert_eq!(fs.read(Path::new("a.rs")).unwrap(), b"same");
     }
 
     #[test]

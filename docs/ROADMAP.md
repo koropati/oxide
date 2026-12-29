@@ -62,7 +62,8 @@ Legenda: ✅ selesai · ⏳ berikutnya · ☐ belum
 - ✅ Terminal: seleksi dengan drag dan double-click (kata), copy Ctrl+Shift+C (Cmd+C di macOS), beberapa terminal di panel (New Terminal Ctrl+Shift+`, Kill Terminal, daftar terminal di header panel)
 - ☐ Terminal lanjutan: mouse reporting untuk program TUI, seleksi yang bertahan saat scroll, split terminal, nama terminal dari proses yang berjalan
 - ✅ File watcher (ADR-0012): tab tanpa perubahan yang belum disimpan mengikuti isi disk (satu edit minimal yang bisa di-undo), Explorer, daftar Quick Open, dan status Git ikut diperbarui; hanya folder yang terlihat yang dipantau, tanpa rekursi
-- ☐ Dialog konflik saat save bila file berubah di disk, penanda tab "(deleted)", dialog file native
+- ✅ Konflik saat save: file yang berubah di disk sejak dibuka atau disimpan tidak ditimpa diam-diam; bar di atas editor menawarkan Compare (disk ↔ perubahan Anda), Overwrite, dan Revert; File: Revert File
+- ☐ Penanda tab "(deleted)", dialog file native
 - ✅ Syntax highlighting tree-sitter (Rust, TOML, JSON, Python, JS/JSX, TS/TSX, Bash) dengan warna token VS Code, per jendela layar ([ADR-0004](adr/0004-syntax-highlighting.md)); ketik 6,4 ms/frame
 - ✅ Regresi scroll diperbaiki: 89,5 → 20,8 ms/frame di 1080p (editor lama 18,3 ms). Penyebab: dua lapisan latar penuh di bawah teks yang di-scroll; renderer CPU mengisinya ulang tiap frame. Latar editor kini jadi warna dasar jendela (tema)
 - ✅ Integrasi git lewat CLI `git` ([ADR-0005](adr/0005-git-cli.md)): warna dan huruf status di Explorer (folder ikut berwarna), branch di status bar, view Source Control (Ctrl+Shift+G: stage/unstage per file atau semua, commit), Timeline riwayat file aktif di bawah Explorer

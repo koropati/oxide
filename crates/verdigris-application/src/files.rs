@@ -43,17 +43,37 @@ pub enum FileError {
     Io { path: PathBuf, source: io::Error },
     #[error("{}: {source}", .path.display())]
     Decode { path: PathBuf, source: DomainError },
+    /// Not saved: the file changed on disk since it was opened or last saved.
+    #[error("{}: the file on disk is newer than your changes", .path.display())]
+    Conflict { path: PathBuf },
+}
+
+/// Identifies file contents, to notice a file changed by someone else.
+pub(crate) fn fingerprint(bytes: &[u8]) -> u64 {
+    use std::hash::{DefaultHasher, Hasher};
+    let mut h = DefaultHasher::new();
+    h.write(bytes);
+    h.finish()
 }
 
 pub fn open(fs: &impl FileSystem, path: &Path) -> Result<Document, FileError> {
+    open_fingerprinted(fs, path).map(|(doc, _)| doc)
+}
+
+/// `open`, with the fingerprint of the bytes read.
+pub(crate) fn open_fingerprinted(
+    fs: &impl FileSystem,
+    path: &Path,
+) -> Result<(Document, u64), FileError> {
     let bytes = fs.read(path).map_err(|source| FileError::Io {
         path: path.into(),
         source,
     })?;
-    Document::from_bytes(&bytes).map_err(|source| FileError::Decode {
+    let doc = Document::from_bytes(&bytes).map_err(|source| FileError::Decode {
         path: path.into(),
         source,
-    })
+    })?;
+    Ok((doc, fingerprint(&bytes)))
 }
 
 /// One folder level for the project tree (expanded lazily, one call per folder),

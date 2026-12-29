@@ -33,7 +33,7 @@ File yang diubah di luar editor tidak muncul di Verdigris. Contohnya perubahan o
 
 ## Batasan
 
-- **Konflik:** tidak ada dialog "file berubah di disk" saat save seperti di VS Code. Tab dengan perubahan yang belum disimpan tetap menimpa file saat disimpan.
+- **Konflik saat save:** sudah ditangani. Setiap tab menyimpan fingerprint isi disk yang terakhir dibaca atau ditulis. Save yang menemukan isi lain di disk ditolak (`FileError::Conflict`), lalu editor menampilkan bar **Compare / Overwrite / Revert** seperti VS Code.
 - **File yang dihapus** hanya dilaporkan di status bar. Tab tidak ditandai "(deleted)".
 - **Hanya `.git` di root workspace** yang dipantau, bukan repo di atasnya.
 - **Reload** tidak mengubah line ending maupun BOM tab.
