@@ -28,6 +28,9 @@ pub struct Listing {
     pub verified: bool,
     pub download_url: String,
     pub sha256_url: Option<String>,
+    /// In Open VSX's Themes category: color or file icon themes, which
+    /// Verdigris can use. Other extensions run code in VS Code's extension host.
+    pub theme: bool,
 }
 
 fn agent() -> ureq::Agent {
@@ -58,15 +61,30 @@ fn get(url: &str, query: &[(&str, &str)]) -> Result<ureq::Body, Error> {
     Ok(response.into_body())
 }
 
-/// Color themes matching `query` (all of them, most downloaded first, when empty).
-pub fn search_themes(base: &str, query: &str) -> Result<Vec<Listing>, Error> {
+/// Extensions matching `query`, most downloaded first, each marked whether it
+/// is a theme; with no query, the most downloaded themes.
+pub fn search_extensions(base: &str, query: &str) -> Result<Vec<Listing>, Error> {
+    let themes = search(base, query, Some("Themes"))?;
+    if query.trim().is_empty() {
+        return Ok(themes);
+    }
+    let mut all = search(base, query, None)?;
+    for listing in &mut all {
+        listing.theme = themes.iter().any(|t| t.id == listing.id);
+    }
+    Ok(all)
+}
+
+fn search(base: &str, query: &str, category: Option<&str>) -> Result<Vec<Listing>, Error> {
     let url = format!("{}/api/-/search", base.trim_end_matches('/'));
     let mut params = vec![
-        ("category", "Themes"),
         ("size", "40"),
         ("sortBy", "downloadCount"),
         ("sortOrder", "desc"),
     ];
+    if let Some(category) = category {
+        params.push(("category", category));
+    }
     if !query.trim().is_empty() {
         params.push(("query", query.trim()));
     }
@@ -109,6 +127,7 @@ pub fn search_themes(base: &str, query: &str) -> Result<Vec<Listing>, Error> {
                     .pointer("/files/sha256")
                     .and_then(Value::as_str)
                     .map(str::to_string),
+                theme: category == Some("Themes"),
             })
         })
         .collect())
@@ -281,9 +300,16 @@ mod tests {
                     .next()
                     .unwrap_or("")
                     .to_string();
-                let path = line.split(' ').nth(1).unwrap_or("/");
-                let path = path.split('?').next().unwrap_or(path);
-                let (status, body) = routes.get(path).cloned().unwrap_or((404, b"no".to_vec()));
+                let target = line.split(' ').nth(1).unwrap_or("/");
+                let path = target.split('?').next().unwrap_or(target);
+                // A Themes-category search can have its own answer ("path#themes").
+                let themed = format!("{path}#themes");
+                let key = if target.contains("category=Themes") && routes.contains_key(&themed) {
+                    themed
+                } else {
+                    path.to_string()
+                };
+                let (status, body) = routes.get(&key).cloned().unwrap_or((404, b"no".to_vec()));
                 let head = format!(
                     "HTTP/1.1 {status} X\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
                     body.len()
@@ -324,30 +350,45 @@ mod tests {
     }
 
     #[test]
-    fn search_lists_themes_and_skips_deprecated_ones() {
-        let mut routes = HashMap::new();
+    fn search_marks_themes_and_skips_deprecated_ones() {
         let base = serve(HashMap::new(), 0);
+        let tool = format!(
+            r#"{{ "extensions": [
+                {{ "namespace": "acme", "name": "tool", "displayName": "Acme Tool", "version": "1",
+                   "files": {{ "download": "{base}/api/acme/tool/1/file/t.vsix" }} }},
+                {{ "namespace": "acme", "name": "night", "displayName": "Acme Night", "version": "1.2.3",
+                   "files": {{ "download": "{base}/x.vsix" }} }}
+            ] }}"#
+        );
+        let mut routes = HashMap::new();
         routes.insert(
-            "/api/-/search".to_string(),
+            "/api/-/search#themes".to_string(),
             (200, search_json(&base).into_bytes()),
         );
-        let url = serve(routes, 1);
-        let found = search_themes(&url, "night").unwrap();
-        assert_eq!(found.len(), 1);
-        let l = &found[0];
+        routes.insert("/api/-/search".to_string(), (200, tool.into_bytes()));
+        let url = serve(routes, 3);
+        // No query: the popular themes.
+        let popular = search_extensions(&url, "").unwrap();
+        assert_eq!(popular.len(), 1);
+        let l = &popular[0];
         assert_eq!(
             (
                 l.id.as_str(),
                 l.display_name.as_str(),
                 l.downloads,
-                l.verified
+                l.verified,
+                l.theme
             ),
-            ("acme.night", "Acme Night", 42, true)
+            ("acme.night", "Acme Night", 42, true, true)
         );
+        // A query searches everything and marks which results are themes.
+        let found = search_extensions(&url, "acme").unwrap();
+        let marks: Vec<_> = found.iter().map(|l| (l.id.as_str(), l.theme)).collect();
+        assert_eq!(marks, [("acme.tool", false), ("acme.night", true)]);
         // Server errors are errors.
         let failing = serve(HashMap::new(), 1);
         assert!(
-            search_themes(&failing, "x")
+            search_extensions(&failing, "x")
                 .unwrap_err()
                 .to_string()
                 .contains("HTTP 404")
@@ -378,6 +419,7 @@ mod tests {
                 verified: true,
                 download_url: format!("{base}/api/acme/night/1.2.3/file/x.vsix"),
                 sha256_url: Some(format!("{base}/api/acme/night/1.2.3/file/x.sha256")),
+                theme: true,
             };
             let exts = temp(if ok { "good" } else { "bad" });
             let result = install(&base, &listing, &exts);
@@ -407,6 +449,7 @@ mod tests {
             verified: false,
             download_url: "https://evil.example/x.vsix".into(),
             sha256_url: None,
+            theme: false,
         };
         let err = install(OPEN_VSX, &listing, &temp("origin")).unwrap_err();
         assert!(err.to_string().contains("not on https://open-vsx.org/"));

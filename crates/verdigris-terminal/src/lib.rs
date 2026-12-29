@@ -191,6 +191,31 @@ fn size(rows: u16, cols: u16) -> PtySize {
     }
 }
 
+/// `name` found on `path` (a PATH-style list), as a shell would run it; on
+/// Windows also `name.exe`, `.cmd` and `.bat` (npm installs `claude.cmd`).
+pub fn find_program(name: &str, path: Option<&std::ffi::OsStr>) -> Option<std::path::PathBuf> {
+    let exts: &[&str] = if cfg!(windows) {
+        &["", ".exe", ".cmd", ".bat"]
+    } else {
+        &[""]
+    };
+    std::env::split_paths(path?)
+        .flat_map(|dir| exts.iter().map(move |ext| dir.join(format!("{name}{ext}"))))
+        .find(|candidate| is_executable(candidate))
+}
+
+#[cfg(unix)]
+fn is_executable(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    path.metadata()
+        .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+}
+
+#[cfg(not(unix))]
+fn is_executable(path: &Path) -> bool {
+    path.is_file()
+}
+
 /// A terminal color: the theme's default, one of the 256 palette entries, or RGB.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Color {
@@ -408,6 +433,24 @@ mod tests {
         alt: false,
         shift: false,
     };
+
+    #[cfg(unix)]
+    #[test]
+    fn programs_are_found_on_the_path_when_executable() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("verdigris-path-{}", std::process::id()));
+        let (a, b) = (dir.join("a"), dir.join("b"));
+        std::fs::create_dir_all(&a).unwrap();
+        std::fs::create_dir_all(&b).unwrap();
+        std::fs::write(a.join("tool"), "").unwrap(); // not executable
+        std::fs::write(b.join("tool"), "").unwrap();
+        std::fs::set_permissions(b.join("tool"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        let path = std::env::join_paths([&a, &b]).unwrap();
+        assert_eq!(find_program("tool", Some(&path)), Some(b.join("tool")));
+        assert_eq!(find_program("missing", Some(&path)), None);
+        assert_eq!(find_program("tool", None), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn keys_encode_like_xterm() {

@@ -28,7 +28,12 @@ pub struct Events<M> {
     pub search: M,
     pub install: fn(usize) -> M,
     pub uninstall: fn(PathBuf) -> M,
+    /// Opens the built-in Claude Code view (for the Claude Code extension's entry).
+    pub open_claude: M,
 }
+
+/// Open VSX id of Anthropic's extension; Verdigris runs the same CLI natively.
+const CLAUDE_CODE: &str = "anthropic.claude-code";
 
 /// "1.2M", "45K", "980": VS Code's compact download counts.
 pub fn compact(n: u64) -> String {
@@ -41,7 +46,7 @@ pub fn compact(n: u64) -> String {
 
 pub fn view<'a, M: Clone + 'a>(state: &'a Marketplace, on: Events<M>) -> Element<'a, M> {
     let c = theme::colors();
-    let search = text_input("Search themes on Open VSX", &state.query)
+    let search = text_input("Search extensions on Open VSX", &state.query)
         .id(INPUT_ID)
         .on_input(on.query)
         .on_submit(on.search)
@@ -97,7 +102,11 @@ pub fn view<'a, M: Clone + 'a>(state: &'a Marketplace, on: Events<M>) -> Element
         );
     }
 
-    list = list.push(section("OPEN VSX: THEMES".into()));
+    list = list.push(section(if state.query.trim().is_empty() {
+        "OPEN VSX: POPULAR THEMES".into()
+    } else {
+        "OPEN VSX".into()
+    }));
     let status = if state.searching {
         Some("Searching…")
     } else {
@@ -127,7 +136,20 @@ pub fn view<'a, M: Clone + 'a>(state: &'a Marketplace, on: Events<M>) -> Element
         if listing.verified {
             title = title.push(icon(glyph::VERIFIED, 12).color(c.accent));
         }
-        let action: Element<'a, M> = if installed {
+        let action: Element<'a, M> = if listing.id.eq_ignore_ascii_case(CLAUDE_CODE) {
+            button(text("Open Claude Code").size(11))
+                .padding([2, 6])
+                .on_press(on.open_claude.clone())
+                .style(|_, status| theme::flat(false, status, theme::colors().sidebar_fg))
+                .into()
+        } else if !listing.theme {
+            // LIMIT: extensions that run code need VS Code's extension host (Node + the
+            // `vscode` API + webviews), Fase 5 layer 3; until then only themes install.
+            text("Not supported yet")
+                .size(11)
+                .color(c.description_fg)
+                .into()
+        } else if installed {
             text("Installed").size(11).color(c.description_fg).into()
         } else if busy {
             text("Installing…").size(11).color(c.description_fg).into()

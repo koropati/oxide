@@ -49,3 +49,15 @@ Target performa tetap berlaku: tidak ada proses yang hidup sebelum fitur dipakai
 - Mouse reporting (klik di `htop`) belum diteruskan.
 - Karakter lebar (CJK) mengandalkan font monospace sistem untuk lebar dua sel.
 - Di Windows, ConPTY tidak memberi EOF saat shell keluar sebelum master ditutup. Status "exited" mungkin baru terlihat setelah panel ditutup.
+
+## Tambahan: Claude Code di secondary side bar (2026-12-29)
+
+- **Latar belakang:** ekstensi "Claude Code for VS Code" (Open VSX `anthropic.claude-code`) adalah ekstensi JavaScript: `extension.js`, webview, dan `engines.vscode ^1.94`. Ekstensi ini butuh extension host VS Code, yang ada di Fase 5 layer 3. Antarmukanya sendiri berjalan di atas CLI `claude`.
+- **Keputusan:** view **Claude Code** di secondary side bar menjalankan CLI `claude` di root workspace lewat terminal yang sama. Terminal kini punya dua pane:
+  - pane panel: shell user;
+  - pane Claude: CLI `claude`.
+
+  Masing-masing pane punya ukuran, id, dan fokusnya sendiri.
+- **Mencari CLI:** `claude` dicari di `PATH` (`claude.exe`/`.cmd` di Windows, tempat npm memasangnya). Bila tidak ada, view menampilkan cara memasangnya.
+- **Lazy dan restart:** proses dijalankan saat view pertama dibuka. Bila keluar, tombol berikutnya memulainya lagi.
+- **Batasan:** integrasi IDE Claude Code (MCP lewat `~/.claude/ide`: seleksi, diagnostics, dan diff di editor) belum ada. Claude Code berjalan seperti di terminal biasa.

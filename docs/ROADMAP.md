@@ -41,8 +41,11 @@ Legenda: ✅ selesai · ⏳ berikutnya · ☐ belum
 - ✅ Mouse di editor: klik, drag untuk seleksi, Shift+klik, Alt+klik (multi-cursor); lebar karakter diukur dari font sistem
 - ✅ Double-click pilih kata; Replace All di Search (buffer untuk file terbuka sebagai satu langkah undo, save atomik untuk lainnya, konfirmasi dua klik); Save As (Ctrl+Shift+S, prompt path di aplikasi, konfirmasi sebelum menimpa)
 - ✅ Layout bisa diatur: sidebar, panel, dan Timeline di-resize dengan drag tepinya (kursor resize, ukuran minimum seperti VS Code); posisi sidebar kiri/kanan (View: Toggle Primary Side Bar Position); menu terbuka saat mouse ditekan dan berpindah dengan klik atau hover; Quick Open tidak lagi berkedip (shadow tiny-skia digambar tanpa clip damage)
+- ✅ Kontrol layout di title bar seperti VS Code (Customize Layout, toggle primary/secondary side bar dan panel, dengan tooltip), secondary side bar (Ctrl+Alt+B) berisi Chat dan Claude Code, toggle status bar
 - ☐ Simpan layout (ukuran dan posisi bagian) antar sesi
 - ✅ Terminal terintegrasi ([ADR-0008](adr/0008-integrated-terminal.md)): shell login di pseudo-terminal (ConPTY di Windows), tab TERMINAL di panel (Ctrl+`), warna ANSI/256/truecolor dari tema, ukuran mengikuti panel, scrollback, paste Ctrl+Shift+V, di-spawn saat pertama dibuka
+- ✅ View Claude Code: CLI `claude` di terminal secondary side bar ([ADR-0008](adr/0008-integrated-terminal.md))
+- ☐ Integrasi IDE Claude Code (MCP: seleksi, diagnostics, diff)
 - ☐ Terminal lanjutan: seleksi dan copy, beberapa terminal, mouse reporting
 - ☐ File watcher (`notify`), dialog file native
 - ✅ Syntax highlighting tree-sitter (Rust, TOML, JSON, Python, JS/JSX, TS/TSX, Bash) dengan warna token VS Code, per jendela layar ([ADR-0004](adr/0004-syntax-highlighting.md)); ketik 6,4 ms/frame
