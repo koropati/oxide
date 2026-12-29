@@ -22,6 +22,7 @@ mod theme;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Instant;
 
 use iced::keyboard::{self, Key, Modifiers, key::Named};
@@ -49,7 +50,9 @@ use verdigris_application::{
     problem_counts, problems, rank_completions, triggers_completion, unified_diff,
     word_before_cursor,
 };
-use verdigris_extensions::{Settings as UserSettings, ThemeEntry, ThemeKind, ThemeSource};
+use verdigris_extensions::{
+    IconTheme, IconThemeEntry, Settings as UserSettings, ThemeEntry, ThemeKind, ThemeSource,
+};
 use verdigris_fs::LocalFs;
 use verdigris_git::GitCli;
 use verdigris_lsp::LspClient;
@@ -197,6 +200,7 @@ enum Action {
     FormatDocument,
     RenameSymbol,
     ColorTheme,
+    FileIconTheme,
     InstallVsix,
     About,
 }
@@ -211,6 +215,7 @@ fn menu_items(menu: Menu) -> &'static [(&'static str, &'static str, Action)] {
             ("Save As...", "Shift+S", Action::SaveAs),
             ("Close Editor", "W", Action::CloseTab),
             ("Color Theme...", "", Action::ColorTheme),
+            ("File Icon Theme...", "", Action::FileIconTheme),
             ("Install Extension from VSIX...", "", Action::InstallVsix),
         ],
         Menu::Edit => &[
@@ -435,10 +440,16 @@ struct App {
     /// The applied color theme and iced's theme made from it.
     theme: ThemeEntry,
     iced_theme: iced::Theme,
-    /// Themes listed by the open color theme picker, and the theme to restore
-    /// if it is dismissed (arrows preview each one).
+    /// Themes listed by the open color theme picker.
     themes: Vec<ThemeEntry>,
-    theme_before_pick: Option<ThemeEntry>,
+    /// The file icon theme in use (none by default, as Verdigris ships none).
+    icon_theme: Option<(IconThemeEntry, Arc<IconTheme>)>,
+    /// Icon themes listed by the open picker; its first choice is "None".
+    icon_themes: Vec<IconThemeEntry>,
+    /// The icon theme being loaded; a slower, superseded load is dropped.
+    icon_loading: Option<String>,
+    /// The open theme picker and what to restore if it is dismissed (arrows preview).
+    quick_pick: Option<QuickPick>,
     search_hits: Vec<SearchHit>,
     search_status: String,
     /// Bumped per query so slower, stale searches are dropped.
@@ -484,6 +495,9 @@ enum Message {
     SaveAsSubmit,
     /// Installed themes found on disk, to list in the theme picker.
     ThemesLoaded(Vec<ThemeEntry>),
+    IconThemesLoaded(Vec<IconThemeEntry>),
+    /// A file icon theme finished loading; `true` saves it as the user's choice.
+    IconThemeLoaded(IconThemeEntry, Result<Arc<IconTheme>, String>, bool),
     SettingsSaved(Result<(), String>),
     TerminalEvent(u64, verdigris_terminal::Event),
     /// The terminal area was laid out at this size.
@@ -602,7 +616,10 @@ impl App {
             theme: verdigris_extensions::default_theme(),
             iced_theme: theme::iced_theme(verdigris_extensions::DEFAULT_THEME),
             themes: Vec::new(),
-            theme_before_pick: None,
+            icon_theme: None,
+            icon_themes: Vec::new(),
+            icon_loading: None,
+            quick_pick: None,
             files: None,
             search_query: String::new(),
             repo: None,
@@ -671,7 +688,16 @@ impl App {
             }
         }
         let git = app.refresh_git();
-        (app, git)
+        // The icon theme's JSON can be large (Material: 450 KB, ~15 ms): loaded after
+        // the first frame, its icons appear a moment later.
+        let icons = match app.config.settings.as_deref().map(UserSettings::load) {
+            Some(settings) => match saved_icon_theme(&settings) {
+                Some(entry) => app.load_icon_theme(Some(entry), false),
+                None => Task::none(),
+            },
+            None => Task::none(),
+        };
+        (app, Task::batch([git, icons]))
     }
 
     /// Loads and applies a theme (colors are read on the next redraw).
@@ -686,33 +712,134 @@ impl App {
     }
 
     /// The theme under the picker's selection, applied without saving.
-    fn preview_theme(&mut self) {
+    fn preview_theme(&mut self) -> Task<Message> {
         let Some(palette) = &self.palette else {
-            return;
+            return Task::none();
         };
         if palette.choices.is_none() {
-            return;
+            return Task::none();
         }
         let items = palette.items::<Action>(self.explorer.root(), &[]);
-        if let Some(Target::Choice(i)) = items.get(palette.selected).map(|i| i.target.clone())
-            && let Some(entry) = self.themes.get(i).cloned()
-            && entry != self.theme
-            && let Err(e) = self.apply_theme(entry)
-        {
-            self.log(e);
+        let Some(Target::Choice(i)) = items.get(palette.selected).map(|i| i.target.clone()) else {
+            return Task::none();
+        };
+        match &self.quick_pick {
+            Some(QuickPick::ColorTheme(_)) => {
+                if let Some(entry) = self.themes.get(i).cloned()
+                    && entry != self.theme
+                    && let Err(e) = self.apply_theme(entry)
+                {
+                    self.log(e);
+                }
+                Task::none()
+            }
+            Some(QuickPick::IconTheme(_)) => {
+                let entry = self.icon_choice(i);
+                if entry.as_ref().map(|e| &e.id) == self.icon_theme.as_ref().map(|(e, _)| &e.id) {
+                    return Task::none();
+                }
+                self.load_icon_theme(entry, false)
+            }
+            None => Task::none(),
         }
+    }
+
+    /// Choice `i` of the icon theme picker: 0 is "None".
+    fn icon_choice(&self, i: usize) -> Option<IconThemeEntry> {
+        i.checked_sub(1)
+            .and_then(|i| self.icon_themes.get(i).cloned())
     }
 
     /// Closes the quick input; a dismissed theme picker restores the old theme.
     fn close_palette(&mut self) -> bool {
         let was_open = self.palette.take().is_some();
-        if let Some(entry) = self.theme_before_pick.take()
-            && entry != self.theme
-            && let Err(e) = self.apply_theme(entry)
-        {
-            self.log(e);
+        match self.quick_pick.take() {
+            Some(QuickPick::ColorTheme(entry)) => {
+                if entry != self.theme
+                    && let Err(e) = self.apply_theme(entry)
+                {
+                    self.log(e);
+                }
+            }
+            Some(QuickPick::IconTheme(before)) => {
+                self.icon_loading = None;
+                self.icon_theme = before;
+            }
+            None => {}
         }
         was_open
+    }
+
+    /// Switches the file icon theme: `None` at once, others once loaded in the
+    /// background (`save` then records it in settings.json).
+    fn load_icon_theme(&mut self, entry: Option<IconThemeEntry>, save: bool) -> Task<Message> {
+        let Some(entry) = entry else {
+            self.icon_loading = None;
+            self.icon_theme = None;
+            return if save {
+                self.save_icon_theme()
+            } else {
+                Task::none()
+            };
+        };
+        self.icon_loading = Some(entry.id.clone());
+        Task::perform(
+            {
+                let entry = entry.clone();
+                async move {
+                    entry
+                        .load()
+                        .map(Arc::new)
+                        .map_err(|e| format!("File icon theme \"{}\": {e}", entry.label))
+                }
+            },
+            move |result| Message::IconThemeLoaded(entry.clone(), result, save),
+        )
+    }
+
+    fn open_icon_theme_picker(&mut self, installed: Vec<IconThemeEntry>) -> Task<Message> {
+        let mut choices = vec![("None".to_string(), "no file icons".to_string())];
+        choices.extend(
+            installed
+                .iter()
+                .map(|t| (t.label.clone(), t.extension.clone())),
+        );
+        let current = self.icon_theme.as_ref().map(|(e, _)| e.id.as_str());
+        let selected = installed
+            .iter()
+            .position(|t| Some(t.id.as_str()) == current)
+            .map_or(0, |i| i + 1);
+        self.icon_themes = installed;
+        self.menu = None;
+        self.close_palette();
+        self.quick_pick = Some(QuickPick::IconTheme(self.icon_theme.clone()));
+        self.palette = Some(Palette::pick(
+            "Select File Icon Theme (Up/Down Keys to Preview)",
+            choices,
+            selected,
+        ));
+        operation::focus(palette::INPUT_ID)
+    }
+
+    fn save_icon_theme(&self) -> Task<Message> {
+        let Some(path) = self.config.settings.clone() else {
+            return Task::none();
+        };
+        let entry = self.icon_theme.as_ref().map(|(e, _)| e.clone());
+        Task::perform(
+            async move { save_icon_setting(&path, entry.as_ref()) },
+            Message::SettingsSaved,
+        )
+    }
+
+    /// The icon theme for Explorer rows and tabs.
+    fn file_icons(&self) -> Option<explorer::FileIcons<'_>> {
+        self.icon_theme
+            .as_ref()
+            .map(|(_, theme)| explorer::FileIcons {
+                theme,
+                light: self.theme.kind.is_light(),
+            })
     }
 
     fn open_theme_picker(&mut self, installed: Vec<ThemeEntry>) -> Task<Message> {
@@ -738,7 +865,8 @@ impl App {
         let selected = themes.iter().position(|t| *t == self.theme).unwrap_or(0);
         self.themes = themes;
         self.menu = None;
-        self.theme_before_pick = Some(self.theme.clone());
+        self.close_palette();
+        self.quick_pick = Some(QuickPick::ColorTheme(self.theme.clone()));
         self.palette = Some(Palette::pick(
             "Select Color Theme (Up/Down Keys to Preview)",
             choices,
@@ -865,6 +993,23 @@ impl App {
             }
             Message::SaveAsSubmit => self.submit_save_as(),
             Message::ThemesLoaded(installed) => self.open_theme_picker(installed),
+            Message::IconThemesLoaded(installed) => self.open_icon_theme_picker(installed),
+            Message::IconThemeLoaded(entry, result, save) => {
+                if self.icon_loading.as_deref() != Some(entry.id.as_str()) {
+                    return Task::none(); // superseded, or the picker was dismissed
+                }
+                self.icon_loading = None;
+                match result {
+                    Ok(theme) => {
+                        self.icon_theme = Some((entry, theme));
+                        if save {
+                            return self.save_icon_theme();
+                        }
+                    }
+                    Err(e) => self.log(e),
+                }
+                Task::none()
+            }
             Message::ChatInput(text) => {
                 self.chat.input = text;
                 Task::none()
@@ -942,14 +1087,12 @@ impl App {
                             installed.name,
                             installed.dir.display()
                         ));
-                        let themes = verdigris_extensions::extension_themes(&installed.dir)
-                            .map_or(0, |t| t.len());
-                        if themes > 0 {
-                            return Task::batch([list, self.perform(Action::ColorTheme)]);
+                        if let Some(action) = theme_picker_for(&installed.dir) {
+                            return Task::batch([list, self.perform(action)]);
                         }
                         self.market.notice = Some(format!(
-                            "{} is installed, but it has no color themes Verdigris can use \
-                             (icon themes and code extensions aren't supported yet).",
+                            "{} is installed, but it has no color or file icon themes \
+                             Verdigris can use (code extensions aren't supported yet).",
                             installed.name
                         ));
                     }
@@ -966,7 +1109,14 @@ impl App {
                     return Task::none();
                 }
                 let mut tasks = vec![self.load_installed()];
-                // Its theme can't stay applied once its files are gone.
+                // Its themes can't stay applied once their files are gone.
+                if self
+                    .icon_theme
+                    .as_ref()
+                    .is_some_and(|(e, _)| e.path.starts_with(&dir))
+                {
+                    tasks.push(self.load_icon_theme(None, true));
+                }
                 if matches!(&self.theme.source, ThemeSource::File(p) if p.starts_with(&dir)) {
                     if let Err(e) = self.apply_theme(verdigris_extensions::default_theme()) {
                         self.log(e);
@@ -1049,12 +1199,9 @@ impl App {
                         installed.dir.display()
                     ));
                     // Like VS Code after installing a theme: offer the themes right away.
-                    let has_themes = verdigris_extensions::extension_themes(&installed.dir)
-                        .is_ok_and(|t| !t.is_empty());
-                    if has_themes {
-                        Task::batch([list, self.perform(Action::ColorTheme)])
-                    } else {
-                        list
+                    match theme_picker_for(&installed.dir) {
+                        Some(action) => Task::batch([list, self.perform(action)]),
+                        None => list,
                     }
                 }
                 Err(e) => {
@@ -1207,8 +1354,7 @@ impl App {
                         .items(self.explorer.root(), &palette_commands())
                         .len();
                     palette.move_selection(down, len);
-                    self.preview_theme();
-                    return Task::none();
+                    return self.preview_theme();
                 }
                 if self.terminal_has_keys() {
                     return self.terminal_key(&key, modifiers, text.as_deref());
@@ -1339,8 +1485,7 @@ impl App {
                     palette.query = query;
                     palette.selected = 0;
                 }
-                self.preview_theme();
-                Task::none()
+                self.preview_theme()
             }
             Message::PaletteSubmit => {
                 let Some(palette) = &self.palette else {
@@ -1429,6 +1574,14 @@ impl App {
             Action::ShowExtensions => self.show_view(View::Extensions),
             Action::ShowChat => self.show_view(View::Chat),
             Action::QuickOpen => self.open_palette(""),
+            Action::FileIconTheme => Task::perform(
+                async {
+                    verdigris_extensions::installed_icon_themes(
+                        &verdigris_extensions::extension_dirs(),
+                    )
+                },
+                Message::IconThemesLoaded,
+            ),
             Action::ColorTheme => Task::perform(
                 async {
                     verdigris_extensions::installed_themes(&verdigris_extensions::extension_dirs())
@@ -2404,8 +2557,17 @@ impl App {
         match target {
             Target::Action(action) => self.perform(action),
             Target::File(path) => self.open(&path),
+            Target::Choice(i) if matches!(self.quick_pick, Some(QuickPick::IconTheme(_))) => {
+                self.quick_pick = None;
+                let entry = self.icon_choice(i);
+                let current = self.icon_theme.as_ref().map(|(e, _)| &e.id);
+                if entry.as_ref().map(|e| &e.id) == current && self.icon_loading.is_none() {
+                    return self.save_icon_theme();
+                }
+                self.load_icon_theme(entry, true)
+            }
             Target::Choice(i) => {
-                self.theme_before_pick = None;
+                self.quick_pick = None;
                 let Some(entry) = self.themes.get(i).cloned() else {
                     return Task::none();
                 };
@@ -2933,6 +3095,7 @@ impl App {
                     self.explorer.view(
                         self.workspace.active().and_then(|t| t.path()),
                         self.repo.as_ref(),
+                        self.file_icons(),
                         Message::ToggleDir,
                         Message::OpenFile,
                     ),
@@ -3306,7 +3469,12 @@ impl App {
             .padding([1, 2])
             .on_press(Message::CloseTab(i))
             .style(|_, status| theme::flat(false, status, theme::colors().fg));
+            let file_icon = self
+                .file_icons()
+                .zip(tab.path())
+                .and_then(|(icons, path)| icons.file(path));
             let label = row![
+                file_icon,
                 text(tab.title()).size(13).color(if active {
                     theme::colors().tab_active_fg
                 } else {
@@ -3868,6 +4036,49 @@ fn saved_theme(settings: &UserSettings) -> ThemeEntry {
         .into_iter()
         .find(|t| t.label == label)
         .unwrap_or_else(verdigris_extensions::default_theme)
+}
+
+/// settings.json keys for the file icon theme: VS Code's id, plus its file.
+const ICON_KEY: &str = "workbench.iconTheme";
+const ICON_PATH_KEY: &str = "verdigris.iconThemePath";
+
+fn save_icon_setting(path: &Path, entry: Option<&IconThemeEntry>) -> Result<(), String> {
+    let mut settings = UserSettings::load(path);
+    settings.set(ICON_KEY, entry.map(|e| e.id.as_str()));
+    let file = entry.map(|e| e.path.to_string_lossy().into_owned());
+    settings.set(ICON_PATH_KEY, file.as_deref());
+    settings.save().map_err(|e| e.to_string())
+}
+
+/// The icon theme settings.json names, if its file is recorded.
+fn saved_icon_theme(settings: &UserSettings) -> Option<IconThemeEntry> {
+    let id = settings.get(ICON_KEY)?;
+    let path = settings.get(ICON_PATH_KEY)?;
+    Some(IconThemeEntry {
+        id: id.to_string(),
+        label: id.to_string(),
+        path: PathBuf::from(path),
+        extension: String::new(),
+    })
+}
+
+/// The picker to open after installing the extension in `dir`: color themes
+/// first, else file icon themes.
+fn theme_picker_for(dir: &Path) -> Option<Action> {
+    if verdigris_extensions::extension_themes(dir).is_ok_and(|t| !t.is_empty()) {
+        Some(Action::ColorTheme)
+    } else if verdigris_extensions::extension_icon_themes(dir).is_ok_and(|t| !t.is_empty()) {
+        Some(Action::FileIconTheme)
+    } else {
+        None
+    }
+}
+
+/// An open theme picker and the theme it restores when dismissed.
+#[derive(Debug, Clone)]
+enum QuickPick {
+    ColorTheme(ThemeEntry),
+    IconTheme(Option<(IconThemeEntry, Arc<IconTheme>)>),
 }
 
 /// VS Code's picker order: dark, light, then high contrast themes.
@@ -4840,6 +5051,7 @@ mod tests {
                 name: "Acme".into(),
                 version: "1.0.0".into(),
                 themes: 0,
+                icon_themes: 1,
             },
         ]));
         assert_eq!(app.market.installed.len(), 1);
@@ -5044,6 +5256,120 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// An extension folder with one file icon theme, as Material ships it.
+    fn icon_extension(tag: &str) -> (PathBuf, IconThemeEntry) {
+        let dir =
+            std::env::temp_dir().join(format!("verdigris-ui-icons-{}-{tag}", std::process::id()));
+        let ext = dir.join("pkief.material-1.0.0");
+        std::fs::create_dir_all(ext.join("dist")).unwrap();
+        std::fs::create_dir_all(ext.join("icons")).unwrap();
+        std::fs::write(
+            ext.join("package.json"),
+            r#"{ "name": "material", "contributes": { "iconThemes": [
+                { "id": "material-icon-theme", "label": "Material Icon Theme", "path": "./dist/icons.json" } ] } }"#,
+        )
+        .unwrap();
+        std::fs::write(
+            ext.join("dist/icons.json"),
+            r#"{ "iconDefinitions": { "rust": { "iconPath": "./../icons/rust.svg" },
+                 "folder": { "iconPath": "./../icons/folder.svg" } },
+                 "fileExtensions": { "rs": "rust" }, "folder": "folder" }"#,
+        )
+        .unwrap();
+        let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><rect width="16" height="16"/></svg>"#;
+        std::fs::write(ext.join("icons/rust.svg"), svg).unwrap();
+        std::fs::write(ext.join("icons/folder.svg"), svg).unwrap();
+        let entry = verdigris_extensions::extension_icon_themes(&ext)
+            .unwrap()
+            .remove(0);
+        (dir, entry)
+    }
+
+    #[test]
+    fn icon_theme_picker_previews_restores_and_saves() {
+        let (dir, entry) = icon_extension("picker");
+        let loaded = || Ok(Arc::new(entry.load().unwrap()));
+        let mut app = app();
+        assert!(app.icon_theme.is_none(), "no file icons by default");
+        let _ = app.update(Message::IconThemesLoaded(vec![entry.clone()]));
+        let picker = app.palette.as_ref().unwrap();
+        let (_, choices) = picker.choices.as_ref().unwrap();
+        assert_eq!(choices[0].0, "None");
+        assert_eq!(choices[1].0, "Material Icon Theme");
+        assert_eq!(picker.selected, 0, "opens on the current choice: none");
+
+        // Filtering previews; the theme arrives from a background load.
+        let _ = app.update(Message::PaletteInput("material".into()));
+        assert_eq!(app.icon_loading.as_deref(), Some("material-icon-theme"));
+        let _ = app.update(Message::IconThemeLoaded(entry.clone(), loaded(), false));
+        assert!(app.icon_theme.is_some());
+        let _ = app.view();
+        // Escape puts "None" back, and a load landing afterwards is dropped.
+        let _ = app.update(Message::Escape);
+        assert!(app.icon_theme.is_none() && app.palette.is_none());
+        let _ = app.update(Message::IconThemeLoaded(entry.clone(), loaded(), false));
+        assert!(app.icon_theme.is_none());
+
+        // Enter keeps it.
+        let _ = app.update(Message::IconThemesLoaded(vec![entry.clone()]));
+        let _ = app.update(Message::PaletteInput("material".into()));
+        let _ = app.update(Message::PaletteSubmit);
+        assert!(app.palette.is_none() && app.quick_pick.is_none());
+        let _ = app.update(Message::IconThemeLoaded(entry.clone(), loaded(), true));
+        assert_eq!(
+            app.icon_theme.as_ref().map(|(e, _)| e.id.as_str()),
+            Some("material-icon-theme")
+        );
+
+        // Explorer rows and tabs get icons.
+        let ext = dir.join("pkief.material-1.0.0");
+        let icons = app.file_icons().unwrap();
+        assert!(icons.file::<Message>(&ext.join("main.rs")).is_some());
+        assert!(icons.folder::<Message>("src", false).is_some());
+        app.view = View::Explorer;
+        let _ = app.view();
+
+        // "None" applies at once; a failed load is reported and changes nothing.
+        let _ = app.update(Message::IconThemesLoaded(vec![entry.clone()]));
+        let _ = app.update(Message::PaletteInput("none".into()));
+        assert!(app.icon_theme.is_none(), "None previews at once");
+        let _ = app.update(Message::PaletteSubmit);
+        let broken = IconThemeEntry {
+            path: "/nonexistent/icons.json".into(),
+            ..entry.clone()
+        };
+        drop(app.load_icon_theme(Some(broken.clone()), true));
+        let _ = app.update(Message::IconThemeLoaded(
+            broken,
+            Err("File icon theme: gone".into()),
+            true,
+        ));
+        assert!(app.icon_theme.is_none());
+        assert!(app.message.contains("gone"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn icon_theme_settings_round_trip() {
+        let (dir, entry) = icon_extension("settings");
+        let path = dir.join("settings.json");
+        save_icon_setting(&path, Some(&entry)).unwrap();
+        let back = saved_icon_theme(&UserSettings::load(&path)).unwrap();
+        assert_eq!(
+            (back.id.as_str(), back.path.as_path()),
+            ("material-icon-theme", entry.path.as_path())
+        );
+        save_icon_setting(&path, None).unwrap();
+        assert!(saved_icon_theme(&UserSettings::load(&path)).is_none());
+        // Installing an extension opens the matching picker.
+        assert_eq!(
+            theme_picker_for(&dir.join("pkief.material-1.0.0")),
+            Some(Action::FileIconTheme)
+        );
+        assert_eq!(theme_picker_for(&dir), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn theme_picker_previews_restores_and_applies() {
         let _turn = theme::tests::GLOBAL
@@ -5074,7 +5400,7 @@ mod tests {
         let _ = app.update(Message::PaletteSubmit);
         assert!(app.palette.is_none());
         assert_eq!(app.theme.label, "Dark+");
-        assert!(app.theme_before_pick.is_none());
+        assert!(app.quick_pick.is_none());
         // Closing later doesn't undo a picked theme.
         let _ = app.update(Message::ClosePalette);
         assert_eq!(app.theme.label, "Dark+");

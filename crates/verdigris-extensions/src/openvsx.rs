@@ -195,6 +195,7 @@ pub struct InstalledExtension {
     pub name: String,
     pub version: String,
     pub themes: usize,
+    pub icon_themes: usize,
 }
 
 pub fn installed_extensions(extensions_dir: &Path) -> Vec<InstalledExtension> {
@@ -221,6 +222,7 @@ pub fn installed_extensions(extensions_dir: &Path) -> Vec<InstalledExtension> {
                 },
                 version: field("version"),
                 themes: crate::extension_themes(&dir).map_or(0, |t| t.len()),
+                icon_themes: crate::extension_icon_themes(&dir).map_or(0, |t| t.len()),
                 dir,
             })
         })

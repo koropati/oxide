@@ -75,3 +75,33 @@ Crate ini tidak bergantung pada UI. Isinya:
 - **Uninstall** hanya menghapus folder langsung di dalam `~/.verdigris/extensions`. Tema yang sedang aktif dari ekstensi itu dikembalikan ke Dark Modern.
 - Kategori "Themes" di Open VSX juga berisi icon theme. Ekstensi tanpa color theme tetap terpasang, dengan pesan bahwa tidak ada yang bisa dipakai Verdigris saat ini.
 - HTTP lewat `ureq` dan rustls (ADR-0009). SHA-256 memakai `aws-lc-rs`, yang sudah dibawa rustls.
+
+## Tambahan: file icon theme (2026-12-29)
+
+- **Dukungan:** `contributes.iconThemes`, misalnya Material Icon Theme, vscode-icons, dan Catppuccin Icons.
+- **Format yang dibaca:** `iconDefinitions` (dengan `iconPath` SVG), `file`/`folder`/`folderExpanded`/`rootFolder*`, `fileNames` (termasuk bentuk `folder/nama`), `fileExtensions`, `folderNames(Expanded)`, `languageIds`, override `light` untuk tema warna terang, dan `hidesExplorerArrows`.
+- **Urutan pencocokan seperti VS Code:**
+  1. nama file;
+  2. ekstensi terpanjang (`test.ts` sebelum `ts`);
+  3. language id (peta ekstensi umum ke id bahasa VS Code);
+  4. ikon default.
+
+  Pencocokan mengabaikan huruf besar/kecil. Path ikon dinormalkan (`dist/./../icons`), jadi ikon yang sama memakai satu entri cache.
+- **Picker:** menu **File → File Icon Theme...** berisi pilihan "None" (default Verdigris) ditambah icon theme dari ekstensi di `~/.verdigris`, `~/.vscode`, dan `~/.vscode-oss`. Preview dimuat di background; Esc atau klik di luar mengembalikan tema sebelumnya dari memori.
+- **Penyimpanan:** pilihan disimpan sebagai `workbench.iconTheme` (id, seperti VS Code) plus `verdigris.iconThemePath`.
+- **Saat startup:** tema dimuat sesudah frame pertama, karena JSON Material berukuran 450 KB dan butuh sekitar 15 ms.
+- **Tampilan:** ikon tampil 16 px di baris Explorer dan di tab, lewat fitur `svg` iced (`resvg`, Rust murni). Renderer tiny-skia menyimpan cache tree SVG dan hasil rasternya per path.
+- **Setelah install:** dari Open VSX atau VSIX, picker color theme dibuka bila ekstensi punya color theme; bila tidak, picker icon theme yang dibuka.
+- **Pengukuran** (Material, Linux, interleaved):
+
+| | Tanpa icon theme | Dengan Material |
+|---|---|---|
+| Frame pertama | 108–126 ms | 93–106 ms |
+| RSS / USS | 39 / 29 MiB | 44 / 35 MiB |
+| Scroll per frame | 38,7–39,8 ms | 39,6–41,4 ms |
+| Ketik per frame | 3,8–3,9 ms | 4,1–4,3 ms |
+
+- **Batasan:**
+  - Ikon berbasis font (`fontCharacter`, misalnya Seti) dilewati.
+  - Ikon PNG belum tampil, karena butuh fitur `image` iced.
+  - Ikon belum tampil di Quick Open dan Source Control.

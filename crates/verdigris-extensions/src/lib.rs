@@ -5,6 +5,7 @@
 //! one already-chosen theme at startup.
 
 mod catalog;
+mod icon_theme;
 mod jsonc;
 mod openvsx;
 mod settings;
@@ -14,9 +15,10 @@ mod vsix;
 use std::path::{Path, PathBuf};
 
 pub use catalog::{
-    DEFAULT_THEME, ThemeEntry, ThemeSource, builtin_themes, default_theme, extension_themes,
-    installed_themes,
+    DEFAULT_THEME, IconThemeEntry, ThemeEntry, ThemeSource, builtin_themes, default_theme,
+    extension_icon_themes, extension_themes, installed_icon_themes, installed_themes,
 };
+pub use icon_theme::{IconTheme, language_id};
 pub use openvsx::{
     InstalledExtension, Listing, OPEN_VSX, install as install_from_open_vsx, installed_extensions,
     search_themes, uninstall,
