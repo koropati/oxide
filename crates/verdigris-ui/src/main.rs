@@ -72,6 +72,8 @@ use theme::{glyph, icon};
 /// (`rsvg-convert -w 64 -h 64 … | magick png:- -depth 8 rgba:icon-64.rgba`),
 /// so no image decoder is linked.
 const ICON_RGBA: &[u8] = include_bytes!("../assets/icon-64.rgba");
+/// The empty editor's watermark, VS Code's "letterpress".
+const MARK_SVG: &[u8] = include_bytes!("../assets/verdigris-mark.svg");
 const CODICON_TTF: &[u8] = include_bytes!("../assets/codicon.ttf");
 
 const TITLE_HEIGHT: f32 = 35.0;
@@ -5498,15 +5500,29 @@ impl App {
             ]
             .spacing(16)
         };
+        let hints = column![
+            hint("Show All Commands", format!("{PRIMARY}Shift+P")),
+            hint("Go to File", format!("{PRIMARY}P")),
+            hint("Find in Files", format!("{PRIMARY}Shift+F")),
+            hint("Toggle Side Bar", format!("{PRIMARY}B")),
+            hint("New File", format!("{PRIMARY}N")),
+        ]
+        .spacing(10);
+        // The mark in a faint mix of text and background, so it suits light and
+        // dark themes. Mixed here: the renderer's SVG tint ignores alpha.
+        let mark = iced::widget::svg(iced::widget::svg::Handle::from_memory(MARK_SVG))
+            .width(166)
+            .height(180)
+            .style(|_, _| {
+                let c = theme::colors();
+                iced::widget::svg::Style {
+                    color: Some(theme::mix(c.editor_bg, c.fg, 0.12)),
+                }
+            });
         container(
-            column![
-                hint("Show All Commands", format!("{PRIMARY}Shift+P")),
-                hint("Go to File", format!("{PRIMARY}P")),
-                hint("Find in Files", format!("{PRIMARY}Shift+F")),
-                hint("Toggle Side Bar", format!("{PRIMARY}B")),
-                hint("New File", format!("{PRIMARY}N")),
-            ]
-            .spacing(10),
+            column![mark, hints]
+                .spacing(48)
+                .align_x(Alignment::Center),
         )
         .center(Length::Fill)
         .style(|_| theme::filled(theme::colors().editor_bg))
