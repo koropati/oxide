@@ -62,6 +62,12 @@ macro_rules! colors {
     };
 }
 
+/// `a` moved `t` of the way to `b` (opaque).
+pub fn mix(a: Color, b: Color, t: f32) -> Color {
+    let m = |x: f32, y: f32| x + (y - x) * t;
+    Color::from_rgb(m(a.r, b.r), m(a.g, b.g), m(a.b, b.b))
+}
+
 pub fn resolve(theme: &ColorTheme) -> Colors {
     let mut colors = resolve_workbench(theme);
     colors.tokens = TOKEN_SCOPES.map(|scopes| {
@@ -475,6 +481,15 @@ pub(crate) mod tests {
     use super::*;
     use verdigris_application::TokenKind as K;
     use verdigris_extensions::ThemeKind;
+
+    #[test]
+    fn mix_moves_toward_the_second_color_and_is_opaque() {
+        let (black, white) = (Color::BLACK, Color::WHITE);
+        assert_eq!(mix(black, white, 0.0), black);
+        assert_eq!(mix(black, white, 1.0), white);
+        let m = mix(black, white.scale_alpha(0.0), 0.25);
+        assert_eq!((m.r, m.a), (0.25, 1.0));
+    }
 
     fn load(label: &str) -> Colors {
         let entry = verdigris_extensions::builtin_themes()
