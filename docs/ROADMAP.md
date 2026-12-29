@@ -40,6 +40,10 @@ Legenda: ✅ selesai · ⏳ berikutnya · ☐ belum
 - ✅ Quick Open (Ctrl+P), Command Palette (Ctrl+Shift+P / F1, `>` di Quick Open), Search di seluruh workspace (Ctrl+Shift+F, di background, hasil bisa diklik)
 - ✅ Mouse di editor: klik, drag untuk seleksi, Shift+klik, Alt+klik (multi-cursor); lebar karakter diukur dari font sistem
 - ✅ Double-click pilih kata; Replace All di Search (buffer untuk file terbuka sebagai satu langkah undo, save atomik untuk lainnya, konfirmasi dua klik); Save As (Ctrl+Shift+S, prompt path di aplikasi, konfirmasi sebelum menimpa)
+- ✅ Layout bisa diatur: sidebar, panel, dan Timeline di-resize dengan drag tepinya (kursor resize, ukuran minimum seperti VS Code); posisi sidebar kiri/kanan (View: Toggle Primary Side Bar Position); menu terbuka saat mouse ditekan dan berpindah dengan klik atau hover; Quick Open tidak lagi berkedip (shadow tiny-skia digambar tanpa clip damage)
+- ☐ Simpan layout (ukuran dan posisi bagian) antar sesi
+- ✅ Terminal terintegrasi ([ADR-0008](adr/0008-integrated-terminal.md)): shell login di pseudo-terminal (ConPTY di Windows), tab TERMINAL di panel (Ctrl+`), warna ANSI/256/truecolor dari tema, ukuran mengikuti panel, scrollback, paste Ctrl+Shift+V, di-spawn saat pertama dibuka
+- ☐ Terminal lanjutan: seleksi dan copy, beberapa terminal, mouse reporting
 - ☐ File watcher (`notify`), dialog file native
 - ✅ Syntax highlighting tree-sitter (Rust, TOML, JSON, Python, JS/JSX, TS/TSX, Bash) dengan warna token VS Code, per jendela layar ([ADR-0004](adr/0004-syntax-highlighting.md)); ketik 6,4 ms/frame
 - ✅ Regresi scroll diperbaiki: 89,5 → 20,8 ms/frame di 1080p (editor lama 18,3 ms). Penyebab: dua lapisan latar penuh di bawah teks yang di-scroll; renderer CPU mengisinya ulang tiap frame. Latar editor kini jadi warna dasar jendela (tema)
@@ -47,7 +51,8 @@ Legenda: ✅ selesai · ⏳ berikutnya · ☐ belum
 - ✅ Quick diff: marker gutter (tambah/ubah/hapus) terhadap versi index, diperbarui saat mengetik; diff view inline dari Source Control (staged: HEAD ↔ index, belum staged: index ↔ buffer), tombol Open File per baris
 - ☐ Git lanjutan: diff side-by-side, revert per hunk, ganti branch, push/pull, discard, file watcher untuk refresh otomatis
 - ☐ Parsing inkremental tree-sitter, Markdown, injection
-- ☐ Loader tema JSON VS Code (JSONC) dan keymap VS Code (`key`/`mac`/`when` subset)
+- ✅ Tema warna VS Code ([ADR-0007](adr/0007-vscode-themes-and-vsix.md)): 10 tema bawaan VS Code dibundel, tema dari ekstensi terpasang (`~/.verdigris`, `~/.vscode`, `~/.vscode-oss`), picker dengan preview langsung (File > Color Theme), disimpan di `settings.json`; key yang tidak diset jatuh ke default registry VS Code
+- ☐ Keymap VS Code (`key`/`mac`/`when` subset), chord `Ctrl+K Ctrl+T`
 
 **Keluar bila**: memenuhi target startup <150 ms dan RAM idle <80 MB (atau target direvisi lewat ADR berdasarkan data ukur).
 
@@ -65,11 +70,11 @@ Legenda: ✅ selesai · ⏳ berikutnya · ☐ belum
 
 ## Fase 4 — AI Agent sidebar
 
-- ☐ `verdigris-ai`: port `LlmProvider`; adapter OpenAI-compatible, Anthropic, dan lokal (endpoint OpenAI-compatible)
-- ☐ Streaming SSE dengan cancel; UI chat di sidebar
+- ✅ `verdigris-ai` ([ADR-0009](adr/0009-ai-chat-and-network.md)): port `LlmProvider`; adapter Anthropic (Claude Opus 5.5, fallback server-side) dan OpenAI-compatible (termasuk Ollama/LM Studio lokal); API key dari environment
+- ✅ Streaming SSE dengan Stop; UI chat di sidebar (Ctrl+Alt+I) dengan file aktif dan seleksi sebagai konteks
 - ☐ Tool calling: read_file, search, write_file (sebagai diff), run_terminal, semuanya dengan konfirmasi user
 - ☐ Diff preview → apply sebagai `Transaction` (bisa di-undo)
-- ☐ Manajemen konteks (selection, file aktif, diagnostics) dengan batas token
+- ⏳ Manajemen konteks: ✅ file aktif (potongan di sekitar kursor bila panjang) dan seleksi; ☐ diagnostics, batas token
 - ☐ Kompatibilitas ACP (Agent Client Protocol) untuk agent eksternal
 
 **Keluar bila**: agent dapat mengusulkan dan menerapkan perubahan multi-file dengan preview + undo, dan RAM idle tidak naik ketika sidebar belum dibuka.
@@ -79,6 +84,8 @@ Legenda: ✅ selesai · ⏳ berikutnya · ☐ belum
 - ☐ Layer 1 lengkap: snippets, TextMate grammar fallback, `package.json` contributes (deklaratif)
 - ☐ Layer 2: runtime WASM (`wasmtime`, component model/WIT) dengan API Verdigris yang ter-sandbox dan berbasis capability
 - ☐ Layer 3: sidecar Node.js Extension Host opsional (JSON-RPC via stdio), shim subset API `vscode`, di-spawn hanya saat ekstensi JS aktif, dengan daftar API yang didukung terdokumentasi
-- ☐ Install `.vsix` (unzip + baca manifest); ekstensi yang memakai API di luar subset ditolak dengan pesan jelas
+- ✅ Install `.vsix` (File > Install Extension from VSIX): ekstrak aman (zip slip, batas ukuran, atomik), tema langsung bisa dipilih ([ADR-0007](adr/0007-vscode-themes-and-vsix.md))
+- ✅ View Extensions: cari dan pasang color theme dari Open VSX (SHA-256 diverifikasi), daftar dan uninstall ekstensi terpasang ([ADR-0007](adr/0007-vscode-themes-and-vsix.md))
+- ☐ Ekstensi selain tema (grammar, snippet, kode JS) dari Open VSX; yang memakai API di luar subset ditolak dengan pesan jelas
 
 **Keluar bila**: satu ekstensi WASM dan satu ekstensi VS Code JS sederhana berjalan, dan tanpa ekstensi JS tidak ada proses Node yang hidup.

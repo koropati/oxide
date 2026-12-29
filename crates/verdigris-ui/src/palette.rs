@@ -16,6 +16,8 @@ const MAX_ITEMS: usize = 60;
 pub enum Target<A> {
     Action(A),
     File(PathBuf),
+    /// Index into the choices of a quick pick.
+    Choice(usize),
 }
 
 pub struct Item<A> {
@@ -31,6 +33,8 @@ pub struct Palette {
     pub selected: usize,
     /// `None` while the workspace file list is still loading.
     pub files: Option<Vec<PathBuf>>,
+    /// A quick pick instead of files and commands: (placeholder, [(label, detail)]).
+    pub choices: Option<(&'static str, Vec<(String, String)>)>,
 }
 
 impl Palette {
@@ -39,17 +43,46 @@ impl Palette {
             query: query.into(),
             selected: 0,
             files,
+            choices: None,
+        }
+    }
+
+    /// A quick pick over `choices`, starting on `selected`.
+    pub fn pick(
+        placeholder: &'static str,
+        choices: Vec<(String, String)>,
+        selected: usize,
+    ) -> Self {
+        Self {
+            query: String::new(),
+            selected,
+            files: None,
+            choices: Some((placeholder, choices)),
         }
     }
 
     pub fn is_commands(&self) -> bool {
-        self.query.starts_with('>')
+        self.choices.is_none() && self.query.starts_with('>')
     }
 
     /// Matching entries, best first. `commands` are (label, keybinding, action).
     pub fn items<A: Copy>(&self, root: &Path, commands: &[(String, String, A)]) -> Vec<Item<A>> {
         let mut scored: Vec<(i32, Item<A>)> = Vec::new();
-        if let Some(query) = self.query.strip_prefix('>') {
+        if let Some((_, choices)) = &self.choices {
+            for (i, (label, detail)) in choices.iter().enumerate() {
+                if let Some((score, matched)) = fuzzy_match(self.query.trim(), label) {
+                    scored.push((
+                        score,
+                        Item {
+                            label: label.clone(),
+                            detail: detail.clone(),
+                            matched,
+                            target: Target::Choice(i),
+                        },
+                    ));
+                }
+            }
+        } else if let Some(query) = self.query.strip_prefix('>') {
             for (label, keys, action) in commands {
                 if let Some((score, matched)) = fuzzy_match(query.trim(), label) {
                     scored.push((
@@ -122,7 +155,9 @@ impl Palette {
         on_submit: M,
         on_pick: impl Fn(Target<A>) -> M + 'a,
     ) -> Element<'a, M> {
-        let placeholder = if self.is_commands() {
+        let placeholder = if let Some((placeholder, _)) = &self.choices {
+            placeholder
+        } else if self.is_commands() {
             "Type a command"
         } else {
             "Search files by name (type > for commands)"
@@ -134,32 +169,36 @@ impl Palette {
             .padding([4, 8])
             .size(13)
             .style(|_, _| text_input::Style {
-                background: Background::Color(theme::INPUT_BG),
+                background: Background::Color(theme::colors().input_bg),
                 border: Border {
-                    color: theme::ACCENT,
+                    color: theme::colors().accent,
                     width: 1.0,
                     radius: 2.0.into(),
                 },
-                icon: theme::FG,
-                placeholder: theme::DESCRIPTION_FG,
-                value: theme::FG,
-                selection: theme::SELECTION,
+                icon: theme::colors().input_fg,
+                placeholder: theme::colors().input_placeholder,
+                value: theme::colors().input_fg,
+                selection: theme::colors().selection,
             });
         let mut list = column![];
         if items.is_empty() {
-            let note = if self.files.is_none() && !self.is_commands() {
+            let note = if self.files.is_none() && !self.is_commands() && self.choices.is_none() {
                 "Loading files…"
             } else {
                 "No matching results"
             };
-            list = list
-                .push(container(text(note).size(13).color(theme::DESCRIPTION_FG)).padding([6, 10]));
+            list = list.push(
+                container(text(note).size(13).color(theme::colors().description_fg))
+                    .padding([6, 10]),
+            );
         }
         for (i, item) in items.into_iter().enumerate() {
             let selected = i == self.selected;
             let line = row![
                 highlighted(&item.label, &item.matched),
-                text(item.detail).size(12).color(theme::DESCRIPTION_FG)
+                text(item.detail)
+                    .size(12)
+                    .color(theme::colors().description_fg)
             ]
             .spacing(8)
             .align_y(iced::Alignment::Center);
@@ -168,7 +207,7 @@ impl Palette {
                     .width(Length::Fill)
                     .padding([3, 10])
                     .on_press(on_pick(item.target))
-                    .style(move |_, status| theme::flat(selected, status, theme::FG)),
+                    .style(move |_, status| theme::flat(selected, status, theme::colors().fg)),
             );
         }
         container(
@@ -181,17 +220,15 @@ impl Palette {
         .width(600)
         .max_height(420)
         .style(|_| container::Style {
-            background: Some(Background::Color(theme::QUICK_INPUT_BG)),
+            background: Some(Background::Color(theme::colors().quick_input_bg)),
             border: Border {
-                color: theme::WIDGET_BORDER,
+                color: theme::colors().widget_border,
                 width: 1.0,
                 radius: 6.0.into(),
             },
-            shadow: iced::Shadow {
-                color: iced::Color::from_rgba8(0, 0, 0, 0.36),
-                offset: iced::Vector::new(0.0, 0.0),
-                blur_radius: 8.0,
-            },
+            // LIMIT: no drop shadow. iced_tiny_skia 0.14 draws shadows without the
+            // damage clip, so each partial redraw (caret blink, hover) darkened the
+            // list until a full repaint: visible flicker. Restore once fixed upstream.
             ..Default::default()
         })
         .into()
@@ -207,9 +244,9 @@ fn highlighted<'a, M: 'a>(label: &str, matched: &[usize]) -> Element<'a, M> {
         let hit = matched.contains(&i);
         if hit != run_hit && !run.is_empty() {
             parts = parts.push(text(std::mem::take(&mut run)).size(13).color(if run_hit {
-                theme::LIST_HIGHLIGHT
+                theme::colors().list_highlight
             } else {
-                theme::FG
+                theme::colors().fg
             }));
         }
         run_hit = hit;
@@ -217,9 +254,9 @@ fn highlighted<'a, M: 'a>(label: &str, matched: &[usize]) -> Element<'a, M> {
     }
     if !run.is_empty() {
         parts = parts.push(text(run).size(13).color(if run_hit {
-            theme::LIST_HIGHLIGHT
+            theme::colors().list_highlight
         } else {
-            theme::FG
+            theme::colors().fg
         }));
     }
     parts.into()
@@ -265,6 +302,31 @@ mod tests {
                 .len()
                 == 2
         );
+    }
+
+    #[test]
+    fn quick_pick_filters_choices_and_keeps_their_order() {
+        let choices = vec![
+            ("Dark Modern".to_string(), "Dark".to_string()),
+            ("Light Modern".into(), "Light".into()),
+            ("One Dark Pro".into(), "Dark · One Dark Pro".into()),
+        ];
+        let mut p = Palette::pick("Select Color Theme", choices, 1);
+        assert_eq!(p.selected, 1);
+        assert!(!p.is_commands());
+        let all = p.items::<u8>(Path::new("/"), &[]);
+        let targets: Vec<_> = all.iter().map(|i| i.target.clone()).collect();
+        assert_eq!(
+            targets,
+            [Target::Choice(0), Target::Choice(1), Target::Choice(2)]
+        );
+        p.query = "dark".into();
+        let dark = p.items::<u8>(Path::new("/"), &[]);
+        assert_eq!(dark.len(), 2);
+        assert!(dark.iter().all(|i| i.label.contains("Dark")));
+        // A leading '>' is just text in a quick pick, not the command list.
+        p.query = ">".into();
+        assert!(p.items::<u8>(Path::new("/"), &[]).is_empty());
     }
 
     #[test]

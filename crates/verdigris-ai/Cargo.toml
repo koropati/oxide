@@ -1,0 +1,15 @@
+[package]
+name = "verdigris-ai"
+description = "AI chat providers for Verdigris: Anthropic Messages API and OpenAI-compatible endpoints, streamed (ADR-0009)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+serde_json.workspace = true
+ureq.workspace = true
+verdigris-application.workspace = true
+
+[lints]
+workspace = true

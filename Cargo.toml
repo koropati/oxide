@@ -9,12 +9,15 @@ license = "MIT OR Apache-2.0"
 rust-version = "1.88"
 
 [workspace.dependencies]
+verdigris-ai = { path = "crates/verdigris-ai" }
 verdigris-application = { path = "crates/verdigris-application" }
 verdigris-domain = { path = "crates/verdigris-domain" }
+verdigris-extensions = { path = "crates/verdigris-extensions" }
 verdigris-fs = { path = "crates/verdigris-fs" }
 verdigris-git = { path = "crates/verdigris-git" }
 verdigris-lsp = { path = "crates/verdigris-lsp" }
 verdigris-syntax = { path = "crates/verdigris-syntax" }
+verdigris-terminal = { path = "crates/verdigris-terminal" }
 # cr_lines only: LSP counts exactly \n, \r\n, \r as line breaks (not FF/VT/NEL/U+2028).
 # Disabling defaults also drops simd, so it is re-enabled explicitly.
 criterion = { version = "0.8.2", default-features = false, features = ["cargo_bench_support"] }
@@ -32,6 +35,18 @@ tree-sitter-rust = "0.24.2"
 tree-sitter-toml-ng = "0.7.0"
 tree-sitter-typescript = "0.23.2"
 serde_json = "1.0.157"
+# Integrated terminal (ADR-0008): OS pseudo-terminals (ConPTY on Windows) and a VT parser.
+portable-pty = "0.9.0"
+# HTTPS for the AI chat and Open VSX (ADR-0009): blocking ureq on rustls with its
+# default aws-lc-rs backend (post-quantum key exchange; ring's provider is deprecated
+# for lacking it), Mozilla roots. No gzip: responses are small or already compressed.
+ureq = { version = "3.6.1", default-features = false, features = ["rustls"] }
+# SHA-256 of Open VSX downloads: the crypto library rustls already brings in.
+aws-lc-rs = "1.20"
+vt100 = "0.18.1"
+# .vsix (zip) reading only: deflate through flate2's pure-Rust backend (ADR-0007).
+zip = { version = "9.7.3", default-features = false, features = ["deflate-flate2"] }
+flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
 ropey = { version = "1.6.1", default-features = false, features = ["cr_lines", "simd"] }
 thiserror = "2.0.24"
 unicode-segmentation = "1.14.0"

@@ -1,57 +1,261 @@
-//! VS Code "Dark Modern" look. Colors come from the VS Code sources, not guesses:
-//! extensions/theme-defaults/themes/dark_modern.json (and the dark_plus/dark_vs
-//! files it includes), with unset keys taken from the defaults registered in
-//! src/vs/platform/theme/common/colors/*.ts.
+//! Workbench colors from the active VS Code color theme (ADR-0007). Each
+//! color reads the theme's keys in order and falls back to VS Code's own
+//! registry default for the theme's kind (src/vs/platform/theme/common/colors/*.ts,
+//! src/vs/workbench/common/theme.ts), so a theme that sets few keys still
+//! looks like it does in VS Code. Dark Modern, bundled, is the default.
+
+use std::sync::{Arc, LazyLock, RwLock};
 
 use iced::widget::{button, container, text};
 use iced::{Background, Border, Color, Font};
+use verdigris_extensions::{ColorTheme, Rgba};
 
 const fn rgb(hex: u32) -> Color {
     Color::from_rgb8((hex >> 16) as u8, (hex >> 8) as u8, hex as u8)
 }
 
-/// titleBar / activityBar / sideBar / panel / statusBar / inactive tab background.
-pub const CHROME: Color = rgb(0x181818);
-/// titleBar.border, sideBar.border, panel.border, tab.border, statusBar.border.
-pub const BORDER: Color = rgb(0x2b2b2b);
-pub const EDITOR_BG: Color = rgb(0x1f1f1f);
-pub const FG: Color = rgb(0xcccccc);
-pub const TAB_ACTIVE_FG: Color = rgb(0xffffff);
-pub const TAB_INACTIVE_FG: Color = rgb(0x9d9d9d);
-pub const ACTIVITY_FG: Color = rgb(0xd7d7d7);
-pub const ACTIVITY_INACTIVE_FG: Color = rgb(0x868686);
-/// focusBorder, activityBar.activeBorder, tab.activeBorderTop, panelTitle.activeBorder.
-pub const ACCENT: Color = rgb(0x0078d4);
-pub const LINE_NUMBER: Color = rgb(0x6e7681);
-pub const LINE_NUMBER_ACTIVE: Color = rgb(0xcccccc);
-pub const LINE_HIGHLIGHT_BORDER: Color = rgb(0x282828);
-pub const SELECTION: Color = rgb(0x264f78);
-pub const CURSOR: Color = rgb(0xaeafad);
-pub const LIST_ACTIVE: Color = rgb(0x04395e);
-pub const LIST_HOVER: Color = rgb(0x2a2d2e);
-pub const LIST_HIGHLIGHT: Color = rgb(0x2aaaff);
-pub const INPUT_BG: Color = rgb(0x313131);
-pub const INPUT_BORDER: Color = rgb(0x3c3c3c);
-pub const QUICK_INPUT_BG: Color = rgb(0x222222);
-pub const WIDGET_BORDER: Color = rgb(0x313131);
-pub const MENU_BG: Color = rgb(0x1f1f1f);
-/// editor.findMatchHighlightBackground (#EA5C0055).
-pub const FIND_MATCH: Color = Color::from_rgba8(0xea, 0x5c, 0x00, 0x55 as f32 / 255.0);
-pub const DESCRIPTION_FG: Color = rgb(0x9d9d9d);
+fn from_rgba(c: Rgba) -> Color {
+    Color::from_rgba8(c.r, c.g, c.b, f32::from(c.a) / 255.0)
+}
 
-/// The app theme: the window is cleared to the editor background, so the
+fn alpha(c: Color, a: f32) -> Color {
+    Color { a: c.a * a, ..c }
+}
+
+/// (dark default, light default). High contrast themes use the dark or light column.
+// LIMIT: VS Code has separate hcDark/hcLight defaults; its HC themes set nearly every key.
+type Fallback = (Color, Color);
+
+const fn dl(dark: u32, light: u32) -> Fallback {
+    (rgb(dark), rgb(light))
+}
+
+fn same(c: Color) -> Fallback {
+    (c, c)
+}
+
+macro_rules! colors {
+    ($( $(#[$doc:meta])* $field:ident: [$($key:literal),+] or $fallback:expr; )*) => {
+        /// The resolved colors of one theme.
+        #[derive(Debug, Clone, PartialEq)]
+        pub struct Colors {
+            $( $(#[$doc])* pub $field: Color, )*
+            /// Indexed by `token_index`.
+            pub tokens: [Color; TOKEN_SCOPES.len()],
+        }
+
+        /// Fields resolve in order, so a fallback may use the ones above it.
+        fn resolve_workbench(theme: &ColorTheme) -> Colors {
+            let light = theme.kind.is_light();
+            $(
+                let $field = [$($key),+]
+                    .iter()
+                    .find_map(|k| theme.color(k))
+                    .map(from_rgba)
+                    .unwrap_or_else(|| {
+                        let (dark, lightc): Fallback = $fallback;
+                        if light { lightc } else { dark }
+                    });
+            )*
+            Colors { $($field,)* tokens: [Color::BLACK; TOKEN_SCOPES.len()] }
+        }
+    };
+}
+
+pub fn resolve(theme: &ColorTheme) -> Colors {
+    let mut colors = resolve_workbench(theme);
+    colors.tokens = TOKEN_SCOPES.map(|scopes| {
+        scopes
+            .iter()
+            .find_map(|s| theme.token_foreground(s))
+            .map_or(colors.editor_fg, from_rgba)
+    });
+    colors
+}
+
+colors! {
+    editor_bg: ["editor.background"] or dl(0x1e1e1e, 0xffffff);
+    fg: ["foreground"] or dl(0xcccccc, 0x616161);
+    editor_fg: ["editor.foreground"] or dl(0xbbbbbb, 0x333333);
+    description_fg: ["descriptionForeground"] or (alpha(fg, 0.7), rgb(0x717171));
+    /// focusBorder: focused inputs.
+    accent: ["focusBorder"] or dl(0x007fd4, 0x0090f1);
+    /// Separators between parts (side bar, panel, title and status bars).
+    border: ["sideBar.border", "panel.border", "editorGroup.border"] or dl(0x444444, 0xe7e7e7);
+    title_bg: ["titleBar.activeBackground"] or dl(0x3c3c3c, 0xdddddd);
+    title_fg: ["titleBar.activeForeground"] or dl(0xcccccc, 0x333333);
+    activity_bg: ["activityBar.background"] or dl(0x333333, 0x2c2c2c);
+    activity_fg: ["activityBar.foreground"] or dl(0xffffff, 0xffffff);
+    activity_inactive_fg: ["activityBar.inactiveForeground"] or same(alpha(activity_fg, 0.4));
+    activity_indicator: ["activityBar.activeBorder"] or same(activity_fg);
+    badge_bg: ["activityBarBadge.background"] or dl(0x007acc, 0x007acc);
+    badge_fg: ["activityBarBadge.foreground"] or dl(0xffffff, 0xffffff);
+    button_bg: ["button.background"] or dl(0x0e639c, 0x007acc);
+    button_fg: ["button.foreground"] or dl(0xffffff, 0xffffff);
+    button_hover_bg: ["button.hoverBackground"] or same(button_bg);
+    sidebar_bg: ["sideBar.background"] or dl(0x252526, 0xf3f3f3);
+    sidebar_fg: ["sideBar.foreground"] or same(fg);
+    panel_bg: ["panel.background"] or same(editor_bg);
+    panel_title_fg: ["panelTitle.activeForeground"] or dl(0xe7e7e7, 0x424242);
+    panel_title_inactive_fg: ["panelTitle.inactiveForeground"]
+        or (alpha(panel_title_fg, 0.6), alpha(panel_title_fg, 0.75));
+    panel_title_border: ["panelTitle.activeBorder"] or same(panel_title_fg);
+    status_bg: ["statusBar.background"] or dl(0x007acc, 0x007acc);
+    status_fg: ["statusBar.foreground"] or dl(0xffffff, 0xffffff);
+    tabs_bg: ["editorGroupHeader.tabsBackground"] or dl(0x252526, 0xf3f3f3);
+    tab_active_bg: ["tab.activeBackground"] or same(editor_bg);
+    tab_active_fg: ["tab.activeForeground"] or dl(0xffffff, 0x333333);
+    tab_inactive_bg: ["tab.inactiveBackground"] or dl(0x2d2d2d, 0xececec);
+    tab_inactive_fg: ["tab.inactiveForeground"]
+        or (alpha(tab_active_fg, 0.5), alpha(tab_active_fg, 0.7));
+    tab_active_border_top: ["tab.activeBorderTop"] or same(Color::TRANSPARENT);
+    breadcrumb_fg: ["breadcrumb.foreground"] or same(alpha(fg, 0.8));
+    line_number: ["editorLineNumber.foreground"] or dl(0x858585, 0x237893);
+    line_number_active: ["editorLineNumber.activeForeground", "editorActiveLineNumber.foreground"]
+        or dl(0xc6c6c6, 0x0b216f);
+    line_highlight_border: ["editor.lineHighlightBorder"] or dl(0x282828, 0xeeeeee);
+    selection: ["editor.selectionBackground"] or dl(0x264f78, 0xadd6ff);
+    cursor: ["editorCursor.foreground"] or dl(0xaeafad, 0x000000);
+    list_active: ["list.activeSelectionBackground"] or dl(0x04395e, 0x0060c0);
+    list_active_fg: ["list.activeSelectionForeground"] or dl(0xffffff, 0xffffff);
+    list_hover: ["list.hoverBackground"] or dl(0x2a2d2e, 0xf0f0f0);
+    list_highlight: ["list.highlightForeground"] or dl(0x2aaaff, 0x0066bf);
+    input_bg: ["input.background"] or dl(0x3c3c3c, 0xffffff);
+    input_fg: ["input.foreground"] or same(fg);
+    input_border: ["input.border"] or same(Color::TRANSPARENT);
+    input_placeholder: ["input.placeholderForeground"] or same(alpha(fg, 0.5));
+    widget_bg: ["editorWidget.background"] or dl(0x252526, 0xf3f3f3);
+    widget_fg: ["editorWidget.foreground"] or same(fg);
+    /// editorWidget.border: hover and completion cards.
+    widget_edge: ["editorWidget.border"] or same(alpha(widget_fg, 0.2));
+    /// widget.border: quick input, menus.
+    widget_border: ["widget.border"] or same(Color::TRANSPARENT);
+    quick_input_bg: ["quickInput.background"] or same(widget_bg);
+    menu_bg: ["menu.background", "dropdown.background"] or dl(0x3c3c3c, 0xffffff);
+    menu_fg: ["menu.foreground", "dropdown.foreground"] or (rgb(0xf0f0f0), fg);
+    menu_selection_bg: ["menu.selectionBackground"] or same(list_hover);
+    find_match: ["editor.findMatchHighlightBackground"]
+        or same(Color::from_rgba8(0xea, 0x5c, 0x00, 0x55 as f32 / 255.0));
+    error: ["editorError.foreground"] or dl(0xf14c4c, 0xe51400);
+    warning: ["editorWarning.foreground"] or dl(0xcca700, 0xbf8803);
+    info: ["editorInfo.foreground"] or dl(0x59a4f9, 0x0063d3);
+    diff_inserted: ["diffEditor.insertedLineBackground"] or same(Color::from_rgba8(155, 185, 85, 0.2));
+    diff_removed: ["diffEditor.removedLineBackground"] or same(Color::from_rgba8(255, 0, 0, 0.2));
+    gutter_added: ["editorGutter.addedBackground"] or dl(0x487e02, 0x48985d);
+    gutter_modified: ["editorGutter.modifiedBackground"] or dl(0x1b81a8, 0x2090d3);
+    gutter_deleted: ["editorGutter.deletedBackground"] or same(error);
+    git_added: ["gitDecoration.addedResourceForeground"] or dl(0x81b88b, 0x587c0c);
+    git_modified: ["gitDecoration.modifiedResourceForeground"] or dl(0xe2c08d, 0x895503);
+    git_deleted: ["gitDecoration.deletedResourceForeground"] or dl(0xc74e39, 0xad0707);
+    git_untracked: ["gitDecoration.untrackedResourceForeground"] or dl(0x73c991, 0x007100);
+    git_renamed: ["gitDecoration.renamedResourceForeground"] or dl(0x73c991, 0x007100);
+    git_conflicted: ["gitDecoration.conflictingResourceForeground"] or dl(0xe4676b, 0xad0707);
+    sym_method: ["symbolIcon.methodForeground"] or dl(0xb180d7, 0x652d90);
+    sym_field: ["symbolIcon.fieldForeground"] or dl(0x75beff, 0x007acc);
+    sym_variable: ["symbolIcon.variableForeground"] or dl(0x75beff, 0x007acc);
+    sym_class: ["symbolIcon.classForeground"] or dl(0xee9d28, 0xd67e00);
+    sym_interface: ["symbolIcon.interfaceForeground"] or dl(0x75beff, 0x007acc);
+    sym_enum: ["symbolIcon.enumeratorForeground"] or dl(0xee9d28, 0xd67e00);
+    terminal_bg: ["terminal.background"] or same(panel_bg);
+    terminal_fg: ["terminal.foreground"] or dl(0xcccccc, 0x333333);
+    terminal_cursor: ["terminalCursor.foreground"] or same(terminal_fg);
+    ansi_black: ["terminal.ansiBlack"] or dl(0x000000, 0x000000);
+    ansi_red: ["terminal.ansiRed"] or dl(0xcd3131, 0xcd3131);
+    ansi_green: ["terminal.ansiGreen"] or dl(0x0dbc79, 0x107c10);
+    ansi_yellow: ["terminal.ansiYellow"] or dl(0xe5e510, 0x949800);
+    ansi_blue: ["terminal.ansiBlue"] or dl(0x2472c8, 0x0451a5);
+    ansi_magenta: ["terminal.ansiMagenta"] or dl(0xbc3fbc, 0xbc05bc);
+    ansi_cyan: ["terminal.ansiCyan"] or dl(0x11a8cd, 0x0598bc);
+    ansi_white: ["terminal.ansiWhite"] or dl(0xe5e5e5, 0x555555);
+    ansi_bright_black: ["terminal.ansiBrightBlack"] or dl(0x666666, 0x666666);
+    ansi_bright_red: ["terminal.ansiBrightRed"] or dl(0xf14c4c, 0xf14c4c);
+    ansi_bright_green: ["terminal.ansiBrightGreen"] or dl(0x23d18b, 0x14ce14);
+    ansi_bright_yellow: ["terminal.ansiBrightYellow"] or dl(0xf5f543, 0xb5ba00);
+    ansi_bright_blue: ["terminal.ansiBrightBlue"] or dl(0x3b8eea, 0x3b8eea);
+    ansi_bright_magenta: ["terminal.ansiBrightMagenta"] or dl(0xd670d6, 0xd670d6);
+    ansi_bright_cyan: ["terminal.ansiBrightCyan"] or dl(0x29b8db, 0x29b8db);
+    ansi_bright_white: ["terminal.ansiBrightWhite"] or dl(0xe5e5e5, 0xa5a5a5);
+}
+
+/// TextMate scopes asked of the theme per token kind, most specific first;
+/// a token no rule colors gets editor.foreground.
+const TOKEN_SCOPES: [&[&str]; 13] = [
+    &["comment"],
+    &["string"],
+    &["constant.character.escape"],
+    &["constant.numeric"],
+    &["keyword"],
+    &["entity.name.function"],
+    &["entity.name.type"],
+    &["variable"],
+    &["variable.other.property", "variable"],
+    &["variable.other.constant", "variable"],
+    &["constant.language"],
+    &["keyword.operator"],
+    &["entity.name.label"],
+];
+
+fn token_index(kind: verdigris_application::TokenKind) -> usize {
+    use verdigris_application::TokenKind as K;
+    match kind {
+        K::Comment => 0,
+        K::String => 1,
+        K::Escape => 2,
+        K::Number => 3,
+        K::Keyword => 4,
+        K::Function => 5,
+        K::Type => 6,
+        K::Variable => 7,
+        K::Property => 8,
+        K::Constant => 9,
+        K::Builtin => 10,
+        K::Operator => 11,
+        K::Label => 12,
+    }
+}
+
+/// The active theme's colors. Read from the view on every redraw; a theme
+/// switch replaces them as a whole.
+static CURRENT: LazyLock<RwLock<Arc<Colors>>> = LazyLock::new(|| {
+    let colors = verdigris_extensions::default_theme()
+        .load()
+        .map(|t| resolve(&t))
+        .unwrap_or_else(|_| resolve(&ColorTheme::default()));
+    RwLock::new(Arc::new(colors))
+});
+
+pub fn colors() -> Arc<Colors> {
+    match CURRENT.read() {
+        Ok(c) => Arc::clone(&c),
+        Err(poisoned) => Arc::clone(&poisoned.into_inner()),
+    }
+}
+
+pub fn set_colors(colors: Colors) {
+    let colors = Arc::new(colors);
+    match CURRENT.write() {
+        Ok(mut c) => *c = colors,
+        Err(poisoned) => *poisoned.into_inner() = colors,
+    }
+}
+
+/// iced's theme: the window is cleared to the editor background, so the
 /// editor and the window need no background fills of their own. Fills under
 /// the scrolling text are repainted every frame on the CPU renderer.
-pub fn palette() -> iced::theme::Palette {
-    iced::theme::Palette {
-        background: EDITOR_BG,
-        text: FG,
-        primary: ACCENT,
-        // Used only by iced's built-in widget styles; VS Code's test/warning/error hues.
-        success: rgb(0x73c991),
-        warning: rgb(0xcca700),
-        danger: rgb(0xf14c4c),
-    }
+pub fn iced_theme(name: &str) -> iced::Theme {
+    let c = colors();
+    iced::Theme::custom(
+        name.to_string(),
+        iced::theme::Palette {
+            background: c.editor_bg,
+            text: c.fg,
+            primary: c.accent,
+            // Used only by iced's built-in widget styles.
+            success: c.git_added,
+            warning: c.warning,
+            danger: c.error,
+        },
+    )
 }
 
 /// Codicons (CC BY 4.0, see assets/CODICONS-LICENSE.md), loaded in `main`.
@@ -90,6 +294,17 @@ pub mod glyph {
     pub const WARNING: char = '\u{ea6c}';
     pub const INFO: char = '\u{ea74}';
     pub const GO_TO_FILE: char = '\u{ea94}';
+    pub const ACCOUNT: char = '\u{eb99}';
+    pub const SPARKLE: char = '\u{ec10}';
+    pub const SEND: char = '\u{ec0f}';
+    pub const STOP_CIRCLE: char = '\u{eba5}';
+    pub const CLEAR_ALL: char = '\u{eabf}';
+    pub const FILE: char = '\u{eae9}';
+    pub const CHAT: char = '\u{eac7}';
+    pub const EXTENSIONS: char = '\u{eae6}';
+    pub const CLOUD_DOWNLOAD: char = '\u{eac2}';
+    pub const TRASH: char = '\u{ea81}';
+    pub const VERIFIED: char = '\u{ebe9}';
 }
 
 pub fn icon<'a>(glyph: char, size: impl Into<iced::Pixels>) -> text::Text<'a> {
@@ -117,12 +332,13 @@ pub fn bordered(background: Color, border: Color) -> container::Style {
 
 /// Flat, borderless button: list rows, menu items, icon buttons.
 pub fn flat(selected: bool, status: button::Status, text_color: Color) -> button::Style {
-    let background = match (selected, status) {
-        (true, _) => Some(Background::Color(LIST_ACTIVE)),
+    let c = colors();
+    let (background, text_color) = match (selected, status) {
+        (true, _) => (Some(Background::Color(c.list_active)), c.list_active_fg),
         (false, button::Status::Hovered | button::Status::Pressed) => {
-            Some(Background::Color(LIST_HOVER))
+            (Some(Background::Color(c.list_hover)), text_color)
         }
-        _ => None,
+        _ => (None, text_color),
     };
     button::Style {
         background,
@@ -131,66 +347,65 @@ pub fn flat(selected: bool, status: button::Status, text_color: Color) -> button
     }
 }
 
-/// Token colors from VS Code's dark_plus/dark_vs `tokenColors` (inherited by
-/// Dark Modern), matched to the closest TextMate scope.
-pub fn token_color(kind: verdigris_application::TokenKind) -> Color {
-    use verdigris_application::TokenKind as K;
-    match kind {
-        K::Comment => rgb(0x6a9955),                // comment
-        K::String => rgb(0xce9178),                 // string
-        K::Escape => rgb(0xd7ba7d),                 // constant.character.escape
-        K::Number => rgb(0xb5cea8),                 // constant.numeric
-        K::Keyword | K::Builtin => rgb(0x569cd6),   // keyword, constant.language, variable.language
-        K::Function => rgb(0xdcdcaa),               // entity.name.function
-        K::Type => rgb(0x4ec9b0),                   // entity.name.type
-        K::Variable | K::Property => rgb(0x9cdcfe), // variable, support.type.property-name
-        K::Constant => rgb(0x4fc1ff),               // variable.other.constant
-        K::Operator => rgb(0xd4d4d4),               // keyword.operator
-        K::Label => rgb(0xc8c8c8),                  // entity.name.label
+impl Colors {
+    /// ANSI color 0..=15 (`terminal.ansi*`).
+    pub fn ansi(&self, index: u8) -> Color {
+        match index {
+            0 => self.ansi_black,
+            1 => self.ansi_red,
+            2 => self.ansi_green,
+            3 => self.ansi_yellow,
+            4 => self.ansi_blue,
+            5 => self.ansi_magenta,
+            6 => self.ansi_cyan,
+            7 => self.ansi_white,
+            8 => self.ansi_bright_black,
+            9 => self.ansi_bright_red,
+            10 => self.ansi_bright_green,
+            11 => self.ansi_bright_yellow,
+            12 => self.ansi_bright_blue,
+            13 => self.ansi_bright_magenta,
+            14 => self.ansi_bright_cyan,
+            _ => self.ansi_bright_white,
+        }
+    }
+
+    /// A token's color from the theme's `tokenColors` (see `TOKEN_SCOPES`).
+    pub fn token(&self, kind: verdigris_application::TokenKind) -> Color {
+        self.tokens[token_index(kind)]
     }
 }
-
-/// gitDecoration.*ResourceForeground defaults from VS Code's git extension.
-/// editorWidget.background (Dark Modern) and editorWidget.border.
-pub const WIDGET_BG: Color = rgb(0x202020);
-pub const WIDGET_EDGE: Color = rgb(0x454545);
 
 /// Completion icon and its symbolIcon.*Foreground color (VS Code defaults;
 /// constants, modules, keywords and snippets use the plain foreground).
 pub fn completion_icon(kind: verdigris_application::CompletionKind) -> (char, Color) {
     use verdigris_application::CompletionKind as K;
-    let purple = rgb(0xb180d7);
-    let blue = rgb(0x75beff);
-    let orange = rgb(0xee9d28);
+    let c = colors();
     match kind {
-        K::Function => (glyph::SYMBOL_METHOD, purple),
-        K::Field => (glyph::SYMBOL_FIELD, blue),
-        K::Variable => (glyph::SYMBOL_VARIABLE, blue),
-        K::Type => (glyph::SYMBOL_CLASS, orange),
-        K::Interface => (glyph::SYMBOL_INTERFACE, blue),
-        K::Enum => (glyph::SYMBOL_ENUM, orange),
-        K::Constant => (glyph::SYMBOL_CONSTANT, FG),
-        K::Module => (glyph::SYMBOL_NAMESPACE, FG),
-        K::Keyword => (glyph::SYMBOL_KEYWORD, FG),
-        K::Snippet => (glyph::SYMBOL_SNIPPET, FG),
-        K::Other => (glyph::SYMBOL_MISC, FG),
+        K::Function => (glyph::SYMBOL_METHOD, c.sym_method),
+        K::Field => (glyph::SYMBOL_FIELD, c.sym_field),
+        K::Variable => (glyph::SYMBOL_VARIABLE, c.sym_variable),
+        K::Type => (glyph::SYMBOL_CLASS, c.sym_class),
+        K::Interface => (glyph::SYMBOL_INTERFACE, c.sym_interface),
+        K::Enum => (glyph::SYMBOL_ENUM, c.sym_enum),
+        K::Constant => (glyph::SYMBOL_CONSTANT, c.fg),
+        K::Module => (glyph::SYMBOL_NAMESPACE, c.fg),
+        K::Keyword => (glyph::SYMBOL_KEYWORD, c.fg),
+        K::Snippet => (glyph::SYMBOL_SNIPPET, c.fg),
+        K::Other => (glyph::SYMBOL_MISC, c.fg),
     }
 }
-
-/// editorError/Warning/Info.foreground (also the Problems panel icons).
-pub const ERROR: Color = rgb(0xf14c4c);
-pub const WARNING: Color = rgb(0xcca700);
-pub const INFO: Color = rgb(0x59a4f9);
 
 /// A 2px line in the severity's color (editorError/Warning/Info.foreground) at
 /// the bottom of a text span: a gradient, so the text keeps its own color.
 // LIMIT: straight, not wavy like VS Code's squiggles.
 pub fn squiggle(severity: verdigris_application::Severity) -> Background {
     use verdigris_application::Severity as S;
+    let c = colors();
     let color = match severity {
-        S::Error => ERROR,
-        S::Warning => WARNING,
-        S::Information | S::Hint => INFO,
+        S::Error => c.error,
+        S::Warning => c.warning,
+        S::Information | S::Hint => c.info,
     };
     let clear = Color::TRANSPARENT;
     // Pointing down: offset 0 is the top of the line, 1 the bottom.
@@ -205,27 +420,194 @@ pub fn squiggle(severity: verdigris_application::Severity) -> Background {
     ))
 }
 
-/// diffEditor.insertedLineBackground / removedLineBackground (VS Code defaults).
-pub const DIFF_INSERTED: Color = Color::from_rgba8(155, 185, 85, 0.2);
-pub const DIFF_REMOVED: Color = Color::from_rgba8(255, 0, 0, 0.2);
-
-/// editorGutter.{added,modified,deleted}Background (Dark Modern).
 pub fn gutter_color(kind: verdigris_application::LineChangeKind) -> Color {
     use verdigris_application::LineChangeKind as K;
+    let c = colors();
     match kind {
-        K::Added => rgb(0x2ea043),
-        K::Modified => rgb(0x0078d4),
-        K::Deleted => rgb(0xf85149),
+        K::Added => c.gutter_added,
+        K::Modified => c.gutter_modified,
+        K::Deleted => c.gutter_deleted,
     }
 }
 
+/// gitDecoration.*ResourceForeground (defaults from VS Code's git extension).
 pub fn git_color(kind: verdigris_application::ChangeKind) -> Color {
     use verdigris_application::ChangeKind as K;
+    let c = colors();
     match kind {
-        K::Modified => rgb(0xe2c08d),
-        K::Added => rgb(0x81b88b),
-        K::Deleted => rgb(0xc74e39),
-        K::Renamed | K::Untracked => rgb(0x73c991),
-        K::Conflicted => rgb(0xe4676b),
+        K::Modified => c.git_modified,
+        K::Added => c.git_added,
+        K::Deleted => c.git_deleted,
+        K::Renamed => c.git_renamed,
+        K::Untracked => c.git_untracked,
+        K::Conflicted => c.git_conflicted,
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use verdigris_application::TokenKind as K;
+    use verdigris_extensions::ThemeKind;
+
+    fn load(label: &str) -> Colors {
+        let entry = verdigris_extensions::builtin_themes()
+            .into_iter()
+            .find(|t| t.label == label)
+            .unwrap();
+        resolve(&entry.load().unwrap())
+    }
+
+    /// Dark Modern from its JSON must look exactly as the hand-copied colors did.
+    #[test]
+    fn dark_modern_matches_the_previous_hardcoded_look() {
+        let c = load("Dark Modern");
+        let chrome = rgb(0x181818);
+        for (name, got) in [
+            ("title", c.title_bg),
+            ("activity", c.activity_bg),
+            ("side bar", c.sidebar_bg),
+            ("panel", c.panel_bg),
+            ("status", c.status_bg),
+            ("tabs", c.tabs_bg),
+            ("inactive tab", c.tab_inactive_bg),
+        ] {
+            assert_eq!(got, chrome, "{name}");
+        }
+        let accent = rgb(0x0078d4);
+        for got in [
+            c.accent,
+            c.activity_indicator,
+            c.tab_active_border_top,
+            c.panel_title_border,
+            c.badge_bg,
+            c.button_bg,
+            c.gutter_modified,
+        ] {
+            assert_eq!(got, accent);
+        }
+        let expected = [
+            (c.border, 0x2b2b2b),
+            (c.editor_bg, 0x1f1f1f),
+            (c.tab_active_bg, 0x1f1f1f),
+            (c.fg, 0xcccccc),
+            (c.tab_active_fg, 0xffffff),
+            (c.tab_inactive_fg, 0x9d9d9d),
+            (c.activity_fg, 0xd7d7d7),
+            (c.activity_inactive_fg, 0x868686),
+            (c.line_number, 0x6e7681),
+            (c.line_number_active, 0xcccccc),
+            (c.line_highlight_border, 0x282828),
+            (c.selection, 0x264f78),
+            (c.cursor, 0xaeafad),
+            (c.list_active, 0x04395e),
+            (c.list_hover, 0x2a2d2e),
+            (c.list_highlight, 0x2aaaff),
+            (c.input_bg, 0x313131),
+            (c.input_border, 0x3c3c3c),
+            (c.quick_input_bg, 0x222222),
+            (c.widget_border, 0x313131),
+            (c.menu_bg, 0x1f1f1f),
+            (c.description_fg, 0x9d9d9d),
+            (c.widget_bg, 0x202020),
+            (c.error, 0xf14c4c),
+            (c.warning, 0xcca700),
+            (c.info, 0x59a4f9),
+            (c.gutter_added, 0x2ea043),
+            (c.gutter_deleted, 0xf85149),
+            (c.git_modified, 0xe2c08d),
+            (c.git_added, 0x81b88b),
+            (c.git_deleted, 0xc74e39),
+            (c.git_untracked, 0x73c991),
+            (c.git_conflicted, 0xe4676b),
+            (c.button_hover_bg, 0x026ec1),
+            (c.badge_fg, 0xffffff),
+            (c.button_fg, 0xffffff),
+            (c.sym_method, 0xb180d7),
+            (c.sym_field, 0x75beff),
+            (c.sym_class, 0xee9d28),
+        ];
+        for (i, (got, hex)) in expected.into_iter().enumerate() {
+            assert_eq!(got, rgb(hex), "row {i}: expected {hex:06x}");
+        }
+        assert_eq!(
+            c.find_match,
+            Color::from_rgba8(0xea, 0x5c, 0x00, 0x55 as f32 / 255.0)
+        );
+        // editorWidget.border: VS Code's default is the widget text at 20%
+        // (the old hand-picked #454545 approximated it over #202020).
+        assert_eq!(c.widget_edge, alpha(rgb(0xcccccc), 0.2));
+        assert_eq!(c.diff_inserted, Color::from_rgba8(155, 185, 85, 0.2));
+        assert_eq!(c.diff_removed, Color::from_rgba8(255, 0, 0, 0.2));
+        let token = |k| c.token(k);
+        for (kind, hex) in [
+            (K::Comment, 0x6a9955),
+            (K::String, 0xce9178),
+            (K::Escape, 0xd7ba7d),
+            (K::Number, 0xb5cea8),
+            (K::Keyword, 0x569cd6),
+            (K::Builtin, 0x569cd6),
+            (K::Function, 0xdcdcaa),
+            (K::Type, 0x4ec9b0),
+            (K::Variable, 0x9cdcfe),
+            (K::Property, 0x9cdcfe),
+            (K::Constant, 0x4fc1ff),
+            (K::Operator, 0xd4d4d4),
+            (K::Label, 0xc8c8c8),
+        ] {
+            assert_eq!(token(kind), rgb(hex), "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn unset_keys_fall_back_to_vs_code_defaults_by_kind() {
+        let empty_dark = resolve(&ColorTheme::default());
+        assert_eq!(empty_dark.sidebar_bg, rgb(0x252526));
+        assert_eq!(empty_dark.status_bg, rgb(0x007acc));
+        // Derived defaults follow the theme's own colors.
+        assert_eq!(empty_dark.panel_bg, empty_dark.editor_bg);
+        assert_eq!(empty_dark.description_fg, alpha(rgb(0xcccccc), 0.7));
+        assert_eq!(
+            empty_dark.tokens[token_index(K::Keyword)],
+            empty_dark.editor_fg
+        );
+
+        let mut light_theme = ColorTheme::default();
+        light_theme.kind = ThemeKind::Light;
+        let empty_light = resolve(&light_theme);
+        assert_eq!(empty_light.editor_bg, rgb(0xffffff));
+        assert_eq!(empty_light.sidebar_bg, rgb(0xf3f3f3));
+        assert_eq!(empty_light.description_fg, rgb(0x717171));
+
+        let light = load("Light Modern");
+        assert_eq!(light.editor_bg, rgb(0xffffff));
+        assert_eq!(light.sidebar_bg, rgb(0xf8f8f8));
+        assert_eq!(light.tokens[token_index(K::Comment)], rgb(0x008000));
+    }
+
+    #[test]
+    fn every_bundled_theme_resolves() {
+        for entry in verdigris_extensions::builtin_themes() {
+            let c = resolve(&entry.load().unwrap());
+            assert_eq!(
+                c.editor_bg.r + c.editor_bg.g + c.editor_bg.b > 1.5,
+                entry.kind.is_light(),
+                "{}: background brightness matches its kind",
+                entry.label
+            );
+        }
+    }
+
+    /// Tests that switch the global colors take turns.
+    pub(crate) static GLOBAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn switching_colors_is_seen_by_later_reads() {
+        let _turn = GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+        let before = colors();
+        set_colors(load("Light Modern"));
+        assert_eq!(colors().editor_bg, rgb(0xffffff));
+        set_colors((*before).clone());
+        assert_eq!(*colors(), *before);
     }
 }

@@ -12,11 +12,14 @@ path = "src/main.rs"
 
 [dependencies]
 iced.workspace = true
+verdigris-ai.workspace = true
 verdigris-application.workspace = true
+verdigris-extensions.workspace = true
 verdigris-fs.workspace = true
 verdigris-git.workspace = true
 verdigris-lsp.workspace = true
 verdigris-syntax.workspace = true
+verdigris-terminal.workspace = true
 
 [lints]
 workspace = true

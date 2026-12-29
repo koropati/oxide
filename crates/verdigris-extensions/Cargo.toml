@@ -1,0 +1,18 @@
+[package]
+name = "verdigris-extensions"
+description = "VS Code compatibility for Verdigris: color themes, extension manifests, .vsix install (ADR-0007)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+aws-lc-rs.workspace = true
+flate2.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+ureq.workspace = true
+zip.workspace = true
+
+[lints]
+workspace = true
