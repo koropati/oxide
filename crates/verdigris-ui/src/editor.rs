@@ -4,9 +4,7 @@ use iced::keyboard::Modifiers as KeyModifiers;
 use iced::keyboard::{Key, Modifiers, key::Named};
 use iced::widget::scrollable::Viewport;
 use iced::widget::text::{LineHeight, Wrapping};
-use iced::widget::{
-    Space, column, container, keyed_column, rich_text, row, scrollable, span, text,
-};
+use iced::widget::{Space, column, container, rich_text, row, scrollable, span, text};
 use iced::{Border, Element, Font, Length, Point, Size};
 use verdigris_application::{
     Command, Diagnostic, Document, Highlighted, LineChange, LineChangeKind, LineCol, Motion,
@@ -324,8 +322,9 @@ pub fn view<'a, M: Clone + 'a>(
     let body = column![
         Space::new().height(first as f32 * LINE_HEIGHT),
         // Keyed by line number: when scrolling shifts the rows, each line keeps its
-        // widget state (shaped text), so only newly visible lines get shaped.
-        keyed_column((first..last).map(|line| {
+        // widget state (shaped text), so only newly visible lines get shaped
+        // (`lines`, not iced's `keyed_column`: see there).
+        crate::lines::lines((first..last).map(|line| {
             let current = cursor_lines.contains(&line);
             let color = if current {
                 colors.line_number_active
