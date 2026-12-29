@@ -16,6 +16,7 @@ mod click_area;
 mod editor;
 mod explorer;
 mod ext_view;
+mod lines;
 mod palette;
 mod preview;
 mod sash;
