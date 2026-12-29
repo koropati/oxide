@@ -35,7 +35,12 @@ pub struct Terminal {
     child: Box<dyn Child + Send + Sync>,
     parser: vt100::Parser,
     exited: bool,
+    /// (anchor, head) as (row, column) boundaries on the visible screen.
+    selection: Option<(Cell, Cell)>,
 }
+
+/// A (row, column) position on the visible screen.
+pub type Cell = (u16, u16);
 
 fn dims(rows: u16, cols: u16) -> (NonZeroU16, NonZeroU16) {
     (
@@ -94,6 +99,7 @@ impl Terminal {
             child,
             parser: vt100::Parser::new(r, c, SCROLLBACK),
             exited: false,
+            selection: None,
         })
     }
 
@@ -111,8 +117,9 @@ impl Terminal {
 
     /// Keyboard input or a paste, to the shell.
     pub fn write(&mut self, bytes: &[u8]) -> Result<(), Error> {
-        // Typing snaps the view back to the live screen, like VS Code.
+        // Typing snaps the view back to the live screen and ends a selection, like VS Code.
         self.parser.screen_mut().set_scrollback(0);
+        self.selection = None;
         self.writer.write_all(bytes)?;
         Ok(self.writer.flush()?)
     }
@@ -145,7 +152,10 @@ impl Terminal {
     }
 
     /// Scrolls the view into the scrollback by `lines` (positive = older).
+    // LIMIT: a selection is in screen positions, so scrolling ends it; keep it in
+    // scrollback rows if users select across a scroll.
     pub fn scroll(&mut self, lines: i32) {
+        self.selection = None;
         let screen = self.parser.screen_mut();
         let to = (screen.scrollback() as i64 + i64::from(lines)).max(0) as usize;
         screen.set_scrollback(to);
@@ -156,9 +166,60 @@ impl Terminal {
     }
 
     /// The visible rows as runs of equally styled text; with `show_cursor`,
-    /// the cursor cell is a run of its own with `style.cursor` set.
+    /// the cursor cell is a run of its own with `style.cursor` set. Selected
+    /// cells have `style.selected`.
     pub fn lines(&self, show_cursor: bool) -> Vec<Vec<Run>> {
-        lines(self.parser.screen(), self.cursor().filter(|_| show_cursor))
+        let cursor = self.cursor().filter(|_| show_cursor);
+        lines(self.parser.screen(), cursor, self.selected())
+    }
+
+    /// Select from `anchor` to `head` (mouse press, then drag). Output that
+    /// arrives meanwhile doesn't end it.
+    // LIMIT: positions are on the screen, so text scrolled by new output moves
+    // under the selection; VS Code anchors it to the buffer.
+    pub fn select(&mut self, anchor: Cell, head: Cell) {
+        self.selection = Some((anchor, head));
+    }
+
+    pub fn clear_selection(&mut self) {
+        self.selection = None;
+    }
+
+    /// The selection as (start, end), start first; `None` when empty.
+    pub fn selected(&self) -> Option<(Cell, Cell)> {
+        let (a, h) = self.selection?;
+        let (start, end) = if a <= h { (a, h) } else { (h, a) };
+        (start != end).then_some((start, end))
+    }
+
+    /// The selected text, rows joined by line breaks (wrapped rows by none).
+    pub fn selection_text(&self) -> Option<String> {
+        let ((sr, sc), (er, ec)) = self.selected()?;
+        Some(self.parser.screen().contents_between(sr, sc, er, ec))
+    }
+
+    /// Double-click: select the run of non-blank cells around `cell`.
+    pub fn select_word(&mut self, (row, col): Cell) {
+        let screen = self.parser.screen();
+        let (_, cols) = screen.size();
+        let blank = |c: u16| {
+            screen
+                .cell(row, c)
+                .is_none_or(|cell| cell.contents().trim().is_empty())
+        };
+        if col >= cols.get() || blank(col) {
+            self.selection = None;
+            return;
+        }
+        let mut start = col;
+        while start > 0 && !blank(start - 1) {
+            start -= 1;
+        }
+        let mut end = col + 1;
+        while end < cols.get() && !blank(end) {
+            end += 1;
+        }
+        self.selection = Some(((row, start), (row, end)));
     }
 
     /// The cursor cell, unless hidden or scrolled out of view.
@@ -245,6 +306,8 @@ pub struct Style {
     pub inverse: bool,
     /// The cell under the cursor.
     pub cursor: bool,
+    /// Inside the mouse selection.
+    pub selected: bool,
 }
 
 /// Text in one style, starting at column `col`.
@@ -255,7 +318,11 @@ pub struct Run {
     pub style: Style,
 }
 
-fn lines(screen: &vt100::Screen, cursor: Option<(u16, u16)>) -> Vec<Vec<Run>> {
+fn lines(
+    screen: &vt100::Screen,
+    cursor: Option<(u16, u16)>,
+    selection: Option<(Cell, Cell)>,
+) -> Vec<Vec<Run>> {
     let (rows, cols) = screen.size();
     (0..rows.get())
         .map(|row| {
@@ -275,6 +342,7 @@ fn lines(screen: &vt100::Screen, cursor: Option<(u16, u16)>) -> Vec<Vec<Run>> {
                     underline: cell.underline(),
                     inverse: cell.inverse(),
                     cursor: cursor == Some((row, col)),
+                    selected: selection.is_some_and(|(s, e)| s <= (row, col) && (row, col) < e),
                 };
                 let text = match cell.contents() {
                     "" => " ",
@@ -520,7 +588,7 @@ mod tests {
     fn screens_become_styled_runs() {
         let mut parser = vt100::Parser::new(dims(3, 20).0, dims(3, 20).1, 0);
         parser.process(b"ab\x1b[1;31mred\x1b[0m c\r\n\x1b[44m  \x1b[0m");
-        let rows = lines(parser.screen(), None);
+        let rows = lines(parser.screen(), None, None);
         assert_eq!(rows.len(), 3);
         let first: Vec<_> = rows[0].iter().map(|r| (r.col, r.text.as_str())).collect();
         assert_eq!(first, [(0, "ab"), (2, "red"), (5, " c")]);
@@ -536,21 +604,72 @@ mod tests {
     fn wide_characters_take_one_run_slot() {
         let mut parser = vt100::Parser::new(dims(1, 10).0, dims(1, 10).1, 0);
         parser.process("a漢b".as_bytes());
-        let rows = lines(parser.screen(), None);
+        let rows = lines(parser.screen(), None, None);
         assert_eq!(rows[0][0].text, "a漢b");
         // The cursor after a wide character sits on the right cell.
-        let rows = lines(parser.screen(), Some((0, 4)));
+        let rows = lines(parser.screen(), Some((0, 4)), None);
         let texts: Vec<_> = rows[0]
             .iter()
             .map(|r| (r.text.as_str(), r.style.cursor))
             .collect();
         assert_eq!(texts, [("a漢b", false), (" ", true)]);
-        let rows = lines(parser.screen(), Some((0, 1)));
+        let rows = lines(parser.screen(), Some((0, 1)), None);
         let texts: Vec<_> = rows[0]
             .iter()
             .map(|r| (r.text.as_str(), r.style.cursor))
             .collect();
         assert_eq!(texts, [("a", false), ("漢", true), ("b", false)]);
+    }
+
+    /// Selecting on a real shell's screen: dragged ranges, words, the text
+    /// they hold, and typing ending them.
+    #[cfg(unix)]
+    #[test]
+    fn selections_mark_cells_and_copy_their_text() {
+        use std::sync::mpsc;
+        use std::time::{Duration, Instant};
+        let (tx, rx) = mpsc::channel();
+        let sh = Path::new("/bin/sh");
+        let mut term = Terminal::spawn(Some(sh), &std::env::temp_dir(), 10, 40, move |e| {
+            tx.send(e).is_ok()
+        })
+        .unwrap();
+        term.write(b"printf 'alpha beta\\ngamma\\n'\r").unwrap();
+        let row_of = |term: &Terminal, word: &str| {
+            term.lines(false).iter().position(|runs| {
+                runs.iter()
+                    .map(|r| r.text.as_str())
+                    .collect::<String>()
+                    .trim_end()
+                    == word
+            })
+        };
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline && row_of(&term, "gamma").is_none() {
+            if let Ok(e) = rx.recv_timeout(Duration::from_millis(100)) {
+                term.feed(&e);
+            }
+        }
+        let row = row_of(&term, "alpha beta").unwrap() as u16;
+        assert_eq!(term.selection_text(), None);
+        // Dragged backwards over two rows: the text runs from the earlier end.
+        term.select((row + 1, 3), (row, 6));
+        assert_eq!(term.selection_text().as_deref(), Some("beta\ngam"));
+        let marked: String = term.lines(false)[usize::from(row)]
+            .iter()
+            .filter(|r| r.style.selected)
+            .map(|r| r.text.as_str())
+            .collect();
+        assert_eq!(marked.trim_end(), "beta");
+        term.select_word((row, 2));
+        assert_eq!(term.selection_text().as_deref(), Some("alpha"));
+        term.select_word((row, 5)); // the space between words selects nothing
+        assert_eq!(term.selection_text(), None);
+        term.select((row, 0), (row, 0));
+        assert_eq!(term.selected(), None, "an empty range is no selection");
+        term.select_word((row, 7));
+        term.write(b"x").unwrap();
+        assert_eq!(term.selection_text(), None, "typing ends it");
     }
 
     /// A real shell on a real pty: what is typed comes back, and exit is seen.

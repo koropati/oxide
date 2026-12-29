@@ -167,6 +167,7 @@ colors! {
     terminal_bg: ["terminal.background"] or same(panel_bg);
     terminal_fg: ["terminal.foreground"] or dl(0xcccccc, 0x333333);
     terminal_cursor: ["terminalCursor.foreground"] or same(terminal_fg);
+    terminal_selection: ["terminal.selectionBackground"] or same(selection);
     ansi_black: ["terminal.ansiBlack"] or dl(0x000000, 0x000000);
     ansi_red: ["terminal.ansiRed"] or dl(0xcd3131, 0xcd3131);
     ansi_green: ["terminal.ansiGreen"] or dl(0x0dbc79, 0x107c10);

@@ -59,7 +59,8 @@ Legenda: ✅ selesai · ⏳ berikutnya · ☐ belum
 - ✅ View Claude Code: CLI `claude` di terminal secondary side bar ([ADR-0008](adr/0008-integrated-terminal.md))
 - ✅ Panel Claude Code seperti ekstensi VS Code ([ADR-0010](adr/0010-claude-code-panel.md)): CLI `claude` lewat stream-json, kartu tool, pertanyaan izin, mode, model, konteks file/seleksi, riwayat sesi dan resume
 - ☐ Claude Code lanjutan: streaming per token, diff Edit di editor, server MCP IDE, lampiran gambar
-- ☐ Terminal lanjutan: seleksi dan copy, beberapa terminal, mouse reporting
+- ✅ Terminal: seleksi dengan drag dan double-click (kata), copy Ctrl+Shift+C (Cmd+C di macOS), beberapa terminal di panel (New Terminal Ctrl+Shift+`, Kill Terminal, daftar terminal di header panel)
+- ☐ Terminal lanjutan: mouse reporting untuk program TUI, seleksi yang bertahan saat scroll, split terminal, nama terminal dari proses yang berjalan
 - ✅ File watcher (ADR-0012): tab tanpa perubahan yang belum disimpan mengikuti isi disk (satu edit minimal yang bisa di-undo), Explorer, daftar Quick Open, dan status Git ikut diperbarui; hanya folder yang terlihat yang dipantau, tanpa rekursi
 - ☐ Dialog konflik saat save bila file berubah di disk, penanda tab "(deleted)", dialog file native
 - ✅ Syntax highlighting tree-sitter (Rust, TOML, JSON, Python, JS/JSX, TS/TSX, Bash) dengan warna token VS Code, per jendela layar ([ADR-0004](adr/0004-syntax-highlighting.md)); ketik 6,4 ms/frame

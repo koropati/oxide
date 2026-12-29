@@ -271,9 +271,12 @@ enum Pane {
 #[derive(Default)]
 struct TermPane {
     term: Option<Terminal>,
-    /// Bumped per spawn, so output of a closed terminal is dropped.
+    /// Unique per spawn (across all terminals): output goes to the terminal
+    /// whose id it carries, and a closed terminal's is dropped.
     id: u64,
     grid: (u16, u16),
+    /// Where a mouse selection started, while the button is down.
+    anchor: Option<verdigris_terminal::Cell>,
 }
 
 /// Everything a menu item, palette command or shortcut can do; all go through `perform`.
@@ -336,6 +339,8 @@ enum Action {
     SelectAllOccurrences,
     GoToSymbol,
     FindReferences,
+    NewTerminal,
+    KillTerminal,
 }
 
 /// (label, keys, action); keys are shown after the platform's primary modifier
@@ -405,6 +410,8 @@ fn menu_items(menu: Menu) -> &'static [(&'static str, &'static str, Action)] {
             ("Open Preview to the Side", "", Action::OpenPreviewSide),
             ("Open with System App", "", Action::OpenExternally),
             ("Terminal", "Ctrl+`", Action::ToggleTerminal),
+            ("New Terminal", "Ctrl+Shift+`", Action::NewTerminal),
+            ("Kill Terminal", "", Action::KillTerminal),
         ],
         Menu::Go => &[
             ("Go to File...", "P", Action::QuickOpen),
@@ -472,9 +479,12 @@ fn shortcut_action(key: &Key, m: Modifiers) -> Option<Action> {
         Key::Character(c) if m.control() && m.alt() && c.eq_ignore_ascii_case("i") => {
             Some(Action::ShowChat)
         }
-        // Ctrl+` on every platform, as in VS Code.
+        // Ctrl+` on every platform, as in VS Code; with Shift (`~` on US layouts) a new one.
         Key::Character(c) if m.control() && !m.shift() && c.as_str() == "`" => {
             Some(Action::ToggleTerminal)
+        }
+        Key::Character(c) if m.control() && m.shift() && matches!(c.as_str(), "`" | "~") => {
+            Some(Action::NewTerminal)
         }
         Key::Named(Named::F12) if m.shift() => Some(Action::FindReferences),
         Key::Named(Named::F12) => Some(Action::GoToDefinition),
@@ -629,7 +639,11 @@ struct App {
     symbols_request: Option<u64>,
     panel_tab: PanelTab,
     /// The panel's terminal and Claude Code's, each started when first shown.
-    panel_term: TermPane,
+    /// The panel's terminals (never empty; an unstarted one has no `term`).
+    panel_terms: Vec<TermPane>,
+    panel_active: usize,
+    /// Terminals started so far: the next spawn's id.
+    term_spawns: u64,
     claude_term: TermPane,
     /// The terminal that gets the keys (from a click in it until a click in the editor).
     focus_pane: Option<Pane>,
@@ -762,6 +776,12 @@ enum Message {
     /// Mouse wheel over a terminal, in lines (positive = back in history).
     TerminalScroll(Pane, f32),
     TerminalPaste(Pane, Option<String>),
+    /// Mouse on a terminal's text: press (starts a selection), drag, double-click.
+    TerminalPress(Pane, iced::Point),
+    TerminalDrag(Pane, iced::Point),
+    TerminalDouble(Pane, iced::Point),
+    /// Show panel terminal `n`.
+    SelectTerminal(usize),
     ShowSecondary(Secondary),
     /// A link clicked in a Markdown preview.
     PreviewLink(String),
@@ -943,10 +963,12 @@ impl App {
             references_request: None,
             symbols_request: None,
             panel_tab: PanelTab::Problems,
-            panel_term: TermPane {
+            panel_terms: vec![TermPane {
                 grid: (24, 80),
                 ..TermPane::default()
-            },
+            }],
+            panel_active: 0,
+            term_spawns: 0,
             claude_term: TermPane {
                 grid: (40, 60),
                 ..TermPane::default()
@@ -1508,24 +1530,71 @@ impl App {
                 Task::none()
             }
             Message::TerminalEvent(pane, id, event) => {
-                let tp = self.pane_mut(pane);
-                if id == tp.id
-                    && let Some(term) = &mut tp.term
-                {
+                if let Some(term) = self.pane_by_id(pane, id).and_then(|t| t.term.as_mut()) {
                     term.feed(&event);
                 }
                 Task::none()
             }
             Message::TerminalArea(pane, size) => {
                 let grid = term_view::grid(size.width, size.height, self.char_width);
-                let tp = self.pane_mut(pane);
-                tp.grid = grid;
-                if let Some(term) = &mut tp.term
-                    && let Err(e) = term.resize(grid.0, grid.1)
-                {
-                    self.log(e.to_string());
+                // Panel terminals share the panel: hidden ones follow its size too.
+                let panes: Vec<&mut TermPane> = match pane {
+                    Pane::Panel => self.panel_terms.iter_mut().collect(),
+                    Pane::Claude => vec![&mut self.claude_term],
+                };
+                let mut failed = None;
+                for tp in panes {
+                    tp.grid = grid;
+                    if let Some(term) = &mut tp.term
+                        && let Err(e) = term.resize(grid.0, grid.1)
+                    {
+                        failed = Some(e.to_string());
+                    }
+                }
+                if let Some(e) = failed {
+                    self.log(e);
                 }
                 Task::none()
+            }
+            Message::TerminalPress(pane, point) => {
+                self.focus_pane = Some(pane);
+                let width = self.char_width;
+                let tp = self.pane_mut(pane);
+                let cell = term_view::cell_at(point, width, tp.grid);
+                tp.anchor = Some(cell);
+                if let Some(term) = &mut tp.term {
+                    term.clear_selection();
+                }
+                Task::none()
+            }
+            Message::TerminalDrag(pane, point) => {
+                let width = self.char_width;
+                let tp = self.pane_mut(pane);
+                let cell = term_view::cell_at(point, width, tp.grid);
+                if let (Some(anchor), Some(term)) = (tp.anchor, &mut tp.term) {
+                    term.select(anchor, cell);
+                }
+                Task::none()
+            }
+            Message::TerminalDouble(pane, point) => {
+                let width = self.char_width;
+                let tp = self.pane_mut(pane);
+                // The cell under the pointer, not the nearest edge.
+                let shifted = iced::Point::new(point.x - width / 2.0, point.y);
+                let cell = term_view::cell_at(shifted, width, tp.grid);
+                tp.anchor = None;
+                if let Some(term) = &mut tp.term {
+                    term.select_word(cell);
+                }
+                Task::none()
+            }
+            Message::SelectTerminal(n) => {
+                if n < self.panel_terms.len() {
+                    self.panel_active = n;
+                }
+                self.show_panel(PanelTab::Terminal);
+                self.focus_pane = Some(Pane::Panel);
+                self.ensure_terminal(Pane::Panel)
             }
             Message::TerminalFocus(pane) => {
                 self.focus_pane = Some(pane);
@@ -2266,6 +2335,42 @@ impl App {
                 self.focus_pane = Some(Pane::Panel);
                 self.ensure_terminal(Pane::Panel)
             }
+            Action::NewTerminal => {
+                // The never-started placeholder becomes the first terminal, not a second.
+                let placeholder =
+                    self.panel_terms.len() == 1 && self.pane_term(Pane::Panel).is_none();
+                if !placeholder {
+                    let grid = self.pane(Pane::Panel).map_or((24, 80), |t| t.grid);
+                    self.panel_terms.push(TermPane {
+                        grid,
+                        ..TermPane::default()
+                    });
+                }
+                self.panel_active = self.panel_terms.len() - 1;
+                self.show_panel(PanelTab::Terminal);
+                self.focus_pane = Some(Pane::Panel);
+                self.ensure_terminal(Pane::Panel)
+            }
+            Action::KillTerminal => {
+                // Dropping a terminal kills its shell.
+                let i = self
+                    .panel_active
+                    .min(self.panel_terms.len().saturating_sub(1));
+                if i < self.panel_terms.len() {
+                    let gone = self.panel_terms.remove(i);
+                    if self.panel_terms.is_empty() {
+                        // Like VS Code, killing the last terminal hides the panel.
+                        self.panel_terms.push(TermPane {
+                            grid: gone.grid,
+                            ..TermPane::default()
+                        });
+                        self.panel = false;
+                        self.focus_pane = None;
+                    }
+                }
+                self.panel_active = i.min(self.panel_terms.len() - 1);
+                Task::none()
+            }
             Action::ShowExplorer => self.show_view(View::Explorer),
             Action::ShowSearch => self.show_view(View::Search),
             Action::ShowSourceControl => self.show_view(View::SourceControl),
@@ -2661,18 +2766,51 @@ impl App {
         )
     }
 
+    /// The pane's terminal: for the panel, the one shown.
     fn pane_mut(&mut self, pane: Pane) -> &mut TermPane {
         match pane {
-            Pane::Panel => &mut self.panel_term,
+            Pane::Panel => {
+                if self.panel_terms.is_empty() {
+                    self.panel_terms.push(TermPane::default());
+                }
+                let i = self.panel_active.min(self.panel_terms.len() - 1);
+                &mut self.panel_terms[i]
+            }
             Pane::Claude => &mut self.claude_term,
         }
     }
 
-    fn pane(&self, pane: Pane) -> &TermPane {
+    fn pane(&self, pane: Pane) -> Option<&TermPane> {
         match pane {
-            Pane::Panel => &self.panel_term,
-            Pane::Claude => &self.claude_term,
+            Pane::Panel => self
+                .panel_terms
+                .get(self.panel_active)
+                .or(self.panel_terms.last()),
+            Pane::Claude => Some(&self.claude_term),
         }
+    }
+
+    fn pane_term(&self, pane: Pane) -> Option<&Terminal> {
+        self.pane(pane)?.term.as_ref()
+    }
+
+    /// The terminal that spawn `id` started, wherever it is.
+    fn pane_by_id(&mut self, pane: Pane, id: u64) -> Option<&mut TermPane> {
+        match pane {
+            Pane::Panel => self.panel_terms.iter_mut().find(|t| t.id == id),
+            Pane::Claude => Some(&mut self.claude_term).filter(|t| t.id == id),
+        }
+    }
+
+    /// The shell's name for the terminal list ("bash", "zsh", "cmd").
+    fn shell_name(&self) -> String {
+        let shell = self.config.shell.clone().or_else(|| {
+            std::env::var_os(if cfg!(windows) { "COMSPEC" } else { "SHELL" }).map(Into::into)
+        });
+        shell
+            .as_deref()
+            .and_then(Path::file_stem)
+            .map_or_else(|| "terminal".into(), |n| n.to_string_lossy().into_owned())
     }
 
     /// The terminal that takes the keys now, if it has focus and is visible.
@@ -2705,7 +2843,7 @@ impl App {
     /// process exists until the terminal is first shown). The panel runs the
     /// user's shell; Claude Code runs the `claude` CLI in the workspace.
     fn ensure_terminal(&mut self, pane: Pane) -> Task<Message> {
-        if self.pane(pane).term.as_ref().is_some_and(|t| !t.exited()) {
+        if self.pane_term(pane).is_some_and(|t| !t.exited()) {
             return Task::none();
         }
         let program = match pane {
@@ -2722,9 +2860,10 @@ impl App {
             },
         };
         let root = self.root();
+        self.term_spawns += 1;
+        let id = self.term_spawns;
         let tp = self.pane_mut(pane);
-        tp.id += 1;
-        let id = tp.id;
+        tp.id = id;
         let (rows, cols) = tp.grid;
         let (tx, rx) = iced::futures::channel::mpsc::unbounded();
         match Terminal::spawn(program.as_deref(), &root, rows, cols, move |event| {
@@ -2767,9 +2906,24 @@ impl App {
                     | Action::ShowChat
                     | Action::NextTab
                     | Action::PrevTab
+                    | Action::NewTerminal
             )
         {
             return self.perform(action);
+        }
+        // Copy: Ctrl+Shift+C (Cmd+C on macOS), as in VS Code's terminal.
+        if let Key::Character(c) = key
+            && c.eq_ignore_ascii_case("c")
+            && (if cfg!(target_os = "macos") {
+                m.logo()
+            } else {
+                m.control() && m.shift()
+            })
+        {
+            return match self.pane_term(pane).and_then(Terminal::selection_text) {
+                Some(text) => iced::clipboard::write(text),
+                None => Task::none(),
+            };
         }
         if let Key::Character(c) = key
             && m.control()
@@ -2782,7 +2936,7 @@ impl App {
             return Task::none();
         };
         // A program that exited comes back on the next key, as VS Code offers.
-        if self.pane(pane).term.as_ref().is_none_or(Terminal::exited) {
+        if self.pane_term(pane).is_none_or(Terminal::exited) {
             return self.ensure_terminal(pane);
         }
         let Some(term) = &mut self.pane_mut(pane).term else {
@@ -5690,6 +5844,7 @@ impl App {
             tab("OUTPUT".into(), 52.0, PanelTab::Output),
             tab("TERMINAL".into(), 64.0, PanelTab::Terminal),
             Space::new().width(Length::Fill),
+            self.terminal_tools(),
             icon_button(glyph::CLOSE, false, Message::Action(Action::TogglePanel))
         ]
         .spacing(20)
@@ -5721,13 +5876,43 @@ impl App {
         .into()
     }
 
+    /// On the TERMINAL tab: the terminals (when there are several), New and Kill.
+    fn terminal_tools(&self) -> Element<'_, Message> {
+        if self.panel_tab != PanelTab::Terminal {
+            return Space::new().into();
+        }
+        let mut tools = row![].spacing(4).align_y(Alignment::Center);
+        if self.panel_terms.len() > 1 {
+            let name = self.shell_name();
+            for (i, _) in self.panel_terms.iter().enumerate() {
+                let on = i == self.panel_active;
+                tools = tools.push(
+                    button(text(format!("{}: {name}", i + 1)).size(11))
+                        .padding([1, 6])
+                        .on_press(Message::SelectTerminal(i))
+                        .style(move |_, status| theme::flat(on, status, theme::colors().fg)),
+                );
+            }
+        }
+        tools
+            .push(tip_button(
+                icon_button(glyph::ADD, false, Message::Action(Action::NewTerminal)),
+                format!("New Terminal ({})", shortcut_label("Ctrl+Shift+`")),
+            ))
+            .push(tip_button(
+                icon_button(glyph::TRASH, false, Message::Action(Action::KillTerminal)),
+                "Kill Terminal".into(),
+            ))
+            .into()
+    }
+
     fn terminal_view(&self, pane: Pane) -> Element<'_, Message> {
         let focused = self.focus_pane == Some(pane);
         let ended = match pane {
             Pane::Panel => "The terminal process exited. Press any key to start a new one.",
             Pane::Claude => "Claude Code exited. Press any key to start it again.",
         };
-        let body: Element<'_, Message> = match &self.pane(pane).term {
+        let body: Element<'_, Message> = match self.pane_term(pane) {
             Some(term) => {
                 let screen = term_view::view(term, focused);
                 if term.exited() {
@@ -5745,8 +5930,14 @@ impl App {
                 .color(theme::colors().description_fg)
                 .into(),
         };
+        let text_area = click_area::ClickArea::new(
+            container(body).width(Length::Fill).height(Length::Fill),
+            move |p, _| Message::TerminalPress(pane, p),
+            move |p| Message::TerminalDrag(pane, p),
+            move |p| Message::TerminalDouble(pane, p),
+        );
         let area = mouse_area(
-            container(body)
+            container(text_area)
                 .width(Length::Fill)
                 .height(Length::Fill)
                 .style(|_| theme::filled(theme::colors().terminal_bg)),
@@ -7103,14 +7294,14 @@ mod tests {
     fn terminal_opens_lazily_takes_keys_and_toggles() {
         let mut app = app();
         assert!(
-            app.panel_term.term.is_none(),
+            app.pane_term(Pane::Panel).is_none(),
             "no shell until the terminal is shown"
         );
         let _ = app.update(Message::Action(Action::ToggleTerminal));
         assert!(app.panel && app.panel_tab == PanelTab::Terminal);
         assert!(app.focused_pane() == Some(Pane::Panel));
         #[cfg(unix)]
-        assert!(app.panel_term.term.is_some());
+        assert!(app.pane_term(Pane::Panel).is_some());
         let _ = app.view();
 
         // The panel's size decides the shell's rows and columns.
@@ -7118,10 +7309,10 @@ mod tests {
             Pane::Panel,
             iced::Size::new(app.char_width * 50.0, editor::LINE_HEIGHT * 7.0),
         ));
-        assert_eq!(app.panel_term.grid, (7, 50));
+        assert_eq!(app.pane(Pane::Panel).unwrap().grid, (7, 50));
         #[cfg(unix)]
         assert_eq!(
-            app.panel_term.term.as_ref().map(Terminal::size),
+            app.pane_term(Pane::Panel).map(Terminal::size),
             Some((7, 50))
         );
 
@@ -7148,14 +7339,14 @@ mod tests {
         assert!(app.palette.is_none());
 
         // Output of an earlier, replaced terminal is ignored.
-        let stale = app.panel_term.id.wrapping_sub(1);
+        let stale = app.pane(Pane::Panel).unwrap().id.wrapping_sub(1);
         let _ = app.update(Message::TerminalEvent(
             Pane::Panel,
             stale,
             verdigris_terminal::Event::Exited,
         ));
         #[cfg(unix)]
-        assert!(!app.panel_term.term.as_ref().is_some_and(Terminal::exited));
+        assert!(!app.pane_term(Pane::Panel).is_some_and(Terminal::exited));
 
         // A click in the editor takes focus back; Ctrl+` then shows/focuses, then hides.
         let _ = app.update(Message::EditorPress(
@@ -7419,12 +7610,12 @@ mod tests {
             "the panel opens on the chat, not the CLI"
         );
         let _ = app.update(Message::ClaudeToggleTerminal);
-        assert!(app.claude_term.term.is_some() && app.panel_term.term.is_none());
+        assert!(app.claude_term.term.is_some() && app.pane_term(Pane::Panel).is_none());
         assert_eq!(app.focused_pane(), Some(Pane::Claude));
         let _ = app.view();
         // The panel terminal is separate; focus moves between them by click.
         let _ = app.update(Message::Action(Action::ToggleTerminal));
-        assert!(app.panel_term.term.is_some());
+        assert!(app.pane_term(Pane::Panel).is_some());
         assert_eq!(app.focused_pane(), Some(Pane::Panel));
         let _ = app.update(Message::TerminalFocus(Pane::Claude));
         assert_eq!(app.focused_pane(), Some(Pane::Claude));
@@ -7435,7 +7626,7 @@ mod tests {
             verdigris_terminal::Event::Exited,
         ));
         assert!(app.claude_term.term.as_ref().is_some_and(Terminal::exited));
-        assert!(!app.panel_term.term.as_ref().is_some_and(Terminal::exited));
+        assert!(!app.pane_term(Pane::Panel).is_some_and(Terminal::exited));
         // Hiding the side bar takes the keys away from it.
         let _ = app.update(Message::Action(Action::ToggleSecondarySidebar));
         assert_eq!(app.focused_pane(), None);
@@ -8226,20 +8417,91 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn several_terminals_route_output_select_text_and_close() {
+        let mut app = app();
+        let _ = app.update(Message::Action(Action::NewTerminal));
+        assert_eq!(
+            app.panel_terms.len(),
+            1,
+            "the first new terminal takes the empty slot"
+        );
+        assert!(app.pane_term(Pane::Panel).is_some());
+        let first = app.pane(Pane::Panel).unwrap().id;
+        press(
+            &mut app,
+            Key::Character("~".into()),
+            Modifiers::CTRL | Modifiers::SHIFT,
+            None,
+        );
+        assert_eq!((app.panel_terms.len(), app.panel_active), (2, 1));
+        let second = app.pane(Pane::Panel).unwrap().id;
+        assert_ne!(first, second, "spawn ids are unique across terminals");
+        let _ = app.view();
+
+        // Output for the hidden first terminal still reaches it, and only it.
+        let out = |bytes: &[u8]| verdigris_terminal::Event::Output(bytes.to_vec());
+        let _ = app.update(Message::TerminalEvent(
+            Pane::Panel,
+            first,
+            out(b"from-one two"),
+        ));
+        let _ = app.update(Message::SelectTerminal(0));
+        assert_eq!(app.panel_active, 0);
+        let row = |app: &App| -> String {
+            app.pane_term(Pane::Panel).unwrap().lines(false)[0]
+                .iter()
+                .map(|r| r.text.as_str())
+                .collect()
+        };
+        assert!(row(&app).starts_with("from-one two"), "{}", row(&app));
+
+        // Drag selects from the pressed edge; double-click takes the word; copy has it.
+        let w = app.char_width;
+        let _ = app.update(Message::TerminalPress(
+            Pane::Panel,
+            iced::Point::new(0.0, 3.0),
+        ));
+        assert_eq!(app.focus_pane, Some(Pane::Panel));
+        let _ = app.update(Message::TerminalDrag(
+            Pane::Panel,
+            iced::Point::new(4.0 * w, 5.0),
+        ));
+        let selected = |app: &App| {
+            app.pane_term(Pane::Panel)
+                .and_then(Terminal::selection_text)
+        };
+        assert_eq!(selected(&app).as_deref(), Some("from"));
+        let _ = app.update(Message::TerminalDouble(
+            Pane::Panel,
+            iced::Point::new(6.5 * w, 5.0),
+        ));
+        assert_eq!(selected(&app).as_deref(), Some("from-one"));
+        let _ = app.view();
+
+        // Kill closes the shown one; killing the last hides the panel.
+        let _ = app.update(Message::Action(Action::KillTerminal));
+        assert_eq!(app.panel_terms.len(), 1);
+        assert_eq!(app.pane(Pane::Panel).unwrap().id, second);
+        let _ = app.update(Message::Action(Action::KillTerminal));
+        assert_eq!(app.panel_terms.len(), 1);
+        assert!(app.pane_term(Pane::Panel).is_none() && !app.panel);
+    }
+
+    #[test]
     fn an_exited_shell_restarts_on_the_next_key() {
         let mut app = app();
         let _ = app.update(Message::Action(Action::ToggleTerminal));
-        let first = app.panel_term.id;
+        let first = app.pane(Pane::Panel).unwrap().id;
         let _ = app.update(Message::TerminalEvent(
             Pane::Panel,
             first,
             verdigris_terminal::Event::Exited,
         ));
-        assert!(app.panel_term.term.as_ref().is_some_and(Terminal::exited));
+        assert!(app.pane_term(Pane::Panel).is_some_and(Terminal::exited));
         let _ = app.view();
         press(&mut app, Key::Named(Named::Enter), Modifiers::empty(), None);
-        assert_eq!(app.panel_term.id, first + 1);
-        assert!(app.panel_term.term.as_ref().is_some_and(|t| !t.exited()));
+        assert_eq!(app.pane(Pane::Panel).unwrap().id, first + 1);
+        assert!(app.pane_term(Pane::Panel).is_some_and(|t| !t.exited()));
     }
 
     #[test]
