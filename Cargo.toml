@@ -21,8 +21,9 @@ verdigris-terminal = { path = "crates/verdigris-terminal" }
 # cr_lines only: LSP counts exactly \n, \r\n, \r as line breaks (not FF/VT/NEL/U+2028).
 # Disabling defaults also drops simd, so it is re-enabled explicitly.
 criterion = { version = "0.8.2", default-features = false, features = ["cargo_bench_support"] }
-# CPU renderer only (tiny-skia): never loads a GPU driver (ADR-0001). `svg`: file icon themes (ADR-0007).
-iced = { version = "0.14.0", default-features = false, features = ["tiny-skia", "crisp", "thread-pool", "x11", "wayland", "advanced", "svg"] }
+# CPU renderer only (tiny-skia): never loads a GPU driver (ADR-0001). `svg`: file icon themes (ADR-0007);
+# `markdown` and `image-without-codecs` (+ `image` below): previews (ADR-0011).
+iced = { version = "0.14.0", default-features = false, features = ["tiny-skia", "crisp", "thread-pool", "x11", "wayland", "advanced", "svg", "markdown", "image-without-codecs"] }
 ignore = "0.4.35"
 # Syntax highlighting (ADR-0004). 0.26 is the newest tree-sitter that builds on MSRV 1.88.
 tree-sitter = "0.26.13"
@@ -35,6 +36,8 @@ tree-sitter-rust = "0.24.2"
 tree-sitter-toml-ng = "0.7.0"
 tree-sitter-typescript = "0.23.2"
 serde_json = "1.0.157"
+# Image previews: only the common codecs, no rayon thread pool (ADR-0011).
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "ico"] }
 # Integrated terminal (ADR-0008): OS pseudo-terminals (ConPTY on Windows) and a VT parser.
 portable-pty = "0.9.0"
 # HTTPS for the AI chat and Open VSX (ADR-0009): blocking ureq on rustls with its

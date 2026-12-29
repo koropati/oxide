@@ -12,6 +12,8 @@ pub struct Tab {
     path: Option<PathBuf>,
     doc: Document,
     saved_version: u64,
+    /// Shows a file it can't edit (an image, a binary): no text, never saved.
+    viewer: bool,
 }
 
 impl Tab {
@@ -21,6 +23,10 @@ impl Tab {
 
     pub fn doc(&self) -> &Document {
         &self.doc
+    }
+
+    pub fn is_viewer(&self) -> bool {
+        self.viewer
     }
 
     pub fn doc_mut(&mut self) -> &mut Document {
@@ -88,8 +94,27 @@ impl Workspace {
             path: Some(path.to_path_buf()),
             doc,
             saved_version: 0,
+            viewer: false,
         });
         Ok(())
+    }
+
+    /// Open `path` in a view-only tab (images, binaries), or focus it.
+    pub fn open_viewer(&mut self, path: &Path) {
+        if let Some(i) = self
+            .tabs
+            .iter()
+            .position(|t| t.path.as_deref() == Some(path))
+        {
+            self.active = Some(i);
+            return;
+        }
+        self.push(Tab {
+            path: Some(path.to_path_buf()),
+            doc: Document::new(""),
+            saved_version: 0,
+            viewer: true,
+        });
     }
 
     pub fn new_untitled(&mut self) {
@@ -97,6 +122,7 @@ impl Workspace {
             path: None,
             doc: Document::new(""),
             saved_version: 0,
+            viewer: false,
         });
     }
 
@@ -150,6 +176,10 @@ impl Workspace {
         let Some(tab) = self.active_mut() else {
             return Ok(());
         };
+        // A viewer's empty text must never overwrite the file it shows.
+        if tab.viewer {
+            return Ok(());
+        }
         save(fs, path, &tab.doc)?;
         tab.path = Some(path.to_path_buf());
         tab.saved_version = tab.doc.version();
@@ -163,7 +193,7 @@ impl Workspace {
         let Some(tab) = self.active_mut() else {
             return Ok(None);
         };
-        let Some(path) = tab.path.clone() else {
+        let Some(path) = tab.path.clone().filter(|_| !tab.viewer) else {
             return Ok(None);
         };
         save(fs, &path, &tab.doc)?;
@@ -214,6 +244,32 @@ mod tests {
 
     fn titles(w: &Workspace) -> Vec<String> {
         w.tabs().iter().map(Tab::title).collect()
+    }
+
+    #[test]
+    fn viewer_tabs_show_files_and_never_save_over_them() {
+        let fs = MemFs::default();
+        fs.write_atomic(Path::new("logo.png"), &[0x89, b'P', b'N', b'G'])
+            .unwrap();
+        fs.write_atomic(Path::new("a.rs"), b"a").unwrap();
+        let mut w = Workspace::default();
+        w.open_viewer(Path::new("logo.png"));
+        w.open(&fs, Path::new("a.rs")).unwrap();
+        w.open_viewer(Path::new("logo.png"));
+        assert_eq!(titles(&w), ["logo.png", "a.rs"], "opening again focuses it");
+        assert_eq!(w.active_index(), Some(0));
+        let tab = w.active().unwrap();
+        assert!(tab.is_viewer() && !tab.is_dirty());
+        assert!(!w.tabs()[1].is_viewer());
+        // Neither save nor save-as writes the viewer's (empty) text.
+        assert_eq!(w.save_active(&fs).unwrap(), None);
+        w.save_active_as(&fs, Path::new("copy.png")).unwrap();
+        assert_eq!(
+            fs.read(Path::new("logo.png")).unwrap(),
+            [0x89, b'P', b'N', b'G']
+        );
+        assert!(fs.read(Path::new("copy.png")).is_err());
+        assert_eq!(w.close(0, false), Close::Closed);
     }
 
     #[test]
