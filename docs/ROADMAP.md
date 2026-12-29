@@ -86,6 +86,7 @@ Legenda: ✅ selesai · ⏳ berikutnya · ☐ belum
 - ☐ Layer 3: sidecar Node.js Extension Host opsional (JSON-RPC via stdio), shim subset API `vscode`, di-spawn hanya saat ekstensi JS aktif, dengan daftar API yang didukung terdokumentasi
 - ✅ Install `.vsix` (File > Install Extension from VSIX): ekstrak aman (zip slip, batas ukuran, atomik), tema langsung bisa dipilih ([ADR-0007](adr/0007-vscode-themes-and-vsix.md))
 - ✅ View Extensions: cari dan pasang color theme dari Open VSX (SHA-256 diverifikasi), daftar dan uninstall ekstensi terpasang ([ADR-0007](adr/0007-vscode-themes-and-vsix.md))
+- ✅ File icon theme (Material Icon Theme, vscode-icons, dll.): ikon SVG di Explorer dan tab, File > File Icon Theme dengan preview ([ADR-0007](adr/0007-vscode-themes-and-vsix.md))
 - ☐ Ekstensi selain tema (grammar, snippet, kode JS) dari Open VSX; yang memakai API di luar subset ditolak dengan pesan jelas
 
 **Keluar bila**: satu ekstensi WASM dan satu ekstensi VS Code JS sederhana berjalan, dan tanpa ekstensi JS tidak ada proses Node yang hidup.

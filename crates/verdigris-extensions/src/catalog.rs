@@ -108,16 +108,14 @@ impl ThemeEntry {
     }
 }
 
-/// Themes contributed by the extensions under `dirs`, dark ones first, then
-/// light, then high contrast, each by label. An earlier folder wins a label
-/// clash; unreadable extensions are skipped (one bad folder must not hide the rest).
-pub fn installed_themes(dirs: &[PathBuf]) -> Vec<ThemeEntry> {
-    let mut found: Vec<ThemeEntry> = Vec::new();
+/// Extension folders under `dirs`, in search order: hidden folders and the
+/// versions VS Code marked replaced (`.obsolete`) are skipped.
+fn extension_folders(dirs: &[PathBuf]) -> Vec<PathBuf> {
+    let mut all = Vec::new();
     for dir in dirs {
         let Ok(entries) = std::fs::read_dir(dir) else {
             continue;
         };
-        // VS Code leaves replaced versions on disk until restart, listed here.
         let obsolete = read_file(&dir.join(".obsolete"))
             .ok()
             .and_then(|t| crate::jsonc::parse(&t).ok())
@@ -132,11 +130,20 @@ pub fn installed_themes(dirs: &[PathBuf]) -> Vec<ThemeEntry> {
             })
             .collect();
         folders.sort();
-        for folder in folders {
-            for entry in extension_themes(&folder).unwrap_or_default() {
-                if !found.iter().any(|t| t.label == entry.label) {
-                    found.push(entry);
-                }
+        all.extend(folders);
+    }
+    all
+}
+
+/// Themes contributed by the extensions under `dirs`, dark ones first, then
+/// light, then high contrast, each by label. An earlier folder wins a label
+/// clash; unreadable extensions are skipped (one bad folder must not hide the rest).
+pub fn installed_themes(dirs: &[PathBuf]) -> Vec<ThemeEntry> {
+    let mut found: Vec<ThemeEntry> = Vec::new();
+    for folder in extension_folders(dirs) {
+        for entry in extension_themes(&folder).unwrap_or_default() {
+            if !found.iter().any(|t| t.label == entry.label) {
+                found.push(entry);
             }
         }
     }
@@ -144,6 +151,70 @@ pub fn installed_themes(dirs: &[PathBuf]) -> Vec<ThemeEntry> {
         (group(a.kind), a.label.to_lowercase()).cmp(&(group(b.kind), b.label.to_lowercase()))
     });
     found
+}
+
+/// A file icon theme an extension contributes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IconThemeEntry {
+    /// What settings.json stores (`workbench.iconTheme`).
+    pub id: String,
+    pub label: String,
+    pub path: PathBuf,
+    pub extension: String,
+}
+
+impl IconThemeEntry {
+    pub fn load(&self) -> Result<crate::IconTheme, Error> {
+        crate::IconTheme::load(&self.path)
+    }
+}
+
+/// File icon themes of the extensions under `dirs`, by label; the first
+/// folder wins an id clash.
+pub fn installed_icon_themes(dirs: &[PathBuf]) -> Vec<IconThemeEntry> {
+    let mut found: Vec<IconThemeEntry> = Vec::new();
+    for folder in extension_folders(dirs) {
+        for entry in extension_icon_themes(&folder).unwrap_or_default() {
+            if !found.iter().any(|t| t.id == entry.id) {
+                found.push(entry);
+            }
+        }
+    }
+    found.sort_by_key(|t| t.label.to_lowercase());
+    found
+}
+
+/// The `contributes.iconThemes` of one extension folder.
+pub fn extension_icon_themes(folder: &Path) -> Result<Vec<IconThemeEntry>, Error> {
+    let manifest = folder.join("package.json");
+    let json = parse_file(&manifest)?;
+    let nls = parse_file(&folder.join("package.nls.json")).unwrap_or(Value::Null);
+    let text = |v: Option<&Value>| localized(v.and_then(Value::as_str).unwrap_or(""), &nls);
+    let extension = match text(json.get("displayName")) {
+        name if name.is_empty() => text(json.get("name")),
+        name => name,
+    };
+    Ok(json
+        .pointer("/contributes/iconThemes")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|theme| {
+            let id = theme.get("id")?.as_str()?.to_string();
+            let path = theme.get("path")?.as_str()?;
+            let label = match text(theme.get("label")) {
+                label if label.is_empty() => id.clone(),
+                label => label,
+            };
+            Some(IconThemeEntry {
+                id,
+                label,
+                path: sibling(&manifest, path),
+                extension: extension.clone(),
+            })
+        })
+        .collect())
 }
 
 fn group(kind: ThemeKind) -> u8 {
@@ -301,6 +372,41 @@ mod tests {
             themes[1].load().is_err(),
             "a missing theme file is an error"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn installed_extensions_contribute_icon_themes() {
+        let dir = temp_dir("icons");
+        write(
+            &dir.join("pkief.material-1.0.0/package.json"),
+            r#"{ "displayName": "Material", "contributes": { "iconThemes": [
+                { "id": "material-icon-theme", "label": "%label%", "path": "./dist/icons.json" },
+                { "label": "No id", "path": "./x.json" }
+            ] } }"#,
+        );
+        write(
+            &dir.join("pkief.material-1.0.0/package.nls.json"),
+            r#"{ "label": "Material Icons" }"#,
+        );
+        write(
+            &dir.join("pkief.material-1.0.0/dist/icons.json"),
+            r#"{ "iconDefinitions": { "f": { "iconPath": "./../i/f.svg" } }, "file": "f" }"#,
+        );
+        let themes = installed_icon_themes(std::slice::from_ref(&dir));
+        assert_eq!(themes.len(), 1, "an icon theme needs an id");
+        assert_eq!(
+            (themes[0].id.as_str(), themes[0].label.as_str()),
+            ("material-icon-theme", "Material Icons")
+        );
+        assert_eq!(themes[0].extension, "Material");
+        let theme = themes[0].load().unwrap();
+        assert_eq!(
+            theme.file_icon("x.any", None, None, false),
+            Some(dir.join("pkief.material-1.0.0/i/f.svg").as_path())
+        );
+        // No color themes in it.
+        assert!(installed_themes(std::slice::from_ref(&dir)).is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

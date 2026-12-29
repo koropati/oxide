@@ -21,8 +21,8 @@ verdigris-terminal = { path = "crates/verdigris-terminal" }
 # cr_lines only: LSP counts exactly \n, \r\n, \r as line breaks (not FF/VT/NEL/U+2028).
 # Disabling defaults also drops simd, so it is re-enabled explicitly.
 criterion = { version = "0.8.2", default-features = false, features = ["cargo_bench_support"] }
-# CPU renderer only (tiny-skia): never loads a GPU driver (ADR-0001).
-iced = { version = "0.14.0", default-features = false, features = ["tiny-skia", "crisp", "thread-pool", "x11", "wayland", "advanced"] }
+# CPU renderer only (tiny-skia): never loads a GPU driver (ADR-0001). `svg`: file icon themes (ADR-0007).
+iced = { version = "0.14.0", default-features = false, features = ["tiny-skia", "crisp", "thread-pool", "x11", "wayland", "advanced", "svg"] }
 ignore = "0.4.35"
 # Syntax highlighting (ADR-0004). 0.26 is the newest tree-sitter that builds on MSRV 1.88.
 tree-sitter = "0.26.13"

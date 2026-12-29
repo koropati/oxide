@@ -16,6 +16,46 @@ const INDENT: f32 = 8.0;
 /// a folder shows changes made on disk meanwhile.
 // LIMIT: no file watcher; an expanded folder only refreshes when re-expanded.
 // Lists on the UI thread, fine for normal folders (one level at a time).
+/// The active file icon theme, and whether the color theme is light.
+#[derive(Clone, Copy)]
+pub struct FileIcons<'t> {
+    pub theme: &'t verdigris_extensions::IconTheme,
+    pub light: bool,
+}
+
+/// VS Code draws file icons 16 px.
+const ICON_SIZE: f32 = 16.0;
+
+fn svg_icon<'a, M: 'a>(path: &Path) -> Element<'a, M> {
+    iced::widget::svg(iced::widget::svg::Handle::from_path(path))
+        .width(ICON_SIZE)
+        .height(ICON_SIZE)
+        .into()
+}
+
+impl FileIcons<'_> {
+    pub fn file<'a, M: 'a>(&self, path: &Path) -> Option<Element<'a, M>> {
+        let name = path.file_name()?.to_str()?;
+        let parent = path
+            .parent()
+            .and_then(|p| p.file_name())
+            .and_then(|n| n.to_str());
+        let icon = self.theme.file_icon(
+            name,
+            parent,
+            verdigris_extensions::language_id(name),
+            self.light,
+        )?;
+        Some(svg_icon(icon))
+    }
+
+    pub fn folder<'a, M: 'a>(&self, name: &str, open: bool) -> Option<Element<'a, M>> {
+        Some(svg_icon(
+            self.theme.folder_icon(name, open, false, self.light)?,
+        ))
+    }
+}
+
 pub struct Explorer {
     root: PathBuf,
     expanded: HashMap<PathBuf, Vec<DirEntry>>,
@@ -75,6 +115,7 @@ impl Explorer {
         &'a self,
         active: Option<&'a Path>,
         repo: Option<&RepoStatus>,
+        icons: Option<FileIcons<'_>>,
         on_dir: impl Fn(PathBuf) -> M + 'a,
         on_file: impl Fn(PathBuf) -> M + 'a,
     ) -> Element<'a, M> {
@@ -93,7 +134,8 @@ impl Explorer {
         let mut list = column![container(header).padding([3, 4])];
         for Row { entry, depth } in self.rows() {
             let open = entry.is_dir && self.expanded.contains_key(&entry.path);
-            let twisty: Element<'a, M> = if entry.is_dir {
+            let hide_arrows = icons.is_some_and(|i| i.theme.hides_explorer_arrows());
+            let twisty: Element<'a, M> = if entry.is_dir && !hide_arrows {
                 icon(
                     if open {
                         glyph::CHEVRON_DOWN
@@ -104,9 +146,19 @@ impl Explorer {
                 )
                 .color(c.sidebar_fg)
                 .into()
+            } else if hide_arrows {
+                Space::new().width(0).into()
             } else {
                 Space::new().width(14).into()
             };
+            let name = entry.name();
+            let file_icon = icons.and_then(|i| {
+                if entry.is_dir {
+                    i.folder(&name, open)
+                } else {
+                    i.file(&entry.path)
+                }
+            });
             // Git decoration: the file's own state, or for a folder the first
             // change found inside it (VS Code colors such folders too).
             let change = repo.and_then(|r| {
@@ -131,7 +183,8 @@ impl Explorer {
             let label = row![
                 Space::new().width(8.0 + depth as f32 * INDENT),
                 twisty,
-                text(entry.name().into_owned())
+                file_icon,
+                text(name.into_owned())
                     .size(13)
                     .color(color)
                     .width(Length::Fill),

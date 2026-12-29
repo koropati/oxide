@@ -41,7 +41,7 @@ pub fn compact(n: u64) -> String {
 
 pub fn view<'a, M: Clone + 'a>(state: &'a Marketplace, on: Events<M>) -> Element<'a, M> {
     let c = theme::colors();
-    let search = text_input("Search color themes on Open VSX", &state.query)
+    let search = text_input("Search themes on Open VSX", &state.query)
         .id(INPUT_ID)
         .on_input(on.query)
         .on_submit(on.search)
@@ -64,10 +64,19 @@ pub fn view<'a, M: Clone + 'a>(state: &'a Marketplace, on: Events<M>) -> Element
         );
     }
     for ext in &state.installed {
-        let detail = match ext.themes {
-            0 => "no color themes Verdigris can use".to_string(),
-            1 => "1 color theme".to_string(),
-            n => format!("{n} color themes"),
+        let plural = |n: usize, what: &str| match n {
+            1 => format!("1 {what}"),
+            n => format!("{n} {what}s"),
+        };
+        let detail = match (ext.themes, ext.icon_themes) {
+            (0, 0) => "no themes Verdigris can use".to_string(),
+            (c, 0) => plural(c, "color theme"),
+            (0, i) => plural(i, "file icon theme"),
+            (c, i) => format!(
+                "{}, {}",
+                plural(c, "color theme"),
+                plural(i, "file icon theme")
+            ),
         };
         list = list.push(
             row![
@@ -88,7 +97,7 @@ pub fn view<'a, M: Clone + 'a>(state: &'a Marketplace, on: Events<M>) -> Element
         );
     }
 
-    list = list.push(section("OPEN VSX: COLOR THEMES".into()));
+    list = list.push(section("OPEN VSX: THEMES".into()));
     let status = if state.searching {
         Some("Searching…")
     } else {
