@@ -12,6 +12,7 @@ path = "src/main.rs"
 
 [dependencies]
 iced.workspace = true
+image.workspace = true
 verdigris-ai.workspace = true
 verdigris-application.workspace = true
 verdigris-extensions.workspace = true

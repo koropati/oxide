@@ -17,6 +17,7 @@ mod editor;
 mod explorer;
 mod ext_view;
 mod palette;
+mod preview;
 mod sash;
 mod term_view;
 mod theme;
@@ -176,6 +177,13 @@ enum View {
     Extensions,
 }
 
+/// How a file's preview shows: instead of its text, or beside it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Preview {
+    Only,
+    Side,
+}
+
 /// Views of the secondary side bar (VS Code's auxiliary bar, where its chat lives).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Secondary {
@@ -236,6 +244,9 @@ enum Action {
     RenameSymbol,
     ColorTheme,
     FileIconTheme,
+    OpenPreview,
+    OpenPreviewSide,
+    OpenExternally,
     InstallVsix,
     About,
 }
@@ -285,6 +296,9 @@ fn menu_items(menu: Menu) -> &'static [(&'static str, &'static str, Action)] {
             ),
             ("Toggle Panel", "J", Action::TogglePanel),
             ("Toggle Status Bar", "", Action::ToggleStatusBar),
+            ("Open Preview", "Shift+V", Action::OpenPreview),
+            ("Open Preview to the Side", "", Action::OpenPreviewSide),
+            ("Open with System App", "", Action::OpenExternally),
             ("Terminal", "Ctrl+`", Action::ToggleTerminal),
         ],
         Menu::Go => &[
@@ -373,6 +387,7 @@ fn shortcut_action(key: &Key, m: Modifiers) -> Option<Action> {
                 ("f", true) => Some(Action::ShowSearch),
                 ("g", true) => Some(Action::ShowSourceControl),
                 ("x", true) => Some(Action::ShowExtensions),
+                ("v", true) => Some(Action::OpenPreview),
                 ("i", true) => Some(Action::FormatDocument),
                 _ => None,
             }
@@ -465,6 +480,11 @@ struct App {
     claude: claude_view::Panel,
     claude_session: Option<verdigris_ai::claude_code::Session>,
     claude_run: u64,
+    /// Files shown as previews (Markdown, SVG): instead of the text, or beside it.
+    previews: HashMap<PathBuf, Preview>,
+    /// The active Markdown file parsed for its preview: (path, document version,
+    /// dark theme, items); a dark theme picks `<picture>`'s dark images.
+    markdown: Option<(PathBuf, u64, bool, Vec<iced::widget::markdown::Item>)>,
     /// The secondary side bar, opposite the primary one.
     secondary: bool,
     secondary_view: Secondary,
@@ -563,6 +583,9 @@ enum Message {
     TerminalScroll(Pane, f32),
     TerminalPaste(Pane, Option<String>),
     ShowSecondary(Secondary),
+    /// A link clicked in a Markdown preview.
+    PreviewLink(String),
+    OpenExternal(PathBuf),
     ClaudeInput(String),
     ClaudeSend,
     ClaudeStop,
@@ -722,6 +745,8 @@ impl App {
             claude: claude_view::Panel::default(),
             claude_session: None,
             claude_run: 0,
+            previews: HashMap::new(),
+            markdown: None,
             secondary: false,
             secondary_view: Secondary::Chat,
             secondary_width: SECONDARY_WIDTH,
@@ -757,9 +782,8 @@ impl App {
         };
         if let Some(file) = file {
             // LIMIT: opens on the UI thread before the first frame; move to a Task with a loading state.
-            if let Err(e) = app.workspace.open(&LocalFs, &file) {
-                app.log(e.to_string());
-            }
+            // Same path as Explorer clicks, so images and binaries open view-only here too.
+            let _ = app.open(&file);
         }
         // The saved theme is applied before the first frame, so it never flashes.
         // LIMIT: reads settings.json and one theme file on the UI thread (~1 ms).
@@ -985,6 +1009,7 @@ impl App {
     fn update(&mut self, message: Message) -> Task<Message> {
         let task = self.update_inner(message);
         let timeline = self.sync_timeline();
+        self.sync_markdown();
         let original = self.sync_original();
         let language = self.sync_language();
         self.sync_completion();
@@ -1258,6 +1283,34 @@ impl App {
                     && let Err(e) = term.paste(&text)
                 {
                     self.log(e.to_string());
+                }
+                Task::none()
+            }
+            Message::PreviewLink(url) => {
+                let base = self
+                    .workspace
+                    .active()
+                    .and_then(|t| t.path())
+                    .and_then(Path::parent)
+                    .map_or_else(|| self.root(), Path::to_path_buf);
+                match preview::link(&url, &base) {
+                    preview::Link::External(url) => {
+                        if let Err(e) = preview::open_external(url.as_ref()) {
+                            self.log(format!("Couldn't open {url}: {e}"));
+                        }
+                        Task::none()
+                    }
+                    preview::Link::File(path) if path.is_file() => self.open(&path),
+                    preview::Link::File(path) => {
+                        self.log(format!("No such file: {}", path.display()));
+                        Task::none()
+                    }
+                    preview::Link::Ignored => Task::none(),
+                }
+            }
+            Message::OpenExternal(path) => {
+                if let Err(e) = preview::open_external(path.as_os_str()) {
+                    self.log(format!("Couldn't open {}: {e}", path.display()));
                 }
                 Task::none()
             }
@@ -1815,6 +1868,44 @@ impl App {
             }
             Action::CustomizeLayout => self.open_layout_picker(0),
             Action::QuickOpen => self.open_palette(""),
+            Action::OpenPreview | Action::OpenPreviewSide => {
+                let mode = if action == Action::OpenPreview {
+                    Preview::Only
+                } else {
+                    Preview::Side
+                };
+                let Some(path) = self
+                    .workspace
+                    .active()
+                    .and_then(|t| t.path())
+                    .map(Path::to_path_buf)
+                else {
+                    return Task::none();
+                };
+                match preview::kind(&path) {
+                    Some(preview::Kind::Markdown | preview::Kind::Svg) => {
+                        // The same command again closes the preview, as in VS Code.
+                        if self.previews.get(&path) == Some(&mode) {
+                            self.previews.remove(&path);
+                        } else {
+                            self.previews.insert(path, mode);
+                        }
+                    }
+                    Some(preview::Kind::Html) => return self.perform(Action::OpenExternally),
+                    _ => self.log(format!("{} has no preview.", path.display())),
+                }
+                Task::none()
+            }
+            Action::OpenExternally => match self.workspace.active().and_then(|t| t.path()) {
+                Some(path) => {
+                    let path = path.to_path_buf();
+                    if self.workspace.active().is_some_and(|t| t.is_dirty()) {
+                        self.log("Save the file first: the other app reads it from disk.".into());
+                    }
+                    self.update_inner(Message::OpenExternal(path))
+                }
+                None => Task::none(),
+            },
             Action::FileIconTheme => Task::perform(
                 async {
                     verdigris_extensions::installed_icon_themes(
@@ -3094,13 +3185,61 @@ impl App {
 
     fn open(&mut self, path: &Path) -> Task<Message> {
         self.diff = None;
-        if let Err(e) = self.workspace.open(&LocalFs, path) {
-            self.log(e.to_string());
+        // Images and binaries get a view-only tab (VS Code's image and binary editors).
+        if preview::kind(path) == Some(preview::Kind::Image) || preview::is_binary_document(path) {
+            self.workspace.open_viewer(path);
+            return Task::none();
+        }
+        match self.workspace.open(&LocalFs, path) {
+            Ok(()) => {}
+            Err(verdigris_application::FileError::Decode { .. }) => {
+                self.workspace.open_viewer(path)
+            }
+            Err(e) => self.log(e.to_string()),
         }
         self.reset_scroll()
     }
 
+    /// The preview shown for the active tab, if any.
+    fn active_preview(&self) -> Option<Preview> {
+        let path = self.workspace.active()?.path()?;
+        self.previews.get(path).copied()
+    }
+
+    /// Keeps the parsed Markdown in step with the previewed document.
+    fn sync_markdown(&mut self) {
+        let Some(tab) = self.workspace.active() else {
+            return;
+        };
+        let Some(path) = tab.path() else {
+            return;
+        };
+        if !self.previews.contains_key(path) || preview::kind(path) != Some(preview::Kind::Markdown)
+        {
+            return;
+        }
+        let version = tab.doc().version();
+        let dark = !self.theme.kind.is_light();
+        if self
+            .markdown
+            .as_ref()
+            .is_some_and(|(p, v, d, _)| p == path && *v == version && *d == dark)
+        {
+            return;
+        }
+        let text = tab.doc().buffer().to_string();
+        let items =
+            iced::widget::markdown::parse(&preview::html_to_markdown(&text, dark)).collect();
+        self.markdown = Some((path.to_path_buf(), version, dark, items));
+    }
+
     fn run(&mut self, cmd: Command) -> Task<Message> {
+        // No edits to text that isn't on screen: a viewer tab, or a preview shown instead.
+        if self.workspace.active().is_some_and(|t| t.is_viewer())
+            || self.active_preview() == Some(Preview::Only)
+        {
+            return Task::none();
+        }
         // Edits go to the hidden editor, so show it.
         self.diff = None;
         let Some(tab) = self.workspace.active_mut() else {
@@ -4045,10 +4184,48 @@ impl App {
             });
             tabs = tabs.push(mouse_area(cell).on_press(Message::ActivateTab(i)));
         }
+        // VS Code's editor actions at the tab bar's right end.
+        let mut actions = row![].spacing(2).padding([0, 6]).align_y(Alignment::Center);
+        if let Some(path) = self.workspace.active().and_then(|t| t.path()) {
+            let open = self.previews.get(path).copied();
+            match preview::kind(path) {
+                Some(preview::Kind::Markdown | preview::Kind::Svg) => {
+                    actions = actions.push(tip_button(
+                        icon_button(
+                            glyph::OPEN_PREVIEW,
+                            open == Some(Preview::Side),
+                            Message::Action(Action::OpenPreviewSide),
+                        ),
+                        "Open Preview to the Side".into(),
+                    ));
+                    actions = actions.push(tip_button(
+                        icon_button(
+                            glyph::PREVIEW,
+                            open == Some(Preview::Only),
+                            Message::Action(Action::OpenPreview),
+                        ),
+                        format!("Toggle Preview ({})", shortcut_label("Shift+V")),
+                    ));
+                }
+                Some(preview::Kind::Html) => {
+                    actions = actions.push(tip_button(
+                        icon_button(glyph::GLOBE, true, Message::Action(Action::OpenExternally)),
+                        "Open in Browser".into(),
+                    ));
+                }
+                _ => {}
+            }
+        }
         container(
-            scrollable(tabs).direction(scrollable::Direction::Horizontal(
-                scrollable::Scrollbar::new().width(2).scroller_width(2),
-            )),
+            row![
+                scrollable(tabs)
+                    .direction(scrollable::Direction::Horizontal(
+                        scrollable::Scrollbar::new().width(2).scroller_width(2),
+                    ))
+                    .width(Length::Fill),
+                actions
+            ]
+            .align_y(Alignment::Center),
         )
         .width(Length::Fill)
         .style(|_| theme::filled(theme::colors().tabs_bg))
@@ -4129,16 +4306,59 @@ impl App {
             return diff_view(diff);
         }
         match self.workspace.active() {
+            Some(tab) if tab.is_viewer() => match tab.path() {
+                Some(path) if preview::kind(path) == Some(preview::Kind::Image) => {
+                    preview::image_view(path, None)
+                }
+                Some(path) => preview::binary_view(path),
+                None => self.empty_editor(),
+            },
             Some(tab) => {
                 let editor = self.editor_view(tab);
                 let popups = self.popups(tab);
-                if popups.is_empty() {
+                let editor = if popups.is_empty() {
                     editor
                 } else {
                     stack(std::iter::once(editor).chain(popups)).into()
+                };
+                match (self.active_preview(), self.preview_of(tab)) {
+                    (Some(Preview::Only), Some(rendered)) => rendered,
+                    (Some(Preview::Side), Some(rendered)) => row![
+                        container(editor).width(Length::FillPortion(1)),
+                        container(Space::new().width(1).height(Length::Fill))
+                            .style(|_| theme::filled(theme::colors().border)),
+                        container(rendered).width(Length::FillPortion(1)),
+                    ]
+                    .into(),
+                    _ => editor,
                 }
             }
             None => self.empty_editor(),
+        }
+    }
+
+    /// The rendered Markdown or SVG of `tab`.
+    fn preview_of<'a>(
+        &'a self,
+        tab: &'a verdigris_application::Tab,
+    ) -> Option<Element<'a, Message>> {
+        let path = tab.path()?;
+        match preview::kind(path)? {
+            preview::Kind::Markdown => {
+                let (cached, _, _, items) = self.markdown.as_ref()?;
+                (cached == path).then(|| {
+                    preview::markdown_view(
+                        items,
+                        path.parent().unwrap_or(Path::new("")),
+                        &self.iced_theme,
+                    )
+                })
+            }
+            preview::Kind::Svg => {
+                let text = tab.doc().buffer().to_string();
+                Some(preview::image_view(path, Some(&text)))
+            }
+            _ => None,
         }
     }
 
@@ -6046,6 +6266,137 @@ mod tests {
         );
         let _ = app.update(Message::ClaudeToggleFile);
         assert_eq!(app.claude_context(), (Vec::new(), None));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn preview_dir(tag: &str) -> (PathBuf, App) {
+        let dir =
+            std::env::temp_dir().join(format!("verdigris-ui-preview-{}-{tag}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let app = App::boot(
+            Config {
+                path: Some(dir.clone()),
+                ..Config::default()
+            },
+            Instant::now(),
+        )
+        .0;
+        (dir, app)
+    }
+
+    fn text_of(app: &App) -> String {
+        app.workspace.active().unwrap().doc().buffer().to_string()
+    }
+
+    #[test]
+    fn markdown_previews_beside_or_instead_of_the_text() {
+        let (dir, mut app) = preview_dir("md");
+        let md = dir.join("README.md");
+        std::fs::write(&md, "# Title\n\nSee [guide](guide.md) and **bold**.\n").unwrap();
+        std::fs::write(dir.join("guide.md"), "guide").unwrap();
+        let _ = app.update(Message::OpenFile(md.clone()));
+        assert_eq!(
+            shortcut_action(
+                &Key::Character("V".into()),
+                Modifiers::COMMAND | Modifiers::SHIFT
+            ),
+            Some(Action::OpenPreview)
+        );
+
+        let _ = app.update(Message::Action(Action::OpenPreviewSide));
+        assert_eq!(app.active_preview(), Some(Preview::Side));
+        let (_, version, _, items) = app.markdown.clone().unwrap();
+        assert!(!items.is_empty());
+        let _ = app.view();
+        // Typing beside the preview edits the text and re-renders it.
+        let _ = app.update(Message::Action(Action::SelectAll));
+        let _ = app.update(Message::Paste(Some("## New".into())));
+        assert_eq!(text_of(&app), "## New");
+        assert!(
+            app.markdown
+                .as_ref()
+                .is_some_and(|(_, v, _, _)| *v != version)
+        );
+
+        // Preview instead of the text: edits are refused.
+        let _ = app.update(Message::Action(Action::OpenPreview));
+        assert_eq!(app.active_preview(), Some(Preview::Only));
+        let _ = app.update(Message::Paste(Some("lost".into())));
+        assert_eq!(text_of(&app), "## New");
+        let _ = app.view();
+        // The same command again closes it.
+        let _ = app.update(Message::Action(Action::OpenPreview));
+        assert_eq!(app.active_preview(), None);
+
+        // Links: a relative file opens in the editor; scripts and anchors do nothing.
+        let _ = app.update(Message::PreviewLink("guide.md".into()));
+        assert_eq!(app.workspace.active().unwrap().title(), "guide.md");
+        let tabs = app.workspace.tabs().len();
+        let _ = app.update(Message::PreviewLink("javascript:alert(1)".into()));
+        let _ = app.update(Message::PreviewLink("#top".into()));
+        let _ = app.update(Message::PreviewLink("missing.md".into()));
+        assert_eq!(app.workspace.tabs().len(), tabs);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn images_and_binaries_open_view_only() {
+        let (dir, mut app) = preview_dir("bin");
+        let png = dir.join("logo.png");
+        std::fs::write(&png, [0x89, b'P', b'N', b'G', 0xff, 0xfe]).unwrap();
+        let _ = app.update(Message::OpenFile(png.clone()));
+        let tab = app.workspace.active().unwrap();
+        assert!(tab.is_viewer() && tab.title() == "logo.png");
+        let _ = app.view();
+        let _ = app.update(Message::Paste(Some("text".into())));
+        assert!(
+            !app.workspace.active().unwrap().is_dirty(),
+            "no edits in a viewer"
+        );
+        let _ = app.update(Message::Action(Action::Save));
+        assert_eq!(
+            std::fs::read(&png).unwrap(),
+            [0x89, b'P', b'N', b'G', 0xff, 0xfe]
+        );
+
+        // Not UTF-8 and of no known kind: a viewer too, instead of an error.
+        let data = dir.join("blob.dat");
+        std::fs::write(&data, [0xff, 0xfe, 0x00, 0x81]).unwrap();
+        let _ = app.update(Message::OpenFile(data));
+        assert!(app.workspace.active().unwrap().is_viewer());
+        let _ = app.view();
+        let pdf = dir.join("spec.pdf");
+        std::fs::write(&pdf, "%PDF-1.7").unwrap();
+        let _ = app.update(Message::OpenFile(pdf));
+        assert!(
+            app.workspace.active().unwrap().is_viewer(),
+            "PDFs never open as text"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn svg_is_text_with_a_rendered_preview() {
+        let (dir, mut app) = preview_dir("svg");
+        let svg = dir.join("icon.svg");
+        std::fs::write(
+            &svg,
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"/>"#,
+        )
+        .unwrap();
+        let _ = app.update(Message::OpenFile(svg));
+        assert!(!app.workspace.active().unwrap().is_viewer());
+        let _ = app.update(Message::Action(Action::OpenPreviewSide));
+        assert_eq!(app.active_preview(), Some(Preview::Side));
+        let _ = app.view();
+        // A file with no preview says so instead of toggling anything.
+        let rs = dir.join("main.rs");
+        std::fs::write(&rs, "fn main() {}").unwrap();
+        let _ = app.update(Message::OpenFile(rs));
+        let _ = app.update(Message::Action(Action::OpenPreview));
+        assert_eq!(app.active_preview(), None);
+        assert!(app.message.contains("has no preview"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -305,6 +305,9 @@ pub mod glyph {
     pub const TRASH: char = '\u{ea81}';
     pub const VERIFIED: char = '\u{ebe9}';
     pub const LAYOUT: char = '\u{ebeb}';
+    pub const OPEN_PREVIEW: char = '\u{eb28}';
+    pub const PREVIEW: char = '\u{eb2f}';
+    pub const GLOBE: char = '\u{eb01}';
     pub const HISTORY: char = '\u{ea82}';
     pub const TERMINAL: char = '\u{ea85}';
     pub const SHIELD: char = '\u{eb53}';

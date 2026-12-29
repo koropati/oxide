@@ -54,6 +54,8 @@ Legenda: ✅ selesai · ⏳ berikutnya · ☐ belum
 - ✅ Integrasi git lewat CLI `git` ([ADR-0005](adr/0005-git-cli.md)): warna dan huruf status di Explorer (folder ikut berwarna), branch di status bar, view Source Control (Ctrl+Shift+G: stage/unstage per file atau semua, commit), Timeline riwayat file aktif di bawah Explorer
 - ✅ Quick diff: marker gutter (tambah/ubah/hapus) terhadap versi index, diperbarui saat mengetik; diff view inline dari Source Control (staged: HEAD ↔ index, belum staged: index ↔ buffer), tombol Open File per baris
 - ☐ Git lanjutan: diff side-by-side, revert per hunk, ganti branch, push/pull, discard, file watcher untuk refresh otomatis
+- ✅ Preview file ([ADR-0011](adr/0011-file-previews.md)): Markdown (Ctrl+Shift+V, atau di samping dengan update langsung; HTML README ikut tampil), gambar sebagai tab viewer, SVG, HTML lewat browser, file biner lewat aplikasi sistem
+- ☐ Preview lanjutan: warna blok kode, gambar remote, anchor, zoom gambar
 - ☐ Parsing inkremental tree-sitter, Markdown, injection
 - ✅ Tema warna VS Code ([ADR-0007](adr/0007-vscode-themes-and-vsix.md)): 10 tema bawaan VS Code dibundel, tema dari ekstensi terpasang (`~/.verdigris`, `~/.vscode`, `~/.vscode-oss`), picker dengan preview langsung (File > Color Theme), disimpan di `settings.json`; key yang tidak diset jatuh ke default registry VS Code
 - ☐ Keymap VS Code (`key`/`mac`/`when` subset), chord `Ctrl+K Ctrl+T`
