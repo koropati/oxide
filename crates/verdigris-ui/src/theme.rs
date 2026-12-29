@@ -333,6 +333,12 @@ pub mod glyph {
     pub const CASE_SENSITIVE: char = '\u{eab1}';
     pub const WHOLE_WORD: char = '\u{eb7e}';
     pub const REPLACE: char = '\u{eb3d}';
+    pub const DISCARD: char = '\u{eae2}';
+    pub const SYNC: char = '\u{ea77}';
+    pub const CLOUD_UPLOAD: char = '\u{eac3}';
+    pub const REPO_PULL: char = '\u{eb40}';
+    pub const REPO_PUSH: char = '\u{eb41}';
+    pub const LIST_FLAT: char = '\u{eb84}';
     pub const CLAUDE: char = '\u{ec82}';
     pub const SIDEBAR_LEFT_OFF: char = '\u{ec02}';
     pub const SIDEBAR_RIGHT: char = '\u{ebf4}';

@@ -41,7 +41,7 @@ use iced::{
 };
 use verdigris_application::FileSystem as _;
 use verdigris_application::VersionControl as _;
-use verdigris_application::{ChatMessage, Role};
+use verdigris_application::{ChatMessage, Role, SyncOp};
 use verdigris_application::{
     Close, Command, FindOptions, Highlighted, LineChange, LineCol, LineEnding, MAX_FILES, Reload,
     SearchHit, Workspace, copy_text, cut, execute, find_in_document, highlight_window, quick_diff,
@@ -101,6 +101,7 @@ const SEARCH_INPUT_ID: &str = "search-input";
 const SAVE_AS_INPUT_ID: &str = "save-as-input";
 const FIND_INPUT_ID: &str = "find-input";
 const REPLACE_INPUT_ID: &str = "replace-input";
+const BRANCH_INPUT_ID: &str = "branch-input";
 const VSIX_INPUT_ID: &str = "vsix-input";
 const RENAME_INPUT_ID: &str = "rename-input";
 const MAX_SEARCH_HITS: usize = 2_000;
@@ -341,7 +342,25 @@ enum Action {
     FindReferences,
     NewTerminal,
     KillTerminal,
+    GitCheckout,
+    GitCreateBranch,
+    GitPull,
+    GitPush,
+    GitFetch,
+    GitSync,
+    GitDiscardAll,
 }
+
+/// Commands only in the palette, as VS Code's Git ones are.
+const PALETTE_ONLY: [(&str, Action); 7] = [
+    ("Git: Checkout to...", Action::GitCheckout),
+    ("Git: Create Branch...", Action::GitCreateBranch),
+    ("Git: Pull", Action::GitPull),
+    ("Git: Push", Action::GitPush),
+    ("Git: Fetch", Action::GitFetch),
+    ("Git: Sync", Action::GitSync),
+    ("Git: Discard All Changes", Action::GitDiscardAll),
+];
 
 /// (label, keys, action); keys are shown after the platform's primary modifier
 /// unless they start with "Ctrl" or "F".
@@ -459,6 +478,13 @@ fn palette_commands() -> Vec<(String, String, Action)> {
                     )
                 })
         })
+        .chain(PALETTE_ONLY.iter().map(|&(label, action)| {
+            (
+                label.trim_end_matches("...").to_string(),
+                String::new(),
+                action,
+            )
+        }))
         .collect()
 }
 
@@ -634,6 +660,14 @@ struct App {
     diagnostics: std::collections::HashMap<PathBuf, Vec<Diagnostic>>,
     /// The Go to Definition request still wanted (newer ones replace it).
     definition_request: Option<u64>,
+    /// A pull/push/fetch/sync running (its label), so another waits.
+    git_busy: Option<&'static str>,
+    /// Paths a first Discard click asked about.
+    confirm_discard: Option<Vec<PathBuf>>,
+    /// Create Branch's name prompt.
+    branch_input: Option<String>,
+    /// Changes shown inline instead of side by side.
+    diff_inline: bool,
     /// Pending Find All References and Go to Symbol requests.
     references_request: Option<u64>,
     symbols_request: Option<u64>,
@@ -782,6 +816,15 @@ enum Message {
     TerminalDouble(Pane, iced::Point),
     /// Show panel terminal `n`.
     SelectTerminal(usize),
+    /// Discard Changes on these paths: the first click asks, the second does it.
+    Discard(Vec<PathBuf>),
+    /// A pull, push, fetch or sync finished: (what, git's last line or error).
+    GitRemoteDone(&'static str, Result<String, String>),
+    BranchesLoaded(Result<Vec<verdigris_application::Branch>, String>),
+    BranchInput(String),
+    BranchSubmit,
+    /// Side by side or inline changes.
+    ToggleDiffInline,
     ShowSecondary(Secondary),
     /// A link clicked in a Markdown preview.
     PreviewLink(String),
@@ -962,6 +1005,10 @@ impl App {
             definition_request: None,
             references_request: None,
             symbols_request: None,
+            git_busy: None,
+            confirm_discard: None,
+            branch_input: None,
+            diff_inline: false,
             panel_tab: PanelTab::Problems,
             panel_terms: vec![TermPane {
                 grid: (24, 80),
@@ -1108,7 +1155,8 @@ impl App {
                 QuickPick::Layout
                 | QuickPick::ClaudeHistory(_)
                 | QuickPick::ClaudeModel
-                | QuickPick::References(_),
+                | QuickPick::References(_)
+                | QuickPick::Branches(_),
             )
             | None => Task::none(),
         }
@@ -1139,7 +1187,8 @@ impl App {
                 QuickPick::Layout
                 | QuickPick::ClaudeHistory(_)
                 | QuickPick::ClaudeModel
-                | QuickPick::References(_),
+                | QuickPick::References(_)
+                | QuickPick::Branches(_),
             )
             | None => {}
         }
@@ -1362,6 +1411,7 @@ impl App {
                 }
                 if self.save_as.take().is_none()
                     && self.vsix.take().is_none()
+                    && self.branch_input.take().is_none()
                     && !self.close_palette()
                     && self.menu.take().is_none()
                     && self.find.take().is_none()
@@ -1796,6 +1846,74 @@ impl App {
                 }
             },
             Message::GitRefresh => self.refresh_git(),
+            Message::Discard(paths) => {
+                if self.confirm_discard.as_ref() != Some(&paths) {
+                    let what = match paths.as_slice() {
+                        [one] => one
+                            .file_name()
+                            .map_or_else(String::new, |n| n.to_string_lossy().into_owned()),
+                        many => format!("{} files", many.len()),
+                    };
+                    self.log(format!(
+                        "Discard changes in {what}? Click Discard again to confirm; this can't be undone."
+                    ));
+                    self.confirm_discard = Some(paths);
+                    return Task::none();
+                }
+                self.confirm_discard = None;
+                let status = self.repo.clone().unwrap_or_default();
+                self.git_task(move |root| {
+                    verdigris_application::discard_changes(&GitCli, &root, &status, &paths)
+                })
+            }
+            Message::GitRemoteDone(what, result) => {
+                self.git_busy = None;
+                match result {
+                    Ok(line) if line.is_empty() => self.log(format!("git {what}: done")),
+                    Ok(line) => self.log(format!("git {what}: {line}")),
+                    Err(e) => self.log(format!("git {what} failed: {e}")),
+                }
+                self.refresh_git()
+            }
+            Message::BranchesLoaded(result) => match result {
+                Ok(branches) => {
+                    let mut choices = vec![("+ Create new branch...".to_string(), String::new())];
+                    choices.extend(branches.iter().map(|b| {
+                        let detail = if b.current {
+                            "current"
+                        } else if b.remote {
+                            "remote branch"
+                        } else {
+                            ""
+                        };
+                        (b.name.clone(), detail.to_string())
+                    }));
+                    self.close_palette();
+                    self.quick_pick = Some(QuickPick::Branches(branches));
+                    self.palette = Some(Palette::pick("Select a branch to checkout", choices, 0));
+                    operation::focus(palette::INPUT_ID)
+                }
+                Err(e) => {
+                    self.log(format!("git: {e}"));
+                    Task::none()
+                }
+            },
+            Message::BranchInput(name) => {
+                self.branch_input = Some(name);
+                Task::none()
+            }
+            Message::BranchSubmit => {
+                let Some(name) = self.branch_input.take() else {
+                    return Task::none();
+                };
+                self.git_task(move |root| {
+                    verdigris_application::create_branch(&GitCli, &root, &name)
+                })
+            }
+            Message::ToggleDiffInline => {
+                self.diff_inline ^= true;
+                Task::none()
+            }
             Message::GitStatus(result) => {
                 self.git_checked = true;
                 match result {
@@ -2335,6 +2453,34 @@ impl App {
                 self.focus_pane = Some(Pane::Panel);
                 self.ensure_terminal(Pane::Panel)
             }
+            Action::GitCheckout => {
+                let root = self.root();
+                Task::perform(
+                    async move { GitCli.branches(&root).map_err(|e| e.to_string()) },
+                    Message::BranchesLoaded,
+                )
+            }
+            Action::GitCreateBranch => {
+                self.close_palette();
+                self.branch_input = Some(String::new());
+                operation::focus(BRANCH_INPUT_ID)
+            }
+            Action::GitPull => self.git_remote("pull", &[SyncOp::Pull]),
+            Action::GitPush => self.git_remote("push", &[SyncOp::Push]),
+            Action::GitFetch => self.git_remote("fetch", &[SyncOp::Fetch]),
+            // VS Code's Synchronize Changes: pull, then push.
+            Action::GitSync => self.git_remote("sync", &[SyncOp::Pull, SyncOp::Push]),
+            Action::GitDiscardAll => {
+                let paths: Vec<PathBuf> = self
+                    .repo
+                    .iter()
+                    .flat_map(|r| r.unstaged().map(|(p, _)| p.to_path_buf()))
+                    .collect();
+                if paths.is_empty() {
+                    return Task::none();
+                }
+                self.update_inner(Message::Discard(paths))
+            }
             Action::NewTerminal => {
                 // The never-started placeholder becomes the first terminal, not a second.
                 let placeholder =
@@ -2513,6 +2659,37 @@ impl App {
             async move { GitCli.status(&root).map_err(|e| e.to_string()) },
             Message::GitStatus,
         )
+    }
+
+    /// Pull, push, fetch or sync in the background; one at a time. Push
+    /// publishes a branch that has no upstream yet.
+    fn git_remote(&mut self, what: &'static str, ops: &'static [SyncOp]) -> Task<Message> {
+        if let Some(busy) = self.git_busy {
+            self.log(format!("git {busy} is still running"));
+            return Task::none();
+        }
+        if self.repo.is_none() {
+            self.log("This folder isn't a git repository".into());
+            return Task::none();
+        }
+        self.git_busy = Some(what);
+        let root = self.root();
+        let run = move || -> std::io::Result<String> {
+            let mut last = String::new();
+            for &op in ops {
+                last = match op {
+                    SyncOp::Push => {
+                        let status = GitCli.status(&root)?.unwrap_or_default();
+                        verdigris_application::push(&GitCli, &root, &status)?
+                    }
+                    op => GitCli.sync(&root, op)?,
+                };
+            }
+            Ok(last)
+        };
+        Task::perform(async move { run().map_err(|e| e.to_string()) }, move |r| {
+            Message::GitRemoteDone(what, r)
+        })
     }
 
     fn git_task(
@@ -3819,6 +3996,15 @@ impl App {
                 self.claude.title = Some(chosen.title.clone());
                 operation::focus(claude_view::INPUT_ID)
             }
+            Target::Choice(i) if matches!(self.quick_pick, Some(QuickPick::Branches(_))) => {
+                let Some(QuickPick::Branches(branches)) = self.quick_pick.take() else {
+                    return Task::none();
+                };
+                match i.checked_sub(1).and_then(|i| branches.into_iter().nth(i)) {
+                    None => self.perform(Action::GitCreateBranch),
+                    Some(branch) => self.git_task(move |root| GitCli.checkout(&root, &branch)),
+                }
+            }
             Target::Choice(i) if matches!(self.quick_pick, Some(QuickPick::References(_))) => {
                 let Some(QuickPick::References(found)) = self.quick_pick.take() else {
                     return Task::none();
@@ -4671,6 +4857,17 @@ impl App {
                 .on_submit(Message::SaveAsSubmit);
             return prompt_overlay(base, "Save As (Enter to save, Esc to cancel)", input);
         }
+        if let Some(name) = &self.branch_input {
+            let input = text_input("Branch name", name)
+                .id(BRANCH_INPUT_ID)
+                .on_input(Message::BranchInput)
+                .on_submit(Message::BranchSubmit);
+            return prompt_overlay(
+                base,
+                "Create Branch (Enter to create and switch to it, Esc to cancel)",
+                input,
+            );
+        }
         if let Some(path) = &self.vsix {
             let input = text_input("Path to a .vsix file", path)
                 .id(VSIX_INPUT_ID)
@@ -5111,17 +5308,25 @@ impl App {
                        staged: bool| {
             let paths: Vec<PathBuf> = rows.iter().map(|(p, _)| p.to_path_buf()).collect();
             let (glyph, all) = if staged {
-                (glyph::REMOVE, Message::Unstage(paths))
+                (glyph::REMOVE, Message::Unstage(paths.clone()))
             } else {
-                (glyph::ADD, Message::Stage(paths))
+                (glyph::ADD, Message::Stage(paths.clone()))
             };
+            let discard_all = (!staged && !rows.is_empty()).then(|| {
+                let asked = self.confirm_discard.as_ref() == Some(&paths);
+                tip_button(
+                    icon_button(glyph::DISCARD, asked, Message::Discard(paths.clone())),
+                    "Discard All Changes".into(),
+                )
+            });
             let header = row![
                 text(format!("{title}  {}", rows.len()))
                     .size(12)
                     .color(theme::colors().fg)
                     .width(Length::Fill),
-                icon_button(glyph, false, all)
             ]
+            .push(discard_all)
+            .push(icon_button(glyph, false, all))
             .align_y(Alignment::Center);
             let mut list = column![container(header).padding([2, 12])];
             for (path, kind) in rows {
@@ -5135,6 +5340,13 @@ impl App {
                     .map(|p| p.to_string_lossy().into_owned())
                     .unwrap_or_default();
                 let one = vec![path.to_path_buf()];
+                let discard = (!staged).then(|| {
+                    let asked = self.confirm_discard.as_ref() == Some(&one);
+                    tip_button(
+                        icon_button(glyph::DISCARD, asked, Message::Discard(one.clone())),
+                        "Discard Changes".into(),
+                    )
+                });
                 let toggle = if staged {
                     Message::Unstage(one)
                 } else {
@@ -5168,8 +5380,9 @@ impl App {
                             false,
                             Message::OpenFile(path.to_path_buf())
                         ),
-                        icon_button(glyph, false, toggle),
                     ]
+                    .push(discard)
+                    .push(icon_button(glyph, false, toggle))
                     .padding([0, 12])
                     .align_y(Alignment::Center),
                 );
@@ -5179,7 +5392,18 @@ impl App {
         let mut body = column![
             row![
                 container(message).width(Length::Fill),
-                icon_button(glyph::REFRESH, false, Message::GitRefresh)
+                tip_button(
+                    icon_button(glyph::REPO_PULL, false, Message::Action(Action::GitPull)),
+                    "Pull".into()
+                ),
+                tip_button(
+                    icon_button(glyph::REPO_PUSH, false, Message::Action(Action::GitPush)),
+                    "Push".into()
+                ),
+                tip_button(
+                    icon_button(glyph::REFRESH, false, Message::GitRefresh),
+                    "Refresh".into()
+                ),
             ]
             .spacing(4)
             .align_y(Alignment::Center)
@@ -5623,7 +5847,7 @@ impl App {
     fn editor_area(&self, group: usize) -> Element<'_, Message> {
         let focused = group == self.focused;
         if focused && let Some(diff) = &self.diff {
-            return diff_view(diff);
+            return diff_view(diff, self.diff_inline);
         }
         match self.group_tab(group) {
             Some(tab) if tab.is_viewer() => match tab.path() {
@@ -6123,10 +6347,44 @@ impl App {
                 .align_y(Alignment::Center),
             )
             .padding([0, 4])
-            .on_press(Message::Action(Action::ShowSourceControl))
+            .on_press(Message::Action(Action::GitCheckout))
             .style(|_, status| theme::flat(false, status, theme::colors().status_fg))
             .into(),
             None => Space::new().width(0).into(),
+        };
+        // VS Code's sync item: ↓behind ↑ahead (pull then push), or Publish Branch.
+        let sync: Element<'_, Message> = match &self.repo {
+            Some(_) if self.git_busy.is_some() => row![
+                icon(glyph::SYNC, 14).color(theme::colors().status_fg),
+                item(format!("{}…", self.git_busy.unwrap_or_default()))
+            ]
+            .spacing(4)
+            .align_y(Alignment::Center)
+            .into(),
+            Some(repo) if repo.upstream.is_some() => tip_button(
+                button(
+                    row![
+                        icon(glyph::SYNC, 14).color(theme::colors().status_fg),
+                        item(format!("{}↓ {}↑", repo.behind, repo.ahead))
+                    ]
+                    .spacing(4)
+                    .align_y(Alignment::Center),
+                )
+                .padding([0, 4])
+                .on_press(Message::Action(Action::GitSync))
+                .style(|_, status| theme::flat(false, status, theme::colors().status_fg))
+                .into(),
+                "Synchronize Changes (pull, then push)".into(),
+            ),
+            Some(repo) if repo.branch.is_some() => tip_button(
+                button(icon(glyph::CLOUD_UPLOAD, 14).color(theme::colors().status_fg))
+                    .padding([0, 4])
+                    .on_press(Message::Action(Action::GitPush))
+                    .style(|_, status| theme::flat(false, status, theme::colors().status_fg))
+                    .into(),
+                "Publish Branch".into(),
+            ),
+            _ => Space::new().width(0).into(),
         };
         let (errors, warnings) = problem_counts(&self.diagnostics);
         let problems = button(
@@ -6169,6 +6427,7 @@ impl App {
         container(
             row![
                 branch,
+                sync,
                 problems,
                 // One line, clipped: server messages can be long.
                 container(
@@ -6341,6 +6600,8 @@ enum QuickPick {
     ClaudeModel,
     /// Find All References' results, in the order shown.
     References(Vec<verdigris_application::Location>),
+    /// Checkout to...: "Create new branch..." then these.
+    Branches(Vec<verdigris_application::Branch>),
 }
 
 /// Claude Code's model aliases (label, `--model`); `None` keeps the account's default.
@@ -6862,7 +7123,35 @@ async fn load_diff(path: PathBuf, staged: bool, open: Option<String>) -> DiffVie
 
 /// VS Code's inline diff: removed lines on red, added on green, both line numbers.
 // LIMIT: no syntax colors or word-level highlights inside changed lines.
-fn diff_view(diff: &DiffView) -> Element<'_, Message> {
+/// A hunk as rows of (old side, new side): unchanged lines on both, each run
+/// of removed lines beside the added run after it, the shorter one padded.
+fn side_by_side(hunk: &[DiffLine]) -> Vec<(Option<&DiffLine>, Option<&DiffLine>)> {
+    let mut rows = Vec::new();
+    let mut lines = hunk.iter().peekable();
+    while let Some(line) = lines.next() {
+        if line.kind == DiffLineKind::Context {
+            rows.push((Some(line), Some(line)));
+            continue;
+        }
+        let mut removed = Vec::new();
+        let mut added = Vec::new();
+        let mut next = Some(line);
+        while let Some(l) = next.filter(|l| l.kind == DiffLineKind::Removed) {
+            removed.push(l);
+            next = lines.next_if(|l| l.kind != DiffLineKind::Context);
+        }
+        while let Some(l) = next.filter(|l| l.kind == DiffLineKind::Added) {
+            added.push(l);
+            next = lines.next_if(|l| l.kind == DiffLineKind::Added);
+        }
+        for i in 0..removed.len().max(added.len()) {
+            rows.push((removed.get(i).copied(), added.get(i).copied()));
+        }
+    }
+    rows
+}
+
+fn diff_view(diff: &DiffView, inline: bool) -> Element<'_, Message> {
     let name = diff
         .path
         .file_name()
@@ -6875,6 +7164,23 @@ fn diff_view(diff: &DiffView) -> Element<'_, Message> {
             .size(13)
             .color(theme::colors().fg),
         Space::new().width(Length::Fill),
+        tip_button(
+            icon_button(
+                if inline {
+                    glyph::SPLIT
+                } else {
+                    glyph::LIST_FLAT
+                },
+                false,
+                Message::ToggleDiffInline
+            ),
+            if inline {
+                "Side by Side View"
+            } else {
+                "Inline View"
+            }
+            .into(),
+        ),
         icon_button(glyph::CLOSE, false, Message::CloseDiff),
     ]
     .spacing(6)
@@ -6911,6 +7217,38 @@ fn diff_view(diff: &DiffView) -> Element<'_, Message> {
             )
             .padding([4, 0]),
         );
+        if !inline {
+            let cell = |line: Option<&DiffLine>, new: bool| -> Element<'_, Message> {
+                let Some(line) = line else {
+                    return Space::new().width(Length::FillPortion(1)).into();
+                };
+                let changed = match (line.kind, new) {
+                    (DiffLineKind::Removed, false) => Some(theme::colors().diff_removed),
+                    (DiffLineKind::Added, true) => Some(theme::colors().diff_inserted),
+                    _ => None,
+                };
+                container(row![
+                    editor::mono(format!(
+                        "{}  ",
+                        number(if new { line.new } else { line.old })
+                    ))
+                    .color(theme::colors().line_number),
+                    editor::mono(line.text.replace('\t', "    ")).color(theme::colors().fg),
+                ])
+                .width(Length::FillPortion(1))
+                .clip(true)
+                .style(move |_| container::Style {
+                    background: changed.map(Background::Color),
+                    ..Default::default()
+                })
+                .into()
+            };
+            for (old, new) in side_by_side(hunk).into_iter().take(DIFF_MAX_ROWS - built) {
+                rows = rows.push(row![cell(old, false), cell(new, true)].spacing(8));
+                built += 1;
+            }
+            continue;
+        }
         for line in hunk.iter().take(DIFF_MAX_ROWS - built) {
             let (sign, background) = match line.kind {
                 DiffLineKind::Context => (' ', None),
@@ -8050,6 +8388,139 @@ mod tests {
         let _ = app.update(Message::PaletteSubmit);
         assert_eq!(selection_of(&app), 13..13, "line 2, column 4");
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn side_by_side_pairs_removed_with_added_lines() {
+        let l = |kind, old: Option<usize>, new: Option<usize>, text: &str| DiffLine {
+            kind,
+            old,
+            new,
+            text: text.into(),
+        };
+        use DiffLineKind::{Added as A, Context as C, Removed as R};
+        let hunk = [
+            l(C, Some(0), Some(0), "same"),
+            l(R, Some(1), None, "old1"),
+            l(R, Some(2), None, "old2"),
+            l(A, None, Some(1), "new1"),
+            l(C, Some(3), Some(2), "same2"),
+            l(A, None, Some(3), "added"),
+        ];
+        let rows: Vec<(Option<&str>, Option<&str>)> = side_by_side(&hunk)
+            .into_iter()
+            .map(|(a, b)| (a.map(|l| l.text.as_str()), b.map(|l| l.text.as_str())))
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                (Some("same"), Some("same")),
+                (Some("old1"), Some("new1")),
+                (Some("old2"), None),
+                (Some("same2"), Some("same2")),
+                (None, Some("added")),
+            ]
+        );
+    }
+
+    #[test]
+    fn git_branches_sync_and_discard_from_the_ui() {
+        let mut app = app();
+        let root = app.root();
+        let status = RepoStatus {
+            root: root.clone(),
+            branch: Some("main".into()),
+            upstream: Some("origin/main".into()),
+            ahead: 2,
+            behind: 1,
+            changes: vec![verdigris_application::FileChange {
+                path: root.join("a.rs"),
+                staged: None,
+                unstaged: Some(verdigris_application::ChangeKind::Modified),
+            }],
+        };
+        let _ = app.update(Message::GitStatus(Ok(Some(status))));
+        let _ = app.update(Message::Action(Action::ShowSourceControl));
+        let _ = app.view();
+        assert!(
+            palette_commands()
+                .iter()
+                .any(|(label, _, a)| label == "Git: Pull" && *a == Action::GitPull)
+        );
+
+        // Checkout to...: create first, then the branches; picking "create" asks a name.
+        let branch = |name: &str, remote, current| verdigris_application::Branch {
+            name: name.into(),
+            remote,
+            current,
+        };
+        let _ = app.update(Message::BranchesLoaded(Ok(vec![
+            branch("main", false, true),
+            branch("origin/dev", true, false),
+        ])));
+        let items = app.palette.as_ref().unwrap().items::<Action>(&root, &[]);
+        let rows: Vec<(&str, &str)> = items
+            .iter()
+            .map(|i| (i.label.as_str(), i.detail.as_str()))
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                ("+ Create new branch...", ""),
+                ("main", "current"),
+                ("origin/dev", "remote branch")
+            ]
+        );
+        let _ = app.update(Message::PalettePick(Target::Choice(0)));
+        assert_eq!(app.branch_input.as_deref(), Some(""));
+        let _ = app.view();
+        let _ = app.update(Message::BranchInput("feat/x".into()));
+        let _ = app.update(Message::BranchSubmit);
+        assert!(app.branch_input.is_none());
+
+        // One remote operation at a time; its result lands in the status bar.
+        let _ = app.update(Message::Action(Action::GitPull));
+        assert_eq!(app.git_busy, Some("pull"));
+        let _ = app.view();
+        let _ = app.update(Message::Action(Action::GitPush));
+        assert!(app.message.contains("still running"), "{}", app.message);
+        let _ = app.update(Message::GitRemoteDone(
+            "pull",
+            Ok("Already up to date.".into()),
+        ));
+        assert_eq!(app.git_busy, None);
+        assert_eq!(app.message, "git pull: Already up to date.");
+        let _ = app.update(Message::GitRemoteDone("push", Err("rejected".into())));
+        assert!(app.message.contains("push failed: rejected"));
+
+        // Discard asks first; the same click again goes ahead.
+        let _ = app.update(Message::Action(Action::GitDiscardAll));
+        assert_eq!(app.confirm_discard, Some(vec![root.join("a.rs")]));
+        assert!(
+            app.message.contains("Click Discard again"),
+            "{}",
+            app.message
+        );
+        let _ = app.view();
+        let _ = app.update(Message::Discard(vec![root.join("a.rs")]));
+        assert_eq!(app.confirm_discard, None);
+
+        // Changes view: side by side by default, inline on request.
+        app.diff = Some(DiffView {
+            path: root.join("a.rs"),
+            staged: false,
+            hunks: vec![vec![DiffLine {
+                kind: DiffLineKind::Added,
+                old: None,
+                new: Some(0),
+                text: "x".into(),
+            }]],
+            error: None,
+        });
+        let _ = app.view();
+        let _ = app.update(Message::ToggleDiffInline);
+        assert!(app.diff_inline);
+        let _ = app.view();
     }
 
     #[test]

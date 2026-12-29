@@ -67,7 +67,8 @@ Legenda: ✅ selesai · ⏳ berikutnya · ☐ belum
 - ✅ Regresi scroll diperbaiki: 89,5 → 20,8 ms/frame di 1080p (editor lama 18,3 ms). Penyebab: dua lapisan latar penuh di bawah teks yang di-scroll; renderer CPU mengisinya ulang tiap frame. Latar editor kini jadi warna dasar jendela (tema)
 - ✅ Integrasi git lewat CLI `git` ([ADR-0005](adr/0005-git-cli.md)): warna dan huruf status di Explorer (folder ikut berwarna), branch di status bar, view Source Control (Ctrl+Shift+G: stage/unstage per file atau semua, commit), Timeline riwayat file aktif di bawah Explorer
 - ✅ Quick diff: marker gutter (tambah/ubah/hapus) terhadap versi index, diperbarui saat mengetik; diff view inline dari Source Control (staged: HEAD ↔ index, belum staged: index ↔ buffer), tombol Open File per baris
-- ☐ Git lanjutan: diff side-by-side, revert per hunk, ganti branch, push/pull, discard, file watcher untuk refresh otomatis
+- ✅ Git: Checkout to… (klik branch di status bar; + Create new branch), Pull, Push (publish otomatis bila belum ada upstream), Fetch, Sync (↓behind ↑ahead di status bar), Discard Changes per file dan semua (konfirmasi dua klik; file untracked dihapus), diff berdampingan dengan toggle inline; perintah "Git: …" di Command Palette
+- ☐ Git lanjutan: revert/stage per hunk, stash, merge conflict view, graph riwayat
 - ✅ Preview file ([ADR-0011](adr/0011-file-previews.md)): Markdown (Ctrl+Shift+V, atau di samping dengan update langsung; HTML README ikut tampil), gambar sebagai tab viewer, SVG, HTML lewat browser, file biner lewat aplikasi sistem
 - ☐ Preview lanjutan: warna blok kode, gambar remote, anchor, zoom gambar
 - ☐ Parsing inkremental tree-sitter, Markdown, injection

@@ -5,7 +5,9 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use verdigris_application::{ChangeKind, Commit, FileChange, RepoStatus, Revision, VersionControl};
+use verdigris_application::{
+    Branch, ChangeKind, Commit, FileChange, RepoStatus, Revision, SyncOp, VersionControl,
+};
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct GitCli;
@@ -87,6 +89,15 @@ pub fn parse_status(out: &[u8], top: &Path) -> RepoStatus {
             Some(b'#') => {
                 if let Some(head) = record.strip_prefix("# branch.head ") {
                     status.branch = (head != "(detached)").then(|| head.to_string());
+                } else if let Some(up) = record.strip_prefix("# branch.upstream ") {
+                    status.upstream = Some(up.to_string());
+                } else if let Some(ab) = record.strip_prefix("# branch.ab ") {
+                    // "+2 -1": ahead 2, behind 1.
+                    let mut n = ab
+                        .split(' ')
+                        .map(|v| v.trim_start_matches(['+', '-']).parse().unwrap_or(0));
+                    status.ahead = n.next().unwrap_or(0);
+                    status.behind = n.next().unwrap_or(0);
                 }
                 continue;
             }
@@ -125,6 +136,41 @@ pub fn parse_status(out: &[u8], top: &Path) -> RepoStatus {
         });
     }
     status
+}
+
+/// The last line git printed, for the status bar ("Already up to date.").
+fn last_line(out: &std::process::Output) -> String {
+    let text = [&out.stderr[..], &out.stdout[..]]
+        .map(String::from_utf8_lossy)
+        .join("\n");
+    // Progress lines end in \r; keep what follows the last one.
+    text.lines()
+        .map(|l| l.rsplit('\r').next().unwrap_or(l).trim())
+        .rfind(|l| !l.is_empty())
+        .unwrap_or_default()
+        .to_string()
+}
+
+/// Parse `git for-each-ref --format=%(refname)%1f%(HEAD) refs/heads refs/remotes`.
+pub fn parse_branches(out: &[u8]) -> Vec<Branch> {
+    let mut branches: Vec<Branch> = String::from_utf8_lossy(out)
+        .lines()
+        .filter_map(|line| {
+            let (refname, head) = line.split_once(FIELD)?;
+            let (name, remote) = match refname.strip_prefix("refs/heads/") {
+                Some(local) => (local, false),
+                None => (refname.strip_prefix("refs/remotes/")?, true),
+            };
+            // origin/HEAD only points at another remote branch.
+            (!(remote && name.ends_with("/HEAD"))).then(|| Branch {
+                name: name.to_string(),
+                remote,
+                current: head == "*",
+            })
+        })
+        .collect();
+    branches.sort_by_key(|b| b.remote); // stable: git's order within each group
+    branches
 }
 
 const FIELD: char = '\u{1f}';
@@ -223,6 +269,75 @@ impl VersionControl for GitCli {
             .flatten())
     }
 
+    fn branches(&self, dir: &Path) -> io::Result<Vec<Branch>> {
+        let mut cmd = git(dir);
+        cmd.args([
+            "for-each-ref",
+            "--format=%(refname)%1f%(HEAD)",
+            "refs/heads",
+            "refs/remotes",
+        ]);
+        Ok(parse_branches(&run(cmd)?))
+    }
+
+    fn checkout(&self, dir: &Path, branch: &Branch) -> io::Result<()> {
+        let mut cmd = git(dir);
+        cmd.arg("switch");
+        if branch.remote {
+            cmd.arg("--track");
+        }
+        cmd.arg(&branch.name);
+        run(cmd).map(drop)
+    }
+
+    fn create_branch(&self, dir: &Path, name: &str) -> io::Result<()> {
+        let mut cmd = git(dir);
+        cmd.args(["switch", "-c", name]);
+        run(cmd).map(drop)
+    }
+
+    fn sync(&self, dir: &Path, op: SyncOp) -> io::Result<String> {
+        let mut cmd = git(dir);
+        match op {
+            // A merge pull must not wait for a commit message nobody can type.
+            SyncOp::Pull => cmd.arg("pull").env("GIT_MERGE_AUTOEDIT", "no"),
+            SyncOp::Push => cmd.arg("push"),
+            SyncOp::Fetch => cmd.arg("fetch"),
+            SyncOp::Publish => {
+                let mut remotes = git(dir);
+                remotes.arg("remote");
+                let names = String::from_utf8_lossy(&run(remotes)?).into_owned();
+                let remote = names
+                    .lines()
+                    .find(|r| *r == "origin")
+                    .or_else(|| names.lines().next())
+                    .ok_or_else(|| io::Error::other("This repository has no remote to publish to"))?
+                    .to_string();
+                cmd.args(["push", "-u", &remote, "HEAD"])
+            }
+        };
+        let out = cmd.output()?;
+        if out.status.success() {
+            Ok(last_line(&out))
+        } else {
+            Err(io::Error::other(
+                String::from_utf8_lossy(&out.stderr).trim().to_string(),
+            ))
+        }
+    }
+
+    fn restore(&self, dir: &Path, paths: &[PathBuf]) -> io::Result<()> {
+        let mut cmd = git(dir);
+        cmd.args(["restore", "--worktree", "--"]).args(paths);
+        run(cmd).map(drop)
+    }
+
+    fn clean(&self, dir: &Path, paths: &[PathBuf]) -> io::Result<()> {
+        let mut cmd = git(dir);
+        cmd.args(["clean", "-f", "-q", "--"]).args(paths);
+        run(cmd).map(drop)
+    }
+
     fn history(&self, dir: &Path, file: &Path, limit: usize) -> io::Result<Vec<Commit>> {
         let mut cmd = git(dir);
         cmd.args([
@@ -301,6 +416,124 @@ u UU N... 100644 100644 100644 100644 a b c both.txt\0\
     }
 
     /// End to end against the real `git`; skipped when git isn't installed.
+    #[test]
+    fn parses_branches_and_tracking() {
+        let out = "refs/heads/main\u{1f}*\nrefs/remotes/origin/HEAD\u{1f} \nrefs/remotes/origin/main\u{1f} \nrefs/heads/feat/x\u{1f} \n";
+        let b = parse_branches(out.as_bytes());
+        let names: Vec<_> = b
+            .iter()
+            .map(|b| (b.name.as_str(), b.remote, b.current))
+            .collect();
+        assert_eq!(
+            names,
+            [
+                ("main", false, true),
+                ("feat/x", false, false),
+                ("origin/main", true, false)
+            ]
+        );
+        let s = parse_status(
+            b"# branch.oid abc\0# branch.head main\0# branch.upstream origin/main\0# branch.ab +2 -1\0",
+            Path::new("/r"),
+        );
+        assert_eq!(
+            (s.upstream.as_deref(), s.ahead, s.behind),
+            (Some("origin/main"), 2, 1)
+        );
+    }
+
+    /// Branches, publish, push, fetch, pull and discard against a real bare remote.
+    #[test]
+    fn branches_sync_and_discard_with_a_remote() {
+        if Command::new("git").arg("--version").output().is_err() {
+            return;
+        }
+        let base = std::env::temp_dir().join(format!("verdigris-git-sync-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (remote, a, b) = (base.join("remote.git"), base.join("a"), base.join("b"));
+        std::fs::create_dir_all(&a).unwrap();
+        let sh = |dir: &Path, args: &[&str]| {
+            let out = git(dir).args(args).output().unwrap();
+            assert!(
+                out.status.success(),
+                "{args:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        sh(&base, &["init", "-q", "--bare", "-b", "main", "remote.git"]);
+        let setup = |dir: &Path| {
+            sh(dir, &["config", "user.name", "Test"]);
+            sh(dir, &["config", "user.email", "test@example.com"]);
+            sh(dir, &["config", "commit.gpgsign", "false"]);
+        };
+        sh(&a, &["init", "-q", "-b", "main"]);
+        setup(&a);
+        sh(&a, &["remote", "add", "origin", &remote.to_string_lossy()]);
+        std::fs::write(a.join("f.txt"), "one\n").unwrap();
+        sh(&a, &["add", "f.txt"]);
+        sh(&a, &["commit", "-q", "-m", "first"]);
+
+        let vcs = GitCli;
+        let s = vcs.status(&a).unwrap().unwrap();
+        assert_eq!(s.upstream, None);
+        verdigris_application::push(&vcs, &a, &s).unwrap(); // publishes
+        let s = vcs.status(&a).unwrap().unwrap();
+        assert_eq!((s.upstream.as_deref(), s.ahead), (Some("origin/main"), 0));
+
+        // Another clone moves main on; a fetch shows it, a pull brings it.
+        sh(&base, &["clone", "-q", &remote.to_string_lossy(), "b"]);
+        setup(&b);
+        std::fs::write(b.join("f.txt"), "two\n").unwrap();
+        sh(&b, &["commit", "-q", "-am", "second"]);
+        sh(&b, &["push", "-q"]);
+        vcs.sync(&a, SyncOp::Fetch).unwrap();
+        assert_eq!(vcs.status(&a).unwrap().unwrap().behind, 1);
+        vcs.sync(&a, SyncOp::Pull).unwrap();
+        assert_eq!(std::fs::read_to_string(a.join("f.txt")).unwrap(), "two\n");
+        // A local commit is ahead until pushed.
+        std::fs::write(a.join("f.txt"), "three\n").unwrap();
+        sh(&a, &["commit", "-q", "-am", "third"]);
+        assert_eq!(vcs.status(&a).unwrap().unwrap().ahead, 1);
+        vcs.sync(&a, SyncOp::Push).unwrap();
+        assert_eq!(vcs.status(&a).unwrap().unwrap().ahead, 0);
+
+        // Branches: create, list (current marked, remote ones after), switch back.
+        verdigris_application::create_branch(&vcs, &a, "feat/x").unwrap();
+        let branches = vcs.branches(&a).unwrap();
+        let current: Vec<_> = branches
+            .iter()
+            .filter(|b| b.current)
+            .map(|b| b.name.as_str())
+            .collect();
+        assert_eq!(current, ["feat/x"]);
+        assert!(branches.iter().any(|b| b.remote && b.name == "origin/main"));
+        let main = branches
+            .iter()
+            .find(|b| b.name == "main" && !b.remote)
+            .unwrap();
+        vcs.checkout(&a, main).unwrap();
+        assert_eq!(
+            vcs.status(&a).unwrap().unwrap().branch.as_deref(),
+            Some("main")
+        );
+        assert!(
+            vcs.create_branch(&a, "main").is_err(),
+            "git's own refusal comes back"
+        );
+
+        // Discard: an edit is reverted, an untracked file deleted.
+        let top = std::fs::canonicalize(&a).unwrap();
+        std::fs::write(a.join("f.txt"), "edited\n").unwrap();
+        std::fs::write(a.join("new.txt"), "new\n").unwrap();
+        let s = vcs.status(&a).unwrap().unwrap();
+        let paths = [top.join("f.txt"), top.join("new.txt")];
+        verdigris_application::discard_changes(&vcs, &a, &s, &paths).unwrap();
+        assert_eq!(std::fs::read_to_string(a.join("f.txt")).unwrap(), "three\n");
+        assert!(!a.join("new.txt").exists());
+        assert!(vcs.status(&a).unwrap().unwrap().changes.is_empty());
+        let _ = std::fs::remove_dir_all(base);
+    }
+
     #[test]
     fn real_repository_round_trip() {
         if Command::new("git").arg("--version").output().is_err() {
