@@ -42,6 +42,7 @@ Legenda: ✅ selesai · ⏳ berikutnya · ☐ belum
 - ✅ Double-click pilih kata; Replace All di Search (buffer untuk file terbuka sebagai satu langkah undo, save atomik untuk lainnya, konfirmasi dua klik); Save As (Ctrl+Shift+S, prompt path di aplikasi, konfirmasi sebelum menimpa)
 - ✅ Layout bisa diatur: sidebar, panel, dan Timeline di-resize dengan drag tepinya (kursor resize, ukuran minimum seperti VS Code); posisi sidebar kiri/kanan (View: Toggle Primary Side Bar Position); menu terbuka saat mouse ditekan dan berpindah dengan klik atau hover; Quick Open tidak lagi berkedip (shadow tiny-skia digambar tanpa clip damage)
 - ✅ Kontrol layout di title bar seperti VS Code (Customize Layout, toggle primary/secondary side bar dan panel, dengan tooltip), secondary side bar (Ctrl+Alt+B) berisi Chat dan Claude Code, toggle status bar
+- ✅ Title bar kustom seperti VS Code (Linux/Windows): tanpa dekorasi sistem, tombol minimize/maximize/close sendiri, drag dan double-click maximize, resize dari tepi dan sudut; macOS memakai traffic lights di atas title bar transparan
 - ✅ Split editor seperti VS Code: Split Editor Right (Ctrl+\\) dan Down (Alt pada tombol split), sampai 4 group dengan tab, scroll, dan breadcrumb sendiri; file yang sama di dua group berbagi satu dokumen; Ctrl+1–4 pindah group; group kosong tertutup
 - ☐ Split lanjutan: grid campuran (kanan dan bawah sekaligus), drag tab antar group, ukuran group bisa di-drag, kursor terpisah per group
 - ☐ Simpan layout (ukuran dan posisi bagian) antar sesi
