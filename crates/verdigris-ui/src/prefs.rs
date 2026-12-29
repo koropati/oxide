@@ -1,0 +1,338 @@
+//! The settings Verdigris applies, under VS Code's keys in settings.json, and
+//! the catalog the Settings editor (Ctrl+,) shows them from.
+
+use serde_json::Value;
+use verdigris_extensions::Settings;
+
+/// How a setting is edited.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    Bool,
+    Number {
+        min: u64,
+        max: u64,
+    },
+    Choice(&'static [&'static str]),
+    Text,
+    /// Picked from the installed color themes.
+    ColorTheme,
+    /// Picked from the installed file icon themes.
+    IconTheme,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Fallback {
+    Bool(bool),
+    Number(u64),
+    Text(&'static str),
+}
+
+impl Fallback {
+    pub fn value(self) -> Value {
+        match self {
+            Self::Bool(b) => Value::from(b),
+            Self::Number(n) => Value::from(n),
+            Self::Text(t) => Value::from(t),
+        }
+    }
+}
+
+/// One entry of the Settings editor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Def {
+    pub key: &'static str,
+    pub category: &'static str,
+    pub title: &'static str,
+    pub description: &'static str,
+    pub kind: Kind,
+    pub default: Fallback,
+}
+
+pub const CATEGORIES: [&str; 5] = ["Text Editor", "Files", "Workbench", "Window", "Chat"];
+
+pub const DEFS: &[Def] = &[
+    Def {
+        key: "editor.tabSize",
+        category: "Text Editor",
+        title: "Tab Size",
+        description: "The number of spaces a tab is equal to.",
+        kind: Kind::Number { min: 1, max: 16 },
+        default: Fallback::Number(4),
+    },
+    Def {
+        key: "editor.insertSpaces",
+        category: "Text Editor",
+        title: "Insert Spaces",
+        description: "Insert spaces when pressing Tab, instead of a tab character.",
+        kind: Kind::Bool,
+        default: Fallback::Bool(true),
+    },
+    Def {
+        key: "editor.autoClosingBrackets",
+        category: "Text Editor",
+        title: "Auto Closing Brackets",
+        description: "Add the closing bracket or quote after typing an opening one.",
+        kind: Kind::Choice(&["always", "never"]),
+        default: Fallback::Text("always"),
+    },
+    Def {
+        key: "files.autoSave",
+        category: "Files",
+        title: "Auto Save",
+        description: "Save dirty files: after a delay, or when the editor loses focus.",
+        kind: Kind::Choice(&["off", "afterDelay", "onFocusChange"]),
+        default: Fallback::Text("off"),
+    },
+    Def {
+        key: "files.autoSaveDelay",
+        category: "Files",
+        title: "Auto Save Delay",
+        description: "Milliseconds after the last edit before an auto save, with Auto Save on afterDelay.",
+        kind: Kind::Number {
+            min: 100,
+            max: 60_000,
+        },
+        default: Fallback::Number(1000),
+    },
+    Def {
+        key: "files.trimTrailingWhitespace",
+        category: "Files",
+        title: "Trim Trailing Whitespace",
+        description: "Remove trailing whitespace when saving a file.",
+        kind: Kind::Bool,
+        default: Fallback::Bool(false),
+    },
+    Def {
+        key: "files.insertFinalNewline",
+        category: "Files",
+        title: "Insert Final Newline",
+        description: "End a file with a line break when saving it.",
+        kind: Kind::Bool,
+        default: Fallback::Bool(false),
+    },
+    Def {
+        key: "workbench.colorTheme",
+        category: "Workbench",
+        title: "Color Theme",
+        description: "The color theme of the workbench and editor.",
+        kind: Kind::ColorTheme,
+        default: Fallback::Text("Dark Modern"),
+    },
+    Def {
+        key: "workbench.iconTheme",
+        category: "Workbench",
+        title: "File Icon Theme",
+        description: "The file icons shown in the Explorer and tabs.",
+        kind: Kind::IconTheme,
+        default: Fallback::Text(""),
+    },
+    Def {
+        key: "workbench.sideBar.location",
+        category: "Workbench",
+        title: "Side Bar: Location",
+        description: "Where the primary side bar and activity bar are.",
+        kind: Kind::Choice(&["left", "right"]),
+        default: Fallback::Text("left"),
+    },
+    Def {
+        key: "workbench.statusBar.visible",
+        category: "Workbench",
+        title: "Status Bar: Visible",
+        description: "Show the status bar at the bottom of the window.",
+        kind: Kind::Bool,
+        default: Fallback::Bool(true),
+    },
+    Def {
+        key: "window.restoreWindows",
+        category: "Window",
+        title: "Restore Windows",
+        description: "Reopen a folder's files and layout as they were left (all), or start empty (none).",
+        kind: Kind::Choice(&["all", "none"]),
+        default: Fallback::Text("all"),
+    },
+    Def {
+        key: "verdigris.ai.provider",
+        category: "Chat",
+        title: "Provider",
+        description: "The chat's model provider: anthropic, or openai for any OpenAI-compatible server.",
+        kind: Kind::Choice(&["anthropic", "openai"]),
+        default: Fallback::Text("anthropic"),
+    },
+    Def {
+        key: "verdigris.ai.model",
+        category: "Chat",
+        title: "Model",
+        description: "The model's id; empty uses the provider's default.",
+        kind: Kind::Text,
+        default: Fallback::Text(""),
+    },
+    Def {
+        key: "verdigris.ai.baseUrl",
+        category: "Chat",
+        title: "Base URL",
+        description: "The API's address, for a local or self-hosted OpenAI-compatible server.",
+        kind: Kind::Text,
+        default: Fallback::Text(""),
+    },
+    Def {
+        key: "verdigris.ai.apiKeyEnv",
+        category: "Chat",
+        title: "API Key Variable",
+        description: "The environment variable holding the API key (keys are never stored in settings).",
+        kind: Kind::Text,
+        default: Fallback::Text(""),
+    },
+    Def {
+        key: "verdigris.ai.effort",
+        category: "Chat",
+        title: "Effort",
+        description: "How much the model thinks before answering (Anthropic).",
+        kind: Kind::Choice(&["low", "medium", "high", "xhigh", "max"]),
+        default: Fallback::Text("high"),
+    },
+];
+
+pub fn def(key: &str) -> Option<&'static Def> {
+    DEFS.iter().find(|d| d.key == key)
+}
+
+/// `value` as this setting takes it: right type, within range, a listed
+/// choice. Anything else is `None`, and the default applies.
+pub fn valid(def: &Def, value: &Value) -> Option<Value> {
+    match def.kind {
+        Kind::Bool => value.as_bool().map(Value::from),
+        Kind::Number { min, max } => value
+            .as_u64()
+            .filter(|n| (min..=max).contains(n))
+            .map(Value::from),
+        Kind::Choice(choices) => value
+            .as_str()
+            .filter(|v| choices.contains(v))
+            .map(Value::from),
+        Kind::Text | Kind::ColorTheme | Kind::IconTheme => value.as_str().map(Value::from),
+    }
+}
+
+/// The value in effect: the user's when valid, else the default.
+pub fn effective(settings: &Settings, def: &Def) -> Value {
+    settings
+        .value(def.key)
+        .and_then(|v| valid(def, v))
+        .unwrap_or_else(|| def.default.value())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AutoSave {
+    Off,
+    AfterDelay,
+    OnFocusChange,
+}
+
+/// The settings the app acts on, read once per change of settings.json.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Prefs {
+    pub tab_size: usize,
+    pub insert_spaces: bool,
+    pub auto_closing: bool,
+    pub auto_save: AutoSave,
+    pub auto_save_delay_ms: u64,
+    pub trim_trailing_whitespace: bool,
+    pub insert_final_newline: bool,
+    pub sidebar_right: bool,
+    pub status_bar: bool,
+    pub restore_windows: bool,
+}
+
+impl std::default::Default for Prefs {
+    fn default() -> Self {
+        Self::read(None)
+    }
+}
+
+impl Prefs {
+    /// From settings.json; `None` (tests, no config dir) gives the defaults.
+    pub fn read(settings: Option<&Settings>) -> Self {
+        let get = |key: &str| match (settings, def(key)) {
+            (Some(s), Some(d)) => effective(s, d),
+            (None, Some(d)) => d.default.value(),
+            (_, None) => Value::Null,
+        };
+        let text = |key: &str| get(key).as_str().unwrap_or_default().to_string();
+        let number = |key: &str| get(key).as_u64().unwrap_or(0);
+        let flag = |key: &str| get(key).as_bool().unwrap_or(false);
+        Self {
+            tab_size: number("editor.tabSize") as usize,
+            insert_spaces: flag("editor.insertSpaces"),
+            auto_closing: text("editor.autoClosingBrackets") != "never",
+            auto_save: match text("files.autoSave").as_str() {
+                "afterDelay" => AutoSave::AfterDelay,
+                "onFocusChange" => AutoSave::OnFocusChange,
+                _ => AutoSave::Off,
+            },
+            auto_save_delay_ms: number("files.autoSaveDelay"),
+            trim_trailing_whitespace: flag("files.trimTrailingWhitespace"),
+            insert_final_newline: flag("files.insertFinalNewline"),
+            sidebar_right: text("workbench.sideBar.location") == "right",
+            status_bar: flag("workbench.statusBar.visible"),
+            restore_windows: text("window.restoreWindows") != "none",
+        }
+    }
+
+    /// What Tab inserts: spaces, or a tab character.
+    pub fn indent_unit(&self) -> String {
+        if self.insert_spaces {
+            " ".repeat(self.tab_size)
+        } else {
+            "\t".into()
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn settings(json: &str) -> Settings {
+        let dir = std::env::temp_dir().join(format!("verdigris-prefs-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(format!("{}.json", json.len()));
+        std::fs::write(&path, json).unwrap();
+        Settings::load(&path)
+    }
+
+    #[test]
+    fn defaults_match_vs_code() {
+        let p = Prefs::default();
+        assert_eq!(
+            (p.tab_size, p.insert_spaces, p.auto_closing),
+            (4, true, true)
+        );
+        assert_eq!(p.auto_save, AutoSave::Off);
+        assert_eq!(p.auto_save_delay_ms, 1000);
+        assert!(!p.trim_trailing_whitespace && !p.insert_final_newline);
+        assert!(!p.sidebar_right && p.status_bar && p.restore_windows);
+        assert_eq!(p.indent_unit(), "    ");
+        // Every default is a valid value of its own kind.
+        for d in DEFS {
+            if !matches!(d.kind, Kind::Text | Kind::ColorTheme | Kind::IconTheme) {
+                assert!(valid(d, &d.default.value()).is_some(), "{}", d.key);
+            }
+            assert!(CATEGORIES.contains(&d.category), "{}", d.key);
+        }
+    }
+
+    #[test]
+    fn user_values_apply_and_invalid_ones_fall_back() {
+        let s = settings(
+            r#"{"editor.tabSize": 2, "editor.insertSpaces": false, "files.autoSave": "afterDelay",
+                "workbench.sideBar.location": "right", "files.autoSaveDelay": 5,
+                "editor.autoClosingBrackets": "sometimes", "unknown.key": 1}"#,
+        );
+        let p = Prefs::read(Some(&s));
+        assert_eq!((p.tab_size, p.indent_unit()), (2, "\t".to_string()));
+        assert_eq!(p.auto_save, AutoSave::AfterDelay);
+        assert!(p.sidebar_right);
+        assert_eq!(p.auto_save_delay_ms, 1000, "below the minimum: the default");
+        assert!(p.auto_closing, "not a listed choice: the default");
+    }
+}

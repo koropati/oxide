@@ -327,7 +327,21 @@ impl Workspace {
         fs: &impl FileSystem,
         overwrite: bool,
     ) -> Result<Option<PathBuf>, FileError> {
-        let Some(tab) = self.active_mut() else {
+        match self.active.and_then(|i| self.tabs.get(i)).map(Tab::id) {
+            Some(id) => self.save_tab(fs, id, overwrite),
+            None => Ok(None),
+        }
+    }
+
+    /// Save tab `id` (auto save does every dirty one), with the same conflict
+    /// check as `save_active`. `Ok(None)`: gone, untitled or a viewer.
+    pub fn save_tab(
+        &mut self,
+        fs: &impl FileSystem,
+        id: u64,
+        overwrite: bool,
+    ) -> Result<Option<PathBuf>, FileError> {
+        let Some(tab) = self.tabs.iter_mut().find(|t| t.id == id) else {
             return Ok(None);
         };
         let Some(path) = tab.path.clone().filter(|_| !tab.viewer) else {
@@ -478,6 +492,24 @@ mod tests {
         fs.0.borrow_mut().remove(Path::new("a.rs"));
         assert!(w.save_active(&fs).is_ok());
         assert_eq!(fs.read(Path::new("a.rs")).unwrap(), b"same");
+    }
+
+    #[test]
+    fn save_tab_saves_a_tab_that_is_not_active() {
+        let fs = fs_with(&[("a.rs", "a"), ("b.rs", "b")]);
+        let mut w = Workspace::default();
+        w.open(&fs, Path::new("a.rs")).unwrap();
+        let a = w.active().unwrap().id();
+        execute(
+            w.active_mut().unwrap().doc_mut(),
+            Command::InsertText("x".into()),
+        )
+        .unwrap();
+        w.open(&fs, Path::new("b.rs")).unwrap();
+        assert_eq!(w.save_tab(&fs, a, false).unwrap(), Some("a.rs".into()));
+        assert_eq!(fs.read(Path::new("a.rs")).unwrap(), b"xa");
+        assert!(!w.tabs()[0].is_dirty());
+        assert_eq!(w.save_tab(&fs, 999, false).unwrap(), None, "no such tab");
     }
 
     #[test]

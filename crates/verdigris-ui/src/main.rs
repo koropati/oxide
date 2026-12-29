@@ -18,9 +18,11 @@ mod explorer;
 mod ext_view;
 mod lines;
 mod palette;
+mod prefs;
 mod preview;
 mod sash;
 mod session;
+mod settings_view;
 mod term_view;
 mod theme;
 
@@ -40,6 +42,7 @@ use iced::{
     Alignment, Background, Border, Element, Length, Settings, Size, Subscription, Task, Theme,
     event, window,
 };
+use serde_json::Value;
 use verdigris_application::FileSystem as _;
 use verdigris_application::VersionControl as _;
 use verdigris_application::{ChatMessage, Role, SyncOp};
@@ -181,6 +184,24 @@ struct FindWidget {
     /// The input with keyboard focus, until a click in the editor. Text inputs
     /// let Tab and the arrows through, which mustn't edit the text behind.
     focus: Option<&'static str>,
+}
+
+/// The menus at the foot of the activity bar, as in VS Code.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Corner {
+    Accounts,
+    Manage,
+}
+
+/// What the Accounts menu shows, read in the background when it opens.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct Accounts {
+    /// Git's `user.name` and `user.email`.
+    git: Option<(String, String)>,
+    /// The GitHub CLI's accounts (the active one marked); `None` without `gh`.
+    github: Option<Vec<(String, bool)>>,
+    /// The Claude Code account's email.
+    claude: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -351,10 +372,17 @@ enum Action {
     GitSync,
     GitDiscardAll,
     RevertFile,
+    OpenSettings,
+    OpenSettingsJson,
 }
 
 /// Commands only in the palette, as VS Code's Git ones are.
-const PALETTE_ONLY: [(&str, Action); 7] = [
+const PALETTE_ONLY: [(&str, Action); 9] = [
+    ("Preferences: Open Settings (UI)", Action::OpenSettings),
+    (
+        "Preferences: Open Settings (JSON)",
+        Action::OpenSettingsJson,
+    ),
     ("Git: Checkout to...", Action::GitCheckout),
     ("Git: Create Branch...", Action::GitCreateBranch),
     ("Git: Pull", Action::GitPull),
@@ -373,6 +401,7 @@ fn menu_items(menu: Menu) -> &'static [(&'static str, &'static str, Action)] {
             ("Save", "S", Action::Save),
             ("Save As...", "Shift+S", Action::SaveAs),
             ("Revert File", "", Action::RevertFile),
+            ("Settings", ",", Action::OpenSettings),
             ("Close Editor", "W", Action::CloseTab),
             ("Color Theme...", "", Action::ColorTheme),
             ("File Icon Theme...", "", Action::FileIconTheme),
@@ -573,6 +602,7 @@ fn shortcut_action(key: &Key, m: Modifiers) -> Option<Action> {
                 ("d", false) => Some(Action::AddNextOccurrence),
                 ("l", true) => Some(Action::SelectAllOccurrences),
                 ("o", true) => Some(Action::GoToSymbol),
+                (",", false) => Some(Action::OpenSettings),
                 _ => None,
             }
         }
@@ -768,6 +798,26 @@ struct App {
     /// Where this folder's session is saved on close: set when a folder (not a
     /// single file) was opened and sessions are on.
     session_file: Option<PathBuf>,
+    /// settings.json as last read, and the settings in effect from it.
+    user_settings: UserSettings,
+    prefs: prefs::Prefs,
+    /// The Settings editor (Ctrl+,), when open over the editor.
+    settings_ui: Option<settings_view::State>,
+    /// The open Accounts or Manage menu, and the accounts it shows (`None`
+    /// while they load).
+    corner: Option<Corner>,
+    accounts: Option<Accounts>,
+    /// Auto save after a delay: when it is due, and whether a timer runs.
+    autosave_due: Option<Instant>,
+    autosave_timer: bool,
+    /// The edit and the tab auto save last saw.
+    autosave_seen: Option<(u64, u64)>,
+    autosave_active: Option<u64>,
+    /// Layout and open files as last persisted; a save is due a second after
+    /// they change, so a crash or a killed window loses little.
+    persist_key: u64,
+    persist_due: Option<Instant>,
+    persist_timer: bool,
     /// Scroll offset and height of the visible text, for virtualization.
     // LIMIT: one scroll position shared by all tabs (reset on switch); keep one per tab.
     top: f32,
@@ -821,6 +871,22 @@ enum Message {
     TerminalDouble(Pane, iced::Point),
     /// Show panel terminal `n`.
     SelectTerminal(usize),
+    /// The Settings editor's own messages.
+    Settings(settings_view::Msg),
+    /// Installed color and icon themes, for the Settings editor's dropdowns.
+    SettingsThemes(Vec<ThemeEntry>, Vec<IconThemeEntry>),
+    /// A delayed auto save, and a delayed state save, may be due.
+    AutoSaveDue,
+    PersistDue,
+    /// The window lost focus (auto save `onFocusChange`).
+    WindowUnfocused,
+    /// Open (or with `None` close) the Accounts or Manage menu.
+    Corner(Option<Corner>),
+    AccountsLoaded(Accounts),
+    /// A command typed into a new terminal (`gh auth login`, which asks).
+    RunInTerminal(&'static str),
+    /// The Settings editor, on one category.
+    OpenSettingsAt(&'static str),
     /// Discard Changes on these paths: the first click asks, the second does it.
     Discard(Vec<PathBuf>),
     /// A pull, push, fetch or sync finished: (what, git's last line or error).
@@ -1067,6 +1133,18 @@ impl App {
             watcher: None,
             watch_wanted: Default::default(),
             session_file: None,
+            user_settings: UserSettings::load(Path::new("")),
+            prefs: prefs::Prefs::default(),
+            settings_ui: None,
+            corner: None,
+            accounts: None,
+            autosave_due: None,
+            autosave_timer: false,
+            autosave_seen: None,
+            autosave_active: None,
+            persist_key: 0,
+            persist_due: None,
+            persist_timer: false,
             logo: image::Handle::from_rgba(64, 64, ICON_RGBA),
             top: 0.0,
             height: 1200.0,
@@ -1080,13 +1158,27 @@ impl App {
             shot_requested: false,
             bench: Vec::new(),
         };
-        let mut restore = Task::none();
-        if file.is_none()
-            && let Some(sessions) = app.config.sessions.clone()
-        {
-            restore = app.restore_session(&sessions);
-            app.session_file = Some(sessions);
+        if let Some(path) = app.config.settings.clone() {
+            app.user_settings = UserSettings::load(&path);
         }
+        app.prefs = prefs::Prefs::read(Some(&app.user_settings));
+        let mut restore = Task::none();
+        if let Some(sessions) = app.config.sessions.clone() {
+            // The last layout of any window, then the folder's own over it.
+            if let Some(layout) = session::load_layout(&sessions, app.layout()) {
+                app.apply_layout(layout);
+            }
+            if file.is_none() {
+                if app.prefs.restore_windows {
+                    restore = app.restore_session(&sessions);
+                }
+                app.session_file = Some(sessions);
+            }
+        }
+        // Settings (side bar location, status bar) win over a saved layout.
+        app.sidebar_right = app.prefs.sidebar_right;
+        app.status_bar = app.prefs.status_bar;
+        app.persist_key = app.persist_key();
         if let Some(file) = file {
             // LIMIT: opens on the UI thread before the first frame; move to a Task with a loading state.
             // Same path as Explorer clicks, so images and binaries open view-only here too.
@@ -1344,7 +1436,9 @@ impl App {
         self.sync_signature();
         // Frames stop once the window is idle, so a pending shot is checked after every update.
         let shot = self.screenshot().unwrap_or_else(Task::none);
-        Task::batch([task, timeline, original, language, shot])
+        let autosave = self.sync_autosave();
+        let persist = self.sync_persist();
+        Task::batch([task, timeline, original, language, shot, autosave, persist])
     }
 
     fn update_inner(&mut self, message: Message) -> Task<Message> {
@@ -1424,6 +1518,7 @@ impl App {
                     && self.branch_input.take().is_none()
                     && !self.close_palette()
                     && self.menu.take().is_none()
+                    && self.corner.take().is_none()
                     && self.find.take().is_none()
                 {
                     self.diff = None;
@@ -1856,6 +1951,90 @@ impl App {
                 }
             },
             Message::GitRefresh => self.refresh_git(),
+            Message::Settings(msg) => self.on_settings(msg),
+            Message::Corner(corner) => {
+                self.menu = None;
+                self.corner = corner;
+                if corner != Some(Corner::Accounts) {
+                    return Task::none();
+                }
+                let (root, home) = (self.root(), self.claude_home());
+                Task::perform(
+                    async move {
+                        Accounts {
+                            git: verdigris_git::identity(&root),
+                            github: verdigris_git::github_accounts(),
+                            claude: home.and_then(|h| verdigris_ai::claude_code::account(&h)),
+                        }
+                    },
+                    Message::AccountsLoaded,
+                )
+            }
+            Message::AccountsLoaded(accounts) => {
+                self.accounts = Some(accounts);
+                Task::none()
+            }
+            Message::RunInTerminal(command) => {
+                self.corner = None;
+                let task = self.perform(Action::NewTerminal);
+                if let Some(term) = &mut self.pane_mut(Pane::Panel).term
+                    && let Err(e) = term.write(format!("{command}\r").as_bytes())
+                {
+                    self.log(e.to_string());
+                }
+                task
+            }
+            Message::OpenSettingsAt(category) => {
+                self.corner = None;
+                let task = self.open_settings();
+                if let Some(state) = &mut self.settings_ui {
+                    state.category = Some(category);
+                }
+                task
+            }
+            Message::SettingsThemes(installed, icons) => {
+                let mut themes = verdigris_extensions::builtin_themes();
+                themes.extend(installed);
+                themes.sort_by_key(|t| theme_group(t.kind));
+                self.themes = themes;
+                self.icon_themes = icons;
+                Task::none()
+            }
+            Message::AutoSaveDue => {
+                self.autosave_timer = false;
+                match self.autosave_due {
+                    Some(due) if due > Instant::now() => {
+                        self.autosave_timer = true;
+                        timer(due - Instant::now(), Message::AutoSaveDue)
+                    }
+                    Some(_) => {
+                        self.autosave_due = None;
+                        self.auto_save(None)
+                    }
+                    None => Task::none(),
+                }
+            }
+            Message::PersistDue => {
+                self.persist_timer = false;
+                match self.persist_due {
+                    Some(due) if due > Instant::now() => {
+                        self.persist_timer = true;
+                        timer(due - Instant::now(), Message::PersistDue)
+                    }
+                    Some(_) => {
+                        self.persist_due = None;
+                        self.save_session();
+                        Task::none()
+                    }
+                    None => Task::none(),
+                }
+            }
+            Message::WindowUnfocused => {
+                if self.prefs.auto_save == prefs::AutoSave::OnFocusChange {
+                    return self.auto_save(None);
+                }
+                Task::none()
+            }
             Message::Discard(paths) => {
                 if self.confirm_discard.as_ref() != Some(&paths) {
                     let what = match paths.as_slice() {
@@ -2131,10 +2310,18 @@ impl App {
                 }
                 match editor::key_command(&key, modifiers, text.as_deref()) {
                     Some(Command::Type(typed)) => {
-                        let task = self.run(Command::Type(typed.clone()));
+                        let cmd = if self.prefs.auto_closing {
+                            Command::Type(typed.clone())
+                        } else {
+                            Command::TypePlain(typed.clone())
+                        };
+                        let task = self.run(cmd);
                         self.after_typing(&typed);
                         task
                     }
+                    // Indentation from the settings (editor.tabSize, insertSpaces).
+                    Some(Command::Tab(_)) => self.run(Command::Tab(self.prefs.indent_unit())),
+                    Some(Command::Outdent(_)) => self.run(Command::Outdent(self.prefs.tab_size)),
                     Some(cmd) => self.run(cmd),
                     None => Task::none(),
                 }
@@ -2272,6 +2459,7 @@ impl App {
             }
             Message::ActivateTab(group, id) => {
                 self.diff = None;
+                self.settings_ui = None;
                 self.focus_group(group);
                 if let Some(i) = self.workspace.index_of(id) {
                     self.workspace.activate(i);
@@ -2387,12 +2575,15 @@ impl App {
 
     fn perform(&mut self, action: Action) -> Task<Message> {
         self.menu = None;
+        self.corner = None;
         match action {
             Action::NewFile => {
                 self.workspace.new_untitled();
                 self.reset_scroll()
             }
             Action::Save => self.save(),
+            Action::OpenSettings => self.open_settings(),
+            Action::OpenSettingsJson => self.open_settings_json(),
             Action::RevertFile => {
                 self.save_conflict = None;
                 self.diff = None;
@@ -2484,6 +2675,8 @@ impl App {
             }
             Action::ToggleSidebarPosition => {
                 self.sidebar_right = !self.sidebar_right;
+                let side = if self.sidebar_right { "right" } else { "left" };
+                self.write_settings(&[("workbench.sideBar.location", Some(Value::from(side)))]);
                 Task::none()
             }
             Action::TogglePanel => {
@@ -2602,6 +2795,8 @@ impl App {
             }
             Action::ToggleStatusBar => {
                 self.status_bar = !self.status_bar;
+                let shown = Value::from(self.status_bar);
+                self.write_settings(&[("workbench.statusBar.visible", Some(shown))]);
                 Task::none()
             }
             Action::CustomizeLayout => self.open_layout_picker(0),
@@ -2786,11 +2981,16 @@ impl App {
         if let Some((config, _)) = &self.config.ai {
             return config.clone();
         }
-        let Some(path) = &self.config.settings else {
+        if self.config.settings.is_none() {
             return verdigris_ai::AiConfig::default();
+        }
+        // settings.json as last read: it is reloaded whenever it changes.
+        let get = |k: &str| {
+            self.user_settings
+                .get(k)
+                .filter(|v| !v.is_empty())
+                .map(str::to_string)
         };
-        let settings = UserSettings::load(path);
-        let get = |k: &str| settings.get(k).map(str::to_string);
         verdigris_ai::AiConfig {
             provider: get("verdigris.ai.provider"),
             model: get("verdigris.ai.model"),
@@ -3713,10 +3913,10 @@ impl App {
         let Some(version) = self.workspace.active().map(|t| t.doc().version()) else {
             return;
         };
+        let (tab_size, spaces) = (self.prefs.tab_size, self.prefs.insert_spaces);
         match self.active_client() {
             Some((client, path, _)) => {
-                // LIMIT: always 4 spaces, like the status bar says; no per-file indentation yet.
-                let request = client.format(&path, 4, true);
+                let request = client.format(&path, tab_size, spaces);
                 self.format_request = Some((request, path, version));
             }
             None => self.log("No language server for this file".into()),
@@ -4121,6 +4321,7 @@ impl App {
 
     fn open(&mut self, path: &Path) -> Task<Message> {
         self.diff = None;
+        self.settings_ui = None;
         // Images and binaries get a view-only tab (VS Code's image and binary editors).
         if preview::kind(path) == Some(preview::Kind::Image) || preview::is_binary_document(path) {
             self.workspace.open_viewer(path);
@@ -4351,9 +4552,18 @@ impl App {
     }
 
     // LIMIT: saves on the UI thread; move to a Task (ADR-0002).
+    /// Save, after the settings' cleanups (as undoable edits, as VS Code does).
     fn save(&mut self) -> Task<Message> {
+        let mut tasks = Vec::new();
+        if self.prefs.trim_trailing_whitespace {
+            tasks.push(self.run(Command::TrimTrailingWhitespace));
+        }
+        if self.prefs.insert_final_newline {
+            tasks.push(self.run(Command::InsertFinalNewline));
+        }
         let saved = self.workspace.save_active(&LocalFs);
-        self.after_save(saved)
+        tasks.push(self.after_save(saved));
+        Task::batch(tasks)
     }
 
     fn after_save(
@@ -4573,12 +4783,7 @@ impl App {
         let Some(saved) = session::load(sessions, &self.root(), self.layout()) else {
             return Task::none();
         };
-        let l = saved.layout;
-        (self.sidebar, self.sidebar_right, self.sidebar_width) =
-            (l.sidebar, l.sidebar_right, l.sidebar_width);
-        (self.panel, self.panel_height) = (l.panel, l.panel_height);
-        (self.secondary, self.secondary_width) = (l.secondary, l.secondary_width);
-        self.status_bar = l.status_bar;
+        self.apply_layout(saved.layout);
         let mut expanded = saved.expanded;
         expanded.sort_by_key(|p| p.components().count()); // parents first
         for dir in expanded.iter().filter(|d| d.is_dir()) {
@@ -4618,7 +4823,321 @@ impl App {
     }
 
     /// Remember this folder's files, cursors and layout for next time.
+    fn apply_layout(&mut self, l: session::Layout) {
+        (self.sidebar, self.sidebar_right, self.sidebar_width) =
+            (l.sidebar, l.sidebar_right, l.sidebar_width);
+        (self.panel, self.panel_height) = (l.panel, l.panel_height);
+        (self.secondary, self.secondary_width) = (l.secondary, l.secondary_width);
+        self.status_bar = l.status_bar;
+    }
+
+    /// Changes whenever the layout, the open files or the Explorer folders do.
+    fn persist_key(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::hash::DefaultHasher::new();
+        let l = self.layout();
+        (
+            l.sidebar,
+            l.sidebar_right,
+            l.panel,
+            l.secondary,
+            l.status_bar,
+        )
+            .hash(&mut h);
+        [l.sidebar_width, l.panel_height, l.secondary_width]
+            .map(f32::to_bits)
+            .hash(&mut h);
+        for tab in self.workspace.tabs() {
+            tab.path().hash(&mut h);
+        }
+        self.workspace.active().map(|t| t.id()).hash(&mut h);
+        let mut dirs: Vec<&Path> = self.explorer.expanded_dirs().collect();
+        dirs.sort();
+        dirs.hash(&mut h);
+        h.finish()
+    }
+
+    /// A save one second after the state stops changing.
+    fn sync_persist(&mut self) -> Task<Message> {
+        if self.config.sessions.is_none() {
+            return Task::none();
+        }
+        let key = self.persist_key();
+        if key == self.persist_key {
+            return Task::none();
+        }
+        self.persist_key = key;
+        self.persist_due = Some(Instant::now() + PERSIST_DELAY);
+        if std::mem::replace(&mut self.persist_timer, true) {
+            return Task::none();
+        }
+        timer(PERSIST_DELAY, Message::PersistDue)
+    }
+
+    /// Auto save: after a delay since the last edit, or when the active editor
+    /// changes (`files.autoSave`).
+    fn sync_autosave(&mut self) -> Task<Message> {
+        let active = self.workspace.active().map(|t| {
+            (
+                t.id(),
+                t.doc().version(),
+                t.is_dirty() && t.path().is_some(),
+            )
+        });
+        match self.prefs.auto_save {
+            prefs::AutoSave::AfterDelay => {
+                let Some((id, version, true)) = active else {
+                    return Task::none();
+                };
+                if self.autosave_seen == Some((id, version)) {
+                    return Task::none();
+                }
+                self.autosave_seen = Some((id, version));
+                let delay = std::time::Duration::from_millis(self.prefs.auto_save_delay_ms);
+                self.autosave_due = Some(Instant::now() + delay);
+                if std::mem::replace(&mut self.autosave_timer, true) {
+                    return Task::none();
+                }
+                timer(delay, Message::AutoSaveDue)
+            }
+            prefs::AutoSave::OnFocusChange => {
+                let id = active.map(|(id, _, _)| id);
+                match std::mem::replace(&mut self.autosave_active, id) {
+                    Some(previous) if Some(previous) != id => self.auto_save(Some(previous)),
+                    _ => Task::none(),
+                }
+            }
+            prefs::AutoSave::Off => Task::none(),
+        }
+    }
+
+    /// Save dirty files (one, or all) without asking, as VS Code's auto save.
+    /// A file changed on disk is not overwritten: its editor shows the conflict.
+    fn auto_save(&mut self, only: Option<u64>) -> Task<Message> {
+        let ids: Vec<u64> = self
+            .workspace
+            .tabs()
+            .iter()
+            .filter(|t| t.is_dirty() && t.path().is_some() && !t.is_viewer())
+            .map(|t| t.id())
+            .filter(|id| only.is_none_or(|only| only == *id))
+            .collect();
+        let mut saved = false;
+        for id in ids {
+            match self.workspace.save_tab(&LocalFs, id, false) {
+                Ok(Some(path)) => {
+                    saved = true;
+                    if let Some((name, _)) = self.lsp_synced.get(&path)
+                        && let Some(client) = self.lsp.get_mut(name)
+                    {
+                        client.did_save(&path);
+                    }
+                }
+                Ok(None) => {}
+                Err(verdigris_application::FileError::Conflict { path }) => {
+                    self.log(format!(
+                        "Not auto saved: {} changed on disk.",
+                        path.display()
+                    ));
+                    self.save_conflict = Some(path);
+                }
+                Err(e) => self.log(e.to_string()),
+            }
+        }
+        if saved {
+            self.refresh_git()
+        } else {
+            Task::none()
+        }
+    }
+
+    /// Settings (Ctrl+,): open the editor, and load the themes it lists.
+    fn open_settings(&mut self) -> Task<Message> {
+        self.diff = None;
+        self.close_palette();
+        self.settings_ui.get_or_insert_with(Default::default);
+        let load = Task::perform(
+            async {
+                let dirs = verdigris_extensions::extension_dirs();
+                (
+                    verdigris_extensions::installed_themes(&dirs),
+                    verdigris_extensions::installed_icon_themes(&dirs),
+                )
+            },
+            |(themes, icons)| Message::SettingsThemes(themes, icons),
+        );
+        Task::batch([load, operation::focus(settings_view::SEARCH_ID)])
+    }
+
+    /// settings.json in an editor tab (created empty first if missing).
+    fn open_settings_json(&mut self) -> Task<Message> {
+        let Some(path) = self.config.settings.clone() else {
+            self.log("There is no settings folder on this system".into());
+            return Task::none();
+        };
+        if !path.exists() {
+            let made = path
+                .parent()
+                .map_or(Ok(()), std::fs::create_dir_all)
+                .and_then(|()| std::fs::write(&path, "{\n}\n"));
+            if let Err(e) = made {
+                self.log(format!("{}: {e}", path.display()));
+                return Task::none();
+            }
+        }
+        self.settings_ui = None;
+        self.open(&path)
+    }
+
+    fn on_settings(&mut self, msg: settings_view::Msg) -> Task<Message> {
+        use settings_view::Msg;
+        let Some(state) = &mut self.settings_ui else {
+            return Task::none();
+        };
+        match msg {
+            Msg::Query(query) => state.query = query,
+            Msg::Category(category) => state.category = category,
+            Msg::Close => self.settings_ui = None,
+            Msg::OpenJson => return self.open_settings_json(),
+            Msg::Input(key, input) => {
+                state.drafts.insert(key, input.clone());
+                if let Some(def) = prefs::def(key)
+                    && let Some(value) = settings_view::parse_input(def, &input)
+                {
+                    // An emptied text box goes back to the default.
+                    let empty = value.as_str().is_some_and(str::is_empty);
+                    self.write_settings(&[(key, (!empty).then_some(value))]);
+                }
+            }
+            Msg::Set(key, value) => return self.set_setting(key, value),
+            Msg::Reset(key) => {
+                state.drafts.remove(key);
+                return self.reset_setting(key);
+            }
+        }
+        Task::none()
+    }
+
+    /// A dropdown or checkbox choice. Themes are applied, then saved as the
+    /// theme pickers save them.
+    fn set_setting(&mut self, key: &'static str, value: Value) -> Task<Message> {
+        let label = value.as_str().unwrap_or_default().to_string();
+        match key {
+            THEME_KEY => {
+                if let Some(entry) = self.themes.iter().find(|t| t.label == label).cloned() {
+                    if let Err(e) = self.apply_theme(entry.clone()) {
+                        self.log(e);
+                    } else if let Some(path) = self.config.settings.clone()
+                        && let Err(e) = save_theme_setting(&path, &entry)
+                    {
+                        self.log(e);
+                    }
+                    self.reload_settings();
+                }
+                Task::none()
+            }
+            ICON_KEY => {
+                let entry = self.icon_themes.iter().find(|t| t.label == label).cloned();
+                self.load_icon_theme(entry, true)
+            }
+            _ => {
+                self.write_settings(&[(key, Some(value))]);
+                Task::none()
+            }
+        }
+    }
+
+    fn reset_setting(&mut self, key: &'static str) -> Task<Message> {
+        match key {
+            THEME_KEY => {
+                self.write_settings(&[
+                    (THEME_KEY, None),
+                    (THEME_PATH_KEY, None),
+                    (THEME_KIND_KEY, None),
+                ]);
+                let entry = saved_theme(&self.user_settings);
+                if let Err(e) = self.apply_theme(entry) {
+                    self.log(e);
+                }
+                Task::none()
+            }
+            ICON_KEY => {
+                self.write_settings(&[(ICON_KEY, None), (ICON_PATH_KEY, None)]);
+                self.load_icon_theme(None, false)
+            }
+            _ => {
+                self.write_settings(&[(key, None)]);
+                Task::none()
+            }
+        }
+    }
+
+    /// Change settings.json (without a settings folder, as in tests, only in
+    /// memory), then apply it.
+    fn write_settings(&mut self, changes: &[(&str, Option<Value>)]) {
+        let Some(path) = self.config.settings.clone() else {
+            for (key, value) in changes {
+                self.user_settings.set_value(key, value.clone());
+            }
+            self.apply_prefs();
+            return;
+        };
+        let mut settings = UserSettings::load(&path);
+        for (key, value) in changes {
+            settings.set_value(key, value.clone());
+        }
+        if let Err(e) = settings.save() {
+            self.log(e.to_string());
+        }
+        self.reload_settings();
+    }
+
+    /// settings.json changed (here or elsewhere): read it, and apply what changed.
+    fn reload_settings(&mut self) {
+        if let Some(path) = &self.config.settings {
+            self.user_settings = UserSettings::load(path);
+        }
+        self.apply_prefs();
+    }
+
+    /// Settings that are also layout follow the file only when they change in
+    /// it, so the menu toggles (which write them) and the file agree.
+    fn apply_prefs(&mut self) {
+        let new = prefs::Prefs::read(Some(&self.user_settings));
+        if new.sidebar_right != self.prefs.sidebar_right {
+            self.sidebar_right = new.sidebar_right;
+        }
+        if new.status_bar != self.prefs.status_bar {
+            self.status_bar = new.status_bar;
+        }
+        self.prefs = new;
+    }
+
+    /// settings.json was changed outside the Settings editor: a theme set
+    /// there applies too, as in VS Code.
+    fn settings_changed_on_disk(&mut self) -> Task<Message> {
+        self.reload_settings();
+        let entry = saved_theme(&self.user_settings);
+        if entry != self.theme
+            && let Err(e) = self.apply_theme(entry)
+        {
+            self.log(e);
+        }
+        let icons = saved_icon_theme(&self.user_settings);
+        let current = self.icon_theme.as_ref().map(|(e, _)| e.id.clone());
+        if icons.as_ref().map(|e| e.id.clone()) != current {
+            return self.load_icon_theme(icons, false);
+        }
+        Task::none()
+    }
+
     fn save_session(&mut self) {
+        // The layout of every window is remembered, folder or single file.
+        if let Some(file) = self.config.sessions.clone()
+            && let Err(e) = session::save_layout(&file, &self.layout())
+        {
+            self.log(format!("couldn't save the layout: {e}"));
+        }
         let Some(file) = self.session_file.clone() else {
             return;
         };
@@ -4684,6 +5203,10 @@ impl App {
             .iter()
             .filter_map(|t| t.path()?.parent());
         dirs.extend(open.map(Path::to_path_buf));
+        // settings.json edited elsewhere applies at once, as in VS Code.
+        if let Some(dir) = self.config.settings.as_deref().and_then(Path::parent) {
+            dirs.insert(dir.to_path_buf());
+        }
         if self.repo.is_some() {
             dirs.insert(self.explorer.root().join(".git"));
         }
@@ -4696,6 +5219,34 @@ impl App {
     /// Files changed on disk: open tabs follow them (unless they have unsaved
     /// changes), and the Explorer, Quick Open's file list and git status refresh.
     fn on_files_changed(&mut self, paths: &[PathBuf]) -> Task<Message> {
+        // The settings folder: settings.json is applied; the rest (sessions.json,
+        // written by us) is ignored, unless it is also inside the workspace.
+        let mut settings = Task::none();
+        let config_dir = self
+            .config
+            .settings
+            .as_deref()
+            .and_then(Path::parent)
+            .map(Path::to_path_buf);
+        if let Some(file) = self.config.settings.clone()
+            && paths.contains(&file)
+        {
+            settings = self.settings_changed_on_disk();
+        }
+        let root = self.explorer.root().to_path_buf();
+        let paths: Vec<PathBuf> = paths
+            .iter()
+            .filter(|p| {
+                config_dir
+                    .as_deref()
+                    .is_none_or(|dir| !p.starts_with(dir) || p.starts_with(&root))
+            })
+            .cloned()
+            .collect();
+        Task::batch([settings, self.on_workspace_files_changed(&paths)])
+    }
+
+    fn on_workspace_files_changed(&mut self, paths: &[PathBuf]) -> Task<Message> {
         let git_dir = self.explorer.root().join(".git");
         // Lock files come and go with every git command, ours included.
         let paths: Vec<PathBuf> = paths
@@ -4965,6 +5516,25 @@ impl App {
             ];
             return stack![base, backdrop, overlay].into();
         }
+        if let Some(corner) = self.corner {
+            let backdrop = mouse_area(Space::new().width(Length::Fill).height(Length::Fill))
+                .on_press(Message::Corner(None));
+            // Beside its icon at the activity bar's foot, which may be on the right.
+            let beside = Space::new().width(ACTIVITY_WIDTH + 4.0);
+            let card = self.corner_menu(corner);
+            let placed = if self.sidebar_right {
+                row![Space::new().width(Length::Fill), card, beside]
+            } else {
+                row![beside, card]
+            };
+            let status = if self.status_bar { 22.0 } else { 0.0 };
+            let overlay = column![
+                Space::new().height(Length::Fill),
+                placed,
+                Space::new().height(status + 6.0)
+            ];
+            return stack![base, backdrop, overlay].into();
+        }
         let Some(menu) = self.menu else {
             return base.into();
         };
@@ -4983,6 +5553,111 @@ impl App {
             row![Space::new().width(x), menu_dropdown(menu)]
         ];
         stack![base, backdrop, dropdown].into()
+    }
+
+    /// VS Code's Accounts and Manage (gear) menus.
+    fn corner_menu(&self, corner: Corner) -> Element<'static, Message> {
+        let act = |label: &str, keys: &str, action: Action| {
+            menu_row(label.into(), shortcut_label(keys), Message::Action(action))
+        };
+        let items = match corner {
+            Corner::Manage => vec![
+                act("Command Palette...", "Shift+P", Action::CommandPalette),
+                act("Settings", ",", Action::OpenSettings),
+                act("Extensions", "Shift+X", Action::ShowExtensions),
+                menu_separator(),
+                act("Themes: Color Theme", "", Action::ColorTheme),
+                act("Themes: File Icon Theme", "", Action::FileIconTheme),
+                menu_separator(),
+                act("Open Settings (JSON)", "", Action::OpenSettingsJson),
+            ],
+            Corner::Accounts => self.accounts_items(),
+        };
+        menu_card(items)
+    }
+
+    fn accounts_items(&self) -> Vec<Element<'static, Message>> {
+        let run = |label: &str, command: &'static str| {
+            menu_row(label.into(), String::new(), Message::RunInTerminal(command))
+        };
+        let Some(accounts) = &self.accounts else {
+            return vec![menu_note("Loading accounts…".into(), true)];
+        };
+        let mut items = vec![menu_note("GITHUB".into(), true)];
+        match &accounts.github {
+            None => items.push(menu_note(
+                "The GitHub CLI (gh) is not installed".into(),
+                true,
+            )),
+            Some(list) if list.is_empty() => {
+                items.push(menu_note("Not signed in".into(), true));
+                items.push(run("Sign in with GitHub...", "gh auth login"));
+            }
+            Some(list) => {
+                for (name, active) in list {
+                    let label = if *active {
+                        format!("{name} (active)")
+                    } else {
+                        name.clone()
+                    };
+                    items.push(menu_note(label, false));
+                }
+                items.push(run("Switch Account...", "gh auth switch"));
+                items.push(run("Sign in Another Account...", "gh auth login"));
+                items.push(run("Sign Out...", "gh auth logout"));
+            }
+        }
+        items.push(menu_separator());
+        items.push(menu_note("GIT".into(), true));
+        items.push(match &accounts.git {
+            Some((name, email)) => menu_note(format!("{name} <{email}>"), false),
+            None => menu_note("No user.name / user.email set".into(), true),
+        });
+        items.push(menu_separator());
+        items.push(menu_note("CLAUDE CODE".into(), true));
+        match &accounts.claude {
+            Some(email) => items.push(menu_note(email.clone(), false)),
+            None => {
+                items.push(menu_note("Not signed in".into(), true));
+                items.push(menu_row(
+                    "Open Claude Code to Sign In".into(),
+                    String::new(),
+                    Message::Action(Action::ShowClaudeCode),
+                ));
+            }
+        }
+        items.push(menu_separator());
+        items.push(menu_note("AI CHAT".into(), true));
+        let ai = self.ai_config();
+        let provider = ai.provider.clone().unwrap_or_else(|| "anthropic".into());
+        let env = ai.api_key_env.clone().unwrap_or_else(|| {
+            if provider == "openai" {
+                "OPENAI_API_KEY"
+            } else {
+                "ANTHROPIC_API_KEY"
+            }
+            .into()
+        });
+        let model = ai
+            .model
+            .clone()
+            .map_or(String::new(), |m| format!(" · {m}"));
+        items.push(menu_note(format!("{provider}{model}"), false));
+        let has_key = std::env::var_os(&env).is_some_and(|v| !v.is_empty());
+        items.push(menu_note(
+            if has_key {
+                format!("API key from ${env}")
+            } else {
+                format!("No API key: set ${env}")
+            },
+            true,
+        ));
+        items.push(menu_row(
+            "Chat Settings...".into(),
+            String::new(),
+            Message::OpenSettingsAt("Chat"),
+        ));
+        items
     }
 
     /// Menus left, command center in the middle, layout toggles right.
@@ -5270,11 +5945,34 @@ impl App {
                 .padding([6, 6]);
             stack![item(glyph::SOURCE_CONTROL, View::SourceControl), corner].into()
         };
+        let corner = |glyph: char, corner: Corner, tip: &str| {
+            let open = self.corner == Some(corner);
+            let toggle = if open { None } else { Some(corner) };
+            tip_button(
+                button(
+                    container(icon(glyph, 24).color(if open {
+                        theme::colors().activity_fg
+                    } else {
+                        theme::colors().activity_inactive_fg
+                    }))
+                    .center_x(ACTIVITY_WIDTH)
+                    .center_y(48),
+                )
+                .padding(0)
+                .on_press(Message::Corner(toggle))
+                .style(|_, _| button::Style::default())
+                .into(),
+                tip.to_string(),
+            )
+        };
         container(column![
             item(glyph::FILES, View::Explorer),
             item(glyph::SEARCH, View::Search),
             scm,
             item(glyph::EXTENSIONS, View::Extensions),
+            Space::new().height(Length::Fill),
+            corner(glyph::ACCOUNT, Corner::Accounts, "Accounts"),
+            corner(glyph::SETTINGS_GEAR, Corner::Manage, "Manage"),
         ])
         .width(ACTIVITY_WIDTH)
         .height(Length::Fill)
@@ -5916,6 +6614,16 @@ impl App {
 
     fn editor_area(&self, group: usize) -> Element<'_, Message> {
         let focused = group == self.focused;
+        if focused && let Some(state) = &self.settings_ui {
+            let themes: Vec<String> = self.themes.iter().map(|t| t.label.clone()).collect();
+            let icons: Vec<(String, String)> = self
+                .icon_themes
+                .iter()
+                .map(|t| (t.id.clone(), t.label.clone()))
+                .collect();
+            return settings_view::view(state, &self.user_settings, &themes, &icons)
+                .map(Message::Settings);
+        }
         if focused && let Some(diff) = &self.diff {
             return diff_view(diff, self.diff_inline);
         }
@@ -6495,7 +7203,11 @@ impl App {
             };
             right = right
                 .push(item(position))
-                .push(item("Spaces: 4".into()))
+                .push(item(if self.prefs.insert_spaces {
+                    format!("Spaces: {}", self.prefs.tab_size)
+                } else {
+                    format!("Tab Size: {}", self.prefs.tab_size)
+                }))
                 .push(item("UTF-8".into()))
                 .push(item(eol.into()))
                 .push(item(language(tab.path()).into()));
@@ -6537,9 +7249,14 @@ impl App {
         let wants_frames = (self.config.measure && !self.first_frame_seen)
             || (self.config.screenshot.is_some() && !self.shot_requested)
             || (self.config.bench_frames > 0);
+        let unfocused = event::listen_with(|event, _status, _window| match event {
+            iced::Event::Window(window::Event::Unfocused) => Some(Message::WindowUnfocused),
+            _ => None,
+        });
         let mut subs = vec![
             keys,
             escape,
+            unfocused,
             window::close_requests().map(Message::CloseRequested),
         ];
         if CUSTOM_TITLE_BAR {
@@ -6734,6 +7451,65 @@ fn input_style(_: &Theme, status: text_input::Status) -> text_input::Style {
         value: theme::colors().input_fg,
         selection: theme::colors().selection,
     }
+}
+
+/// A menu row: label, shortcut hint, and what it does.
+fn menu_row(label: String, keys: String, message: Message) -> Element<'static, Message> {
+    button(row![
+        text(label).size(13).width(Length::Fill),
+        text(keys).size(12).color(theme::colors().description_fg)
+    ])
+    .width(300)
+    .padding([5, 14])
+    .on_press(message)
+    .style(|_, status| button::Style {
+        background: matches!(status, button::Status::Hovered | button::Status::Pressed)
+            .then(|| Background::Color(theme::colors().menu_selection_bg)),
+        text_color: theme::colors().menu_fg,
+        border: Border {
+            radius: 4.0.into(),
+            ..Border::default()
+        },
+        ..Default::default()
+    })
+    .into()
+}
+
+/// A line of the Accounts menu that isn't a command.
+fn menu_note(label: String, dim: bool) -> Element<'static, Message> {
+    container(text(label).size(12).color(if dim {
+        theme::colors().description_fg
+    } else {
+        theme::colors().menu_fg
+    }))
+    .width(300)
+    .padding([3, 14])
+    .into()
+}
+
+fn menu_separator() -> Element<'static, Message> {
+    container(
+        container(Space::new().width(Length::Fill).height(1))
+            .style(|_| theme::filled(theme::colors().widget_border)),
+    )
+    .width(300)
+    .padding([4, 8])
+    .into()
+}
+
+fn menu_card(items: Vec<Element<'static, Message>>) -> Element<'static, Message> {
+    container(column(items))
+        .padding(4)
+        .style(|_| container::Style {
+            background: Some(Background::Color(theme::colors().menu_bg)),
+            border: Border {
+                color: theme::colors().widget_border,
+                width: 1.0,
+                radius: 6.0.into(),
+            },
+            ..Default::default()
+        })
+        .into()
 }
 
 fn menu_dropdown(menu: Menu) -> Element<'static, Message> {
@@ -7415,7 +8191,7 @@ fn diff_view(diff: &DiffView, inline: bool) -> Element<'_, Message> {
 }
 
 /// `content` with VS Code's hover hint under it.
-fn tip_button(content: Element<'static, Message>, tip: String) -> Element<'static, Message> {
+fn tip_button<M: 'static>(content: Element<'static, M>, tip: String) -> Element<'static, M> {
     iced::widget::tooltip(
         content,
         container(text(tip).size(12).color(theme::colors().widget_fg))
@@ -7436,7 +8212,7 @@ fn tip_button(content: Element<'static, Message>, tip: String) -> Element<'stati
     .into()
 }
 
-fn icon_button(glyph: char, on: bool, message: Message) -> Element<'static, Message> {
+fn icon_button<M: Clone + 'static>(glyph: char, on: bool, message: M) -> Element<'static, M> {
     button(icon(glyph, 16).color(if on {
         theme::colors().fg
     } else {
@@ -7488,6 +8264,17 @@ fn top_bordered(background: iced::Color) -> container::Style {
 /// iced 0.14 applies widget operations (like scrolling) without requesting a
 /// redraw, so the new position would only show on the next event. A message
 /// afterwards forces the redraw.
+/// Before the layout and open files are saved after they change.
+const PERSIST_DELAY: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// `message` after `delay`, on a thread of the task pool (one per timer:
+/// callers keep at most one of each running).
+fn timer(delay: std::time::Duration, message: Message) -> Task<Message> {
+    Task::perform(async move { std::thread::sleep(delay) }, move |()| {
+        message.clone()
+    })
+}
+
 fn redraw_after(scroll: Task<Message>) -> Task<Message> {
     scroll.chain(Task::done(Message::Redraw))
 }
@@ -8696,6 +9483,192 @@ mod tests {
         assert!(app.save_conflict.is_none());
         assert!(!app.workspace.active().unwrap().is_dirty());
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// An app on `dir` with its own settings.json and sessions.json there.
+    fn app_with_settings(dir: &Path, path: Option<PathBuf>) -> App {
+        App::boot(
+            Config {
+                path: path.or_else(|| Some(dir.to_path_buf())),
+                settings: Some(dir.join("config/settings.json")),
+                sessions: Some(dir.join("config/sessions.json")),
+                ..Config::default()
+            },
+            Instant::now(),
+        )
+        .0
+    }
+
+    #[test]
+    fn the_settings_editor_writes_settings_that_apply() {
+        let dir =
+            std::env::temp_dir().join(format!("verdigris-ui-settings-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.rs"), "x").unwrap();
+        let mut app = app_with_settings(&dir, None);
+        press(
+            &mut app,
+            Key::Character(",".into()),
+            Modifiers::COMMAND,
+            None,
+        );
+        assert!(app.settings_ui.is_some(), "Ctrl+, opens Settings");
+        let _ = app.view();
+        use settings_view::Msg;
+        let _ = app.update(Message::Settings(Msg::Query("tab".into())));
+        let _ = app.view();
+
+        // A number: applied when valid, kept as typed when not.
+        let _ = app.update(Message::Settings(Msg::Input("editor.tabSize", "2".into())));
+        assert_eq!(app.prefs.tab_size, 2);
+        let _ = app.update(Message::Settings(Msg::Input("editor.tabSize", "99".into())));
+        assert_eq!(app.prefs.tab_size, 2, "out of range: not applied");
+        let _ = app.view();
+        let saved = std::fs::read_to_string(dir.join("config/settings.json")).unwrap();
+        assert!(saved.contains("\"editor.tabSize\": 2"), "{saved}");
+
+        // Tab and the status bar follow; tabs instead of spaces too.
+        let _ = app.update(Message::OpenFile(dir.join("a.rs")));
+        assert!(app.settings_ui.is_none(), "opening a file shows it");
+        press(&mut app, Key::Named(Named::Home), Modifiers::empty(), None);
+        press(&mut app, Key::Named(Named::Tab), Modifiers::empty(), None);
+        assert_eq!(text_of(&app), "  x");
+        let _ = app.update(Message::Action(Action::OpenSettings));
+        let _ = app.update(Message::Settings(Msg::Set(
+            "editor.insertSpaces",
+            Value::from(false),
+        )));
+        let _ = app.update(Message::Settings(Msg::Set(
+            "editor.autoClosingBrackets",
+            Value::from("never"),
+        )));
+        let _ = app.update(Message::Settings(Msg::Close));
+        press(&mut app, Key::Named(Named::Home), Modifiers::empty(), None);
+        press(&mut app, Key::Named(Named::Tab), Modifiers::empty(), None);
+        assert_eq!(text_of(&app), "\t  x");
+        press(
+            &mut app,
+            Key::Character("(".into()),
+            Modifiers::empty(),
+            Some("("),
+        );
+        assert_eq!(text_of(&app), "\t(  x", "no closing bracket");
+
+        // Reset goes back to the default and out of the file.
+        let _ = app.update(Message::Action(Action::OpenSettings));
+        let _ = app.update(Message::Settings(Msg::Reset("editor.insertSpaces")));
+        assert!(app.prefs.insert_spaces);
+        let saved = std::fs::read_to_string(dir.join("config/settings.json")).unwrap();
+        assert!(!saved.contains("insertSpaces"), "{saved}");
+
+        // The side bar toggle is a setting too, and survives a restart.
+        let _ = app.update(Message::Action(Action::ToggleSidebarPosition));
+        assert!(app.sidebar_right);
+        let app = app_with_settings(&dir, None);
+        assert!(app.sidebar_right && app.prefs.sidebar_right);
+
+        // settings.json edited elsewhere applies at once.
+        let mut app = app;
+        std::fs::write(dir.join("config/settings.json"), r#"{"editor.tabSize": 3}"#).unwrap();
+        let _ = app.update(Message::FilesChanged(vec![
+            dir.join("config/settings.json"),
+        ]));
+        assert_eq!(app.prefs.tab_size, 3);
+        assert!(!app.sidebar_right, "the file no longer says right");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn saving_trims_and_auto_save_saves_after_the_delay() {
+        let (dir, mut app, _) = split_app("autosave", &[("b.rs", "b"), ("a.rs", "a")]);
+        app.user_settings
+            .set_value("files.trimTrailingWhitespace", Some(Value::from(true)));
+        app.user_settings
+            .set_value("files.insertFinalNewline", Some(Value::from(true)));
+        app.apply_prefs();
+        let _ = app.update(Message::Paste(Some("x  \n".into())));
+        let _ = app.update(Message::Action(Action::Save));
+        assert_eq!(std::fs::read_to_string(dir.join("a.rs")).unwrap(), "x\na\n");
+
+        // After a delay: the edit schedules one save, done when it is due.
+        app.user_settings
+            .set_value("files.autoSave", Some(Value::from("afterDelay")));
+        app.apply_prefs();
+        let _ = app.update(Message::Paste(Some("y".into())));
+        assert!(app.autosave_due.is_some() && app.autosave_timer);
+        let _ = app.update(Message::Paste(Some("z".into())));
+        app.autosave_due = Some(Instant::now());
+        let _ = app.update(Message::AutoSaveDue);
+        assert!(!app.workspace.active().unwrap().is_dirty());
+        assert!(
+            std::fs::read_to_string(dir.join("a.rs"))
+                .unwrap()
+                .contains("yz")
+        );
+
+        // On focus change: leaving a tab saves it.
+        app.user_settings
+            .set_value("files.autoSave", Some(Value::from("onFocusChange")));
+        app.apply_prefs();
+        let _ = app.update(Message::Redraw);
+        let _ = app.update(Message::Paste(Some("w".into())));
+        let ids: Vec<u64> = app.workspace.tabs().iter().map(|t| t.id()).collect();
+        let _ = app.update(Message::ActivateTab(0, ids[0]));
+        assert!(
+            std::fs::read_to_string(dir.join("a.rs"))
+                .unwrap()
+                .contains("yzw")
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn the_layout_is_kept_for_any_window_and_saved_soon() {
+        let dir = std::env::temp_dir().join(format!("verdigris-ui-global-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("other")).unwrap();
+        std::fs::write(dir.join("other/one.rs"), "1").unwrap();
+        let mut app = app_with_settings(&dir, None);
+        assert!(!app.panel);
+        let _ = app.update(Message::Action(Action::TogglePanel));
+        let _ = app.update(Message::Resize(Part::Sidebar, 333.0));
+        assert!(app.persist_timer, "a change schedules a save");
+        app.persist_due = Some(Instant::now());
+        let _ = app.update(Message::PersistDue);
+        assert!(
+            dir.join("config/sessions.json").is_file(),
+            "saved without closing"
+        );
+        // A single file elsewhere opens with that layout.
+        let single = app_with_settings(&dir, Some(dir.join("other/one.rs")));
+        assert!(single.panel);
+        assert_eq!(single.sidebar_width, 333.0);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn accounts_and_manage_menus() {
+        let mut app = app();
+        let _ = app.update(Message::Corner(Some(Corner::Manage)));
+        assert_eq!(app.corner, Some(Corner::Manage));
+        let _ = app.view();
+        let _ = app.update(Message::Action(Action::OpenSettings));
+        assert!(app.corner.is_none() && app.settings_ui.is_some());
+        let _ = app.update(Message::Corner(Some(Corner::Accounts)));
+        let _ = app.view(); // loading
+        let _ = app.update(Message::AccountsLoaded(Accounts {
+            git: Some(("Ann".into(), "ann@example.com".into())),
+            github: Some(vec![("ann".into(), true), ("work".into(), false)]),
+            claude: None,
+        }));
+        let _ = app.view();
+        let _ = app.update(Message::Escape);
+        assert!(app.corner.is_none());
+        let _ = app.update(Message::OpenSettingsAt("Chat"));
+        assert_eq!(app.settings_ui.as_ref().unwrap().category, Some("Chat"));
+        let _ = app.update(Message::RunInTerminal("echo hi"));
+        assert!(app.panel && app.pane_term(Pane::Panel).is_some());
     }
 
     #[test]

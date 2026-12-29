@@ -352,6 +352,50 @@ impl VersionControl for GitCli {
     }
 }
 
+/// The name and email git commits as (`user.name`, `user.email`), if set.
+pub fn identity(dir: &Path) -> Option<(String, String)> {
+    let get = |key: &str| {
+        let mut cmd = git(dir);
+        cmd.args(["config", "--get", key]);
+        let out = run(cmd).ok()?;
+        let value = String::from_utf8_lossy(&out).trim().to_string();
+        (!value.is_empty()).then_some(value)
+    };
+    Some((get("user.name")?, get("user.email")?))
+}
+
+/// The GitHub CLI's signed-in accounts on github.com, with the active one
+/// marked; `None` when `gh` isn't installed.
+pub fn github_accounts() -> Option<Vec<(String, bool)>> {
+    let mut cmd = Command::new("gh");
+    cmd.args(["auth", "status", "--hostname", "github.com"])
+        .env("GH_PROMPT_DISABLED", "1")
+        .stdin(Stdio::null());
+    let out = cmd.output().ok()?;
+    // gh writes the status to stderr in older versions, stdout in newer ones.
+    let text = [&out.stdout[..], &out.stderr[..]]
+        .map(String::from_utf8_lossy)
+        .join("\n");
+    Some(parse_gh_status(&text))
+}
+
+/// Accounts from `gh auth status`: "Logged in to github.com account NAME",
+/// then "Active account: true|false".
+pub fn parse_gh_status(text: &str) -> Vec<(String, bool)> {
+    let mut accounts: Vec<(String, bool)> = Vec::new();
+    for line in text.lines().map(str::trim) {
+        if let Some(rest) = line.split("Logged in to github.com account ").nth(1) {
+            let name = rest.split_whitespace().next().unwrap_or_default();
+            accounts.push((name.to_string(), false));
+        } else if let Some(active) = line.strip_prefix("- Active account: ")
+            && let Some(last) = accounts.last_mut()
+        {
+            last.1 = active.trim() == "true";
+        }
+    }
+    accounts
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -416,6 +460,16 @@ u UU N... 100644 100644 100644 100644 a b c both.txt\0\
     }
 
     /// End to end against the real `git`; skipped when git isn't installed.
+    #[test]
+    fn parses_gh_auth_status() {
+        let text = "github.com\n  ✓ Logged in to github.com account koropati (keyring)\n  - Active account: true\n  - Token: gho_***\n\n  ✓ Logged in to github.com account other (keyring)\n  - Active account: false\n";
+        assert_eq!(
+            parse_gh_status(text),
+            [("koropati".to_string(), true), ("other".to_string(), false)]
+        );
+        assert!(parse_gh_status("You are not logged into any GitHub hosts.").is_empty());
+    }
+
     #[test]
     fn parses_branches_and_tracking() {
         let out = "refs/heads/main\u{1f}*\nrefs/remotes/origin/HEAD\u{1f} \nrefs/remotes/origin/main\u{1f} \nrefs/heads/feat/x\u{1f} \n";

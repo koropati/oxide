@@ -115,6 +115,12 @@ pub enum Command {
     AddNextOccurrence,
     /// Ctrl+Shift+L.
     SelectAllOccurrences,
+    /// Typing without bracket pairs (`editor.autoClosingBrackets: never`).
+    TypePlain(String),
+    /// `files.trimTrailingWhitespace` on save.
+    TrimTrailingWhitespace,
+    /// `files.insertFinalNewline` on save.
+    InsertFinalNewline,
     /// The find widget's Replace All: replace these char ranges as one step.
     ReplaceAll {
         ranges: Vec<Range<usize>>,
@@ -188,6 +194,9 @@ pub fn execute(doc: &mut Document, cmd: Command) -> Result<()> {
         ),
         Command::AddNextOccurrence => editing::add_next_occurrence(doc),
         Command::SelectAllOccurrences => editing::select_all_occurrences(doc),
+        Command::TypePlain(text) => insert(doc, &text, Some(UndoGroup::Typing)),
+        Command::TrimTrailingWhitespace => editing::trim_trailing_whitespace(doc),
+        Command::InsertFinalNewline => editing::insert_final_newline(doc),
         Command::ReplaceAll { ranges, text } => search::replace_matches(doc, &ranges, &text),
     }
 }
