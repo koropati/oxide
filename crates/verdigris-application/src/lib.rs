@@ -19,9 +19,9 @@ pub use assistant::{
 };
 pub use files::{DirEntry, FileError, FileSystem, list_dir, open, save, workspace_files};
 pub use language::{
-    CompletionItem, CompletionKind, Completions, Diagnostic, LanguageClient, LanguageEvent,
-    Location, Severity, SignatureHelp, TextEdit, apply_text_edits, problem_counts, problems,
-    rank_completions, triggers_completion, word_before_cursor,
+    CompletionItem, CompletionKind, Completions, Diagnostic, DocumentSymbol, LanguageClient,
+    LanguageEvent, Location, Severity, SignatureHelp, TextEdit, apply_text_edits, problem_counts,
+    problems, rank_completions, triggers_completion, word_before_cursor,
 };
 pub use line_diff::{
     DiffLine, DiffLineKind, LineChange, LineChangeKind, line_changes, quick_diff, unified_diff,

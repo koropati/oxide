@@ -1,12 +1,12 @@
 //! Quick Open (Ctrl+P) and the Command Palette (Ctrl+Shift+P) share one overlay,
-//! as in VS Code: a leading `>` turns Quick Open into the command list, and a
-//! leading `:` into Go to Line (Ctrl+G).
+//! as in VS Code: a leading `>` turns Quick Open into the command list, a
+//! leading `:` into Go to Line (Ctrl+G), and `@` into Go to Symbol (Ctrl+Shift+O).
 
 use std::path::{Path, PathBuf};
 
 use iced::widget::{button, column, container, row, scrollable, text, text_input};
 use iced::{Background, Border, Element, Length};
-use verdigris_application::fuzzy_match;
+use verdigris_application::{DocumentSymbol, fuzzy_match};
 
 use crate::theme;
 
@@ -38,6 +38,8 @@ pub struct Palette {
     pub files: Option<Vec<PathBuf>>,
     /// A quick pick instead of files and commands: (placeholder, [(label, detail)]).
     pub choices: Option<(&'static str, Vec<(String, String)>)>,
+    /// The active file's outline for `@`; `None` while the server is asked.
+    pub symbols: Option<Vec<DocumentSymbol>>,
 }
 
 impl Palette {
@@ -47,6 +49,7 @@ impl Palette {
             selected: 0,
             files,
             choices: None,
+            symbols: None,
         }
     }
 
@@ -61,6 +64,7 @@ impl Palette {
             selected,
             files: None,
             choices: Some((placeholder, choices)),
+            symbols: None,
         }
     }
 
@@ -70,6 +74,10 @@ impl Palette {
 
     pub fn is_go_to_line(&self) -> bool {
         self.choices.is_none() && self.query.starts_with(':')
+    }
+
+    pub fn is_symbols(&self) -> bool {
+        self.choices.is_none() && self.query.starts_with('@')
     }
 
     /// Matching entries, best first. `commands` are (label, keybinding, action).
@@ -88,6 +96,28 @@ impl Palette {
                         },
                     ));
                 }
+            }
+        } else if let Some(query) = self.query.strip_prefix('@') {
+            let query = query.trim();
+            for s in self.symbols.iter().flatten() {
+                // Unfiltered, the outline shows its nesting; filtered, the best first.
+                let (score, matched, label) = if query.is_empty() {
+                    (0, Vec::new(), format!("{}{}", "  ".repeat(s.depth), s.name))
+                } else {
+                    let Some((score, matched)) = fuzzy_match(query, &s.name) else {
+                        continue;
+                    };
+                    (score, matched, s.name.clone())
+                };
+                scored.push((
+                    score,
+                    Item {
+                        label,
+                        detail: s.detail.clone().unwrap_or_default(),
+                        matched,
+                        target: Target::Line(s.pos.line + 1, s.pos.col + 1),
+                    },
+                ));
             }
         } else if let Some(query) = self.query.strip_prefix(':') {
             // "12" or "12:5" (VS Code also takes "12,5").
@@ -190,6 +220,8 @@ impl Palette {
             "Type a command"
         } else if self.is_go_to_line() {
             "Type a line number, then a colon and a character number"
+        } else if self.is_symbols() {
+            "Go to symbol in editor"
         } else {
             "Search files by name (type > for commands)"
         };
@@ -215,6 +247,10 @@ impl Palette {
         if items.is_empty() {
             let note = if self.is_go_to_line() {
                 "Type a line number to go to"
+            } else if self.is_symbols() && self.symbols.is_none() {
+                "Loading symbols…"
+            } else if self.is_symbols() {
+                "No symbols"
             } else if self.files.is_none() && !self.is_commands() && self.choices.is_none() {
                 "Loading files…"
             } else {
@@ -335,6 +371,43 @@ mod tests {
                 .len()
                 == 2
         );
+    }
+
+    #[test]
+    fn leading_at_lists_the_outline() {
+        use verdigris_application::{CompletionKind, LineCol};
+        let sym = |name: &str, depth, line| DocumentSymbol {
+            name: name.into(),
+            detail: None,
+            kind: CompletionKind::Function,
+            pos: LineCol { line, col: 4 },
+            depth,
+        };
+        let mut p = Palette::new("@", None);
+        assert!(
+            p.items::<u8>(Path::new("/"), &[]).is_empty(),
+            "still loading"
+        );
+        p.symbols = Some(vec![
+            sym("Config", 0, 0),
+            sym("parse", 1, 3),
+            sym("main", 0, 9),
+        ]);
+        let labels = |p: &Palette| -> Vec<String> {
+            p.items::<u8>(Path::new("/"), &[])
+                .into_iter()
+                .map(|i| i.label)
+                .collect()
+        };
+        assert_eq!(
+            labels(&p),
+            ["Config", "  parse", "main"],
+            "in order, nested"
+        );
+        p.query = "@pa".into();
+        let items = p.items::<u8>(Path::new("/"), &[]);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].target, Target::Line(4, 5));
     }
 
     #[test]

@@ -87,6 +87,19 @@ pub struct SignatureHelp {
     pub documentation: Option<String>,
 }
 
+/// One entry of a document's outline (Go to Symbol), in document order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DocumentSymbol {
+    pub name: String,
+    /// E.g. a function's signature.
+    pub detail: Option<String>,
+    pub kind: CompletionKind,
+    /// Where its name is.
+    pub pos: LineCol,
+    /// Nesting: 0 for top-level items, 1 for their members...
+    pub depth: usize,
+}
+
 /// What a language server reports back.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LanguageEvent {
@@ -94,6 +107,9 @@ pub enum LanguageEvent {
     Diagnostics(PathBuf, Vec<Diagnostic>),
     /// Answer to `definition` request `id`; empty when nothing was found.
     Definition(u64, Vec<Location>),
+    /// Answer to `references`, sorted by file and position.
+    References(u64, Vec<Location>),
+    Symbols(u64, Vec<DocumentSymbol>),
     Completion(u64, Completions),
     /// Markdown (or plain text); `None` when there is nothing to show.
     Hover(u64, Option<String>),
@@ -116,6 +132,9 @@ pub trait LanguageClient {
     fn did_save(&mut self, path: &Path);
     fn did_close(&mut self, path: &Path);
     fn definition(&mut self, path: &Path, pos: LineCol) -> u64;
+    /// Every use of the symbol at `pos`, its declaration included.
+    fn references(&mut self, path: &Path, pos: LineCol) -> u64;
+    fn document_symbols(&mut self, path: &Path) -> u64;
     fn completion(&mut self, path: &Path, pos: LineCol) -> u64;
     fn hover(&mut self, path: &Path, pos: LineCol) -> u64;
     fn signature_help(&mut self, path: &Path, pos: LineCol) -> u64;
