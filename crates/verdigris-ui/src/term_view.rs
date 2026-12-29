@@ -12,6 +12,19 @@ use verdigris_terminal::{Color as TermColor, Mods, Run, Terminal};
 use crate::editor::{FONT_SIZE, LINE_HEIGHT};
 use crate::theme::{self, Colors};
 
+/// The cell boundary nearest `p` (in the terminal area's coordinates), within
+/// a `rows` x `cols` grid: rows from the line height, columns rounded to the
+/// nearest edge, so a press between two characters selects from there.
+pub fn cell_at(p: iced::Point, char_width: f32, (rows, cols): (u16, u16)) -> (u16, u16) {
+    let row = (p.y / LINE_HEIGHT)
+        .floor()
+        .clamp(0.0, f32::from(rows.saturating_sub(1)));
+    let col = (p.x / char_width.max(1.0))
+        .round()
+        .clamp(0.0, f32::from(cols));
+    (row as u16, col as u16)
+}
+
 /// Rows that fit `height` and columns that fit `width` for a cell `char_width` wide.
 pub fn grid(width: f32, height: f32, char_width: f32) -> (u16, u16) {
     let rows = (height / LINE_HEIGHT).floor().clamp(1.0, 500.0) as u16;
@@ -65,6 +78,9 @@ fn styled<'a>(run: &Run, c: &Colors) -> Span<'a, (), Font> {
         let old_fg = fg;
         fg = bg.unwrap_or(c.terminal_bg);
         bg = Some(old_fg);
+    }
+    if s.selected {
+        bg = Some(c.terminal_selection);
     }
     if s.cursor {
         fg = c.terminal_bg;
@@ -141,6 +157,23 @@ pub fn key(key: &Key, m: Modifiers, text: Option<&str>) -> Option<(verdigris_ter
 mod tests {
     use super::*;
     use verdigris_terminal::{Key as T, Style};
+
+    #[test]
+    fn points_become_cell_boundaries() {
+        let p = |x, y| iced::Point::new(x, y);
+        assert_eq!(cell_at(p(0.0, 0.0), 8.0, (10, 40)), (0, 0));
+        assert_eq!(
+            cell_at(p(13.0, LINE_HEIGHT * 2.5), 8.0, (10, 40)),
+            (2, 2),
+            "nearest edge"
+        );
+        assert_eq!(cell_at(p(-5.0, 9999.0), 8.0, (10, 40)), (9, 0), "clamped");
+        assert_eq!(
+            cell_at(p(9999.0, 0.0), 8.0, (10, 40)),
+            (0, 40),
+            "after the last column"
+        );
+    }
 
     #[test]
     fn panel_sizes_become_rows_and_columns() {
@@ -222,5 +255,16 @@ mod tests {
         );
         assert_eq!(cursor.color, Some(c.terminal_bg));
         assert!(cursor.highlight.is_some());
+        let selected = styled(
+            &run(Style {
+                selected: true,
+                ..Style::default()
+            }),
+            &c,
+        );
+        assert_eq!(
+            selected.highlight.map(|h| h.background),
+            Some(iced::Background::Color(c.terminal_selection))
+        );
     }
 }
