@@ -136,6 +136,8 @@ colors! {
     menu_selection_bg: ["menu.selectionBackground"] or same(list_hover);
     find_match: ["editor.findMatchHighlightBackground"]
         or same(Color::from_rgba8(0xea, 0x5c, 0x00, 0x55 as f32 / 255.0));
+    /// The find widget's current match.
+    find_current: ["editor.findMatchBackground"] or dl(0x515c6a, 0xa8ac94);
     error: ["editorError.foreground"] or dl(0xf14c4c, 0xe51400);
     warning: ["editorWarning.foreground"] or dl(0xcca700, 0xbf8803);
     info: ["editorInfo.foreground"] or dl(0x59a4f9, 0x0063d3);
@@ -320,6 +322,10 @@ pub mod glyph {
     pub const LIST: char = '\u{eb17}';
     pub const CIRCLE: char = '\u{ea71}';
     pub const ARROW_UP: char = '\u{eaa1}';
+    pub const ARROW_DOWN: char = '\u{ea9a}';
+    pub const CASE_SENSITIVE: char = '\u{eab1}';
+    pub const WHOLE_WORD: char = '\u{eb7e}';
+    pub const REPLACE: char = '\u{eb3d}';
     pub const CLAUDE: char = '\u{ec82}';
     pub const SIDEBAR_LEFT_OFF: char = '\u{ec02}';
     pub const SIDEBAR_RIGHT: char = '\u{ebf4}';

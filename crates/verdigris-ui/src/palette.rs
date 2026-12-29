@@ -1,5 +1,6 @@
 //! Quick Open (Ctrl+P) and the Command Palette (Ctrl+Shift+P) share one overlay,
-//! as in VS Code: a leading `>` turns Quick Open into the command list.
+//! as in VS Code: a leading `>` turns Quick Open into the command list, and a
+//! leading `:` into Go to Line (Ctrl+G).
 
 use std::path::{Path, PathBuf};
 
@@ -18,6 +19,8 @@ pub enum Target<A> {
     File(PathBuf),
     /// Index into the choices of a quick pick.
     Choice(usize),
+    /// Go to Line: 1-based line and column.
+    Line(usize, usize),
 }
 
 pub struct Item<A> {
@@ -65,6 +68,10 @@ impl Palette {
         self.choices.is_none() && self.query.starts_with('>')
     }
 
+    pub fn is_go_to_line(&self) -> bool {
+        self.choices.is_none() && self.query.starts_with(':')
+    }
+
     /// Matching entries, best first. `commands` are (label, keybinding, action).
     pub fn items<A: Copy>(&self, root: &Path, commands: &[(String, String, A)]) -> Vec<Item<A>> {
         let mut scored: Vec<(i32, Item<A>)> = Vec::new();
@@ -81,6 +88,28 @@ impl Palette {
                         },
                     ));
                 }
+            }
+        } else if let Some(query) = self.query.strip_prefix(':') {
+            // "12" or "12:5" (VS Code also takes "12,5").
+            let mut parts = query.trim().splitn(2, [':', ',']);
+            let line = parts.next().and_then(|l| l.trim().parse::<usize>().ok());
+            let col = parts.next().map(|c| c.trim().parse::<usize>().ok());
+            if let (Some(line @ 1..), None | Some(Some(1..))) = (line, col) {
+                let col = col.flatten().unwrap_or(1);
+                let label = if col > 1 {
+                    format!("Go to line {line}, character {col}")
+                } else {
+                    format!("Go to line {line}")
+                };
+                scored.push((
+                    0,
+                    Item {
+                        label,
+                        detail: String::new(),
+                        matched: Vec::new(),
+                        target: Target::Line(line, col),
+                    },
+                ));
             }
         } else if let Some(query) = self.query.strip_prefix('>') {
             for (label, keys, action) in commands {
@@ -159,6 +188,8 @@ impl Palette {
             placeholder
         } else if self.is_commands() {
             "Type a command"
+        } else if self.is_go_to_line() {
+            "Type a line number, then a colon and a character number"
         } else {
             "Search files by name (type > for commands)"
         };
@@ -182,7 +213,9 @@ impl Palette {
             });
         let mut list = column![];
         if items.is_empty() {
-            let note = if self.files.is_none() && !self.is_commands() && self.choices.is_none() {
+            let note = if self.is_go_to_line() {
+                "Type a line number to go to"
+            } else if self.files.is_none() && !self.is_commands() && self.choices.is_none() {
                 "Loading files…"
             } else {
                 "No matching results"
@@ -302,6 +335,23 @@ mod tests {
                 .len()
                 == 2
         );
+    }
+
+    #[test]
+    fn leading_colon_goes_to_a_line() {
+        let target = |q: &str| {
+            Palette::new(q, None)
+                .items::<u8>(Path::new("/"), &[])
+                .first()
+                .map(|i| i.target.clone())
+        };
+        assert_eq!(target(":12"), Some(Target::Line(12, 1)));
+        assert_eq!(target(": 12:5"), Some(Target::Line(12, 5)));
+        assert_eq!(target(":12,5"), Some(Target::Line(12, 5)));
+        assert_eq!(target(":"), None);
+        assert_eq!(target(":0"), None);
+        assert_eq!(target(":x"), None);
+        assert_eq!(target(":3:x"), None);
     }
 
     #[test]

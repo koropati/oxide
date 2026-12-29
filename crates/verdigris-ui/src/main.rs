@@ -42,9 +42,9 @@ use verdigris_application::FileSystem as _;
 use verdigris_application::VersionControl as _;
 use verdigris_application::{ChatMessage, Role};
 use verdigris_application::{
-    Close, Command, Highlighted, LineChange, LineCol, LineEnding, MAX_FILES, SearchHit, Workspace,
-    copy_text, cut, execute, highlight_window, quick_diff, replace_in_document, replace_in_file,
-    search, workspace_files,
+    Close, Command, FindOptions, Highlighted, LineChange, LineCol, LineEnding, MAX_FILES,
+    SearchHit, Workspace, copy_text, cut, execute, find_in_document, highlight_window, quick_diff,
+    replace_in_document, replace_in_file, search, workspace_files,
 };
 use verdigris_application::{
     Commit, CompletionItem, Diagnostic, DiffLine, DiffLineKind, LanguageClient as _, LanguageEvent,
@@ -96,6 +96,8 @@ const PANEL_MIN: f32 = 80.0;
 const TIMELINE_MIN: f32 = 60.0;
 const SEARCH_INPUT_ID: &str = "search-input";
 const SAVE_AS_INPUT_ID: &str = "save-as-input";
+const FIND_INPUT_ID: &str = "find-input";
+const REPLACE_INPUT_ID: &str = "replace-input";
 const VSIX_INPUT_ID: &str = "vsix-input";
 const RENAME_INPUT_ID: &str = "rename-input";
 const MAX_SEARCH_HITS: usize = 2_000;
@@ -152,18 +154,44 @@ impl Config {
     }
 }
 
+/// VS Code's find widget (Ctrl+F, Ctrl+H) over the focused editor.
+#[derive(Default)]
+struct FindWidget {
+    query: String,
+    /// The replace row, shown by Ctrl+H or the chevron.
+    replace: Option<String>,
+    opts: FindOptions,
+    /// Matches in the active document (char ranges) and the current one.
+    found: Vec<std::ops::Range<usize>>,
+    current: Option<usize>,
+    /// What `found` was computed for: tab, document version, query and options.
+    key: Option<(u64, u64, String, FindOptions)>,
+    /// The input with keyboard focus, until a click in the editor. Text inputs
+    /// let Tab and the arrows through, which mustn't edit the text behind.
+    focus: Option<&'static str>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FindToggle {
+    MatchCase,
+    WholeWord,
+    Replace,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Menu {
     File,
     Edit,
+    Selection,
     View,
     Go,
     Help,
 }
 
-const MENUS: [(Menu, &str); 5] = [
+const MENUS: [(Menu, &str); 6] = [
     (Menu::File, "File"),
     (Menu::Edit, "Edit"),
+    (Menu::Selection, "Selection"),
     (Menu::View, "View"),
     (Menu::Go, "Go"),
     (Menu::Help, "Help"),
@@ -283,6 +311,19 @@ enum Action {
     OpenExternally,
     InstallVsix,
     About,
+    Find,
+    Replace,
+    FindNext,
+    FindPrev,
+    GoToLine,
+    ToggleComment,
+    DeleteLine,
+    MoveLineUp,
+    MoveLineDown,
+    CopyLineUp,
+    CopyLineDown,
+    AddNextOccurrence,
+    SelectAllOccurrences,
 }
 
 /// (label, keys, action); keys are shown after the platform's primary modifier
@@ -304,9 +345,25 @@ fn menu_items(menu: Menu) -> &'static [(&'static str, &'static str, Action)] {
             ("Cut", "X", Action::Cut),
             ("Copy", "C", Action::Copy),
             ("Paste", "V", Action::Paste),
+            ("Find", "F", Action::Find),
+            ("Replace", "H", Action::Replace),
+            ("Toggle Line Comment", "/", Action::ToggleComment),
+            ("Delete Line", "Shift+K", Action::DeleteLine),
+            ("Format Document", "Shift+Alt+F", Action::FormatDocument),
+        ],
+        Menu::Selection => &[
             ("Select All", "A", Action::SelectAll),
             ("Select Line", "L", Action::SelectLine),
-            ("Format Document", "Shift+Alt+F", Action::FormatDocument),
+            ("Copy Line Up", "Shift+Alt+Up", Action::CopyLineUp),
+            ("Copy Line Down", "Shift+Alt+Down", Action::CopyLineDown),
+            ("Move Line Up", "Alt+Up", Action::MoveLineUp),
+            ("Move Line Down", "Alt+Down", Action::MoveLineDown),
+            ("Add Next Occurrence", "D", Action::AddNextOccurrence),
+            (
+                "Select All Occurrences",
+                "Shift+L",
+                Action::SelectAllOccurrences,
+            ),
         ],
         Menu::View => &[
             ("Command Palette...", "Shift+P", Action::CommandPalette),
@@ -339,6 +396,7 @@ fn menu_items(menu: Menu) -> &'static [(&'static str, &'static str, Action)] {
         ],
         Menu::Go => &[
             ("Go to File...", "P", Action::QuickOpen),
+            ("Go to Line/Column...", "Ctrl+G", Action::GoToLine),
             ("Go to Definition", "F12", Action::GoToDefinition),
             ("Rename Symbol", "F2", Action::RenameSymbol),
             ("Focus First Editor Group", "1", Action::FocusGroup(0)),
@@ -401,6 +459,25 @@ fn shortcut_action(key: &Key, m: Modifiers) -> Option<Action> {
             Some(Action::ToggleTerminal)
         }
         Key::Named(Named::F12) => Some(Action::GoToDefinition),
+        Key::Named(Named::F3) => Some(if m.shift() {
+            Action::FindPrev
+        } else {
+            Action::FindNext
+        }),
+        // Alt+Up/Down move lines; with Shift (Ctrl+Shift+Alt on Linux) they copy.
+        Key::Named(arrow @ (Named::ArrowUp | Named::ArrowDown)) if m.alt() => {
+            let down = *arrow == Named::ArrowDown;
+            Some(match (m.shift(), down) {
+                (true, false) => Action::CopyLineUp,
+                (true, true) => Action::CopyLineDown,
+                (false, false) => Action::MoveLineUp,
+                (false, true) => Action::MoveLineDown,
+            })
+        }
+        // Go to Line is Ctrl+G on every platform, as in VS Code.
+        Key::Character(c) if m.control() && !m.shift() && !m.alt() && c.as_str() == "g" => {
+            Some(Action::GoToLine)
+        }
         Key::Named(Named::F2) => Some(Action::RenameSymbol),
         // VS Code's Format Document on Windows and macOS (Linux's Ctrl+Shift+I is below).
         Key::Character(c)
@@ -431,6 +508,12 @@ fn shortcut_action(key: &Key, m: Modifiers) -> Option<Action> {
                     n.parse::<u8>().ok().map(|n| Action::FocusGroup(n - 1))
                 }
                 ("i", true) => Some(Action::FormatDocument),
+                ("f", false) => Some(Action::Find),
+                ("h", false) => Some(Action::Replace),
+                ("/", false) => Some(Action::ToggleComment),
+                ("k", true) => Some(Action::DeleteLine),
+                ("d", false) => Some(Action::AddNextOccurrence),
+                ("l", true) => Some(Action::SelectAllOccurrences),
                 _ => None,
             }
         }
@@ -460,6 +543,18 @@ fn language(path: Option<&Path>) -> &'static str {
         Some("css") => "CSS",
         Some("svg" | "xml") => "XML",
         _ => "Plain Text",
+    }
+}
+
+/// A language's line comment and block comment pair, for Ctrl+/.
+fn comment_tokens(language: &str) -> (Option<&'static str>, Option<(&'static str, &'static str)>) {
+    match language {
+        "Rust" | "JavaScript" | "TypeScript" | "TypeScript JSX" | "JavaScript JSX" | "Go" | "C"
+        | "C++" | "Java" | "JSON" => (Some("//"), Some(("/*", "*/"))),
+        "TOML" | "YAML" | "Python" | "Shell Script" => (Some("#"), None),
+        "CSS" => (None, Some(("/*", "*/"))),
+        "HTML" | "XML" | "Markdown" => (None, Some(("<!--", "-->"))),
+        _ => (None, None),
     }
 }
 
@@ -589,6 +684,7 @@ struct App {
     logo: image::Handle,
     /// Maximized from our title bar (its button shows Restore; edges don't resize).
     maximized: bool,
+    find: Option<FindWidget>,
     /// Scroll offset and height of the visible text, for virtualization.
     // LIMIT: one scroll position shared by all tabs (reset on switch); keep one per tab.
     top: f32,
@@ -711,6 +807,16 @@ enum Message {
     CloseTab(usize, u64),
     /// The split button: right, or down with Alt held.
     SplitButton,
+    FindInput(String),
+    FindReplaceInput(String),
+    FindToggle(FindToggle),
+    /// Enter in the find input: next match, or previous with Shift.
+    FindSubmit,
+    /// The arrows: next (true) or previous match.
+    FindStep(bool),
+    FindReplaceOne,
+    FindReplaceAll,
+    FindClose,
     /// A press on the title bar's empty space: closes a menu, else moves the window.
     TitleBarPress,
     WindowMinimize,
@@ -842,6 +948,7 @@ impl App {
             split: SplitAxis::Right,
             modifiers: Modifiers::empty(),
             maximized: false,
+            find: None,
             logo: image::Handle::from_rgba(64, 64, ICON_RGBA),
             top: 0.0,
             height: 1200.0,
@@ -1084,6 +1191,7 @@ impl App {
     fn update(&mut self, message: Message) -> Task<Message> {
         let task = self.update_inner(message);
         self.sync_groups();
+        self.sync_find();
         let timeline = self.sync_timeline();
         self.sync_markdown();
         let original = self.sync_original();
@@ -1116,6 +1224,9 @@ impl App {
                 Task::none()
             }
             Message::EditorPress(group, point, modifiers) => {
+                if let Some(find) = &mut self.find {
+                    find.focus = None;
+                }
                 self.focus_group(group);
                 self.focus_pane = None;
                 self.completion = None;
@@ -1168,6 +1279,7 @@ impl App {
                     && self.vsix.take().is_none()
                     && !self.close_palette()
                     && self.menu.take().is_none()
+                    && self.find.take().is_none()
                 {
                     self.diff = None;
                 }
@@ -1711,6 +1823,20 @@ impl App {
                 if let Some(action) = shortcut_action(&key, modifiers) {
                     return self.perform(action);
                 }
+                if let Some(find) = self.find.as_mut().filter(|f| f.focus.is_some()) {
+                    // Tab moves between the find and replace inputs; other keys the
+                    // inputs let through (arrows) stay out of the document.
+                    if key == Key::Named(Named::Tab) && find.replace.is_some() {
+                        let input = if find.focus == Some(FIND_INPUT_ID) {
+                            REPLACE_INPUT_ID
+                        } else {
+                            FIND_INPUT_ID
+                        };
+                        find.focus = Some(input);
+                        return operation::focus(input);
+                    }
+                    return Task::none();
+                }
                 match editor::key_command(&key, modifiers, text.as_deref()) {
                     Some(Command::Type(typed)) => {
                         let task = self.run(Command::Type(typed.clone()));
@@ -1742,6 +1868,66 @@ impl App {
             Message::WindowClose => window::latest().and_then(window::close),
             Message::WindowResize(direction) => {
                 window::latest().and_then(move |id| window::drag_resize(id, direction))
+            }
+            Message::FindInput(query) => {
+                if let Some(find) = &mut self.find {
+                    find.query = query;
+                    find.focus = Some(FIND_INPUT_ID);
+                }
+                self.sync_find();
+                self.select_find_match()
+            }
+            Message::FindReplaceInput(text) => {
+                if let Some(find) = &mut self.find {
+                    find.replace = Some(text);
+                    find.focus = Some(REPLACE_INPUT_ID);
+                }
+                Task::none()
+            }
+            Message::FindToggle(toggle) => {
+                let Some(find) = &mut self.find else {
+                    return Task::none();
+                };
+                match toggle {
+                    FindToggle::MatchCase => find.opts.match_case ^= true,
+                    FindToggle::WholeWord => find.opts.whole_word ^= true,
+                    FindToggle::Replace => {
+                        find.replace = match find.replace {
+                            Some(_) => None,
+                            None => Some(String::new()),
+                        };
+                        let input = if find.replace.is_some() {
+                            REPLACE_INPUT_ID
+                        } else {
+                            FIND_INPUT_ID
+                        };
+                        find.focus = Some(input);
+                        return operation::focus(input);
+                    }
+                }
+                // The click took focus from the input; give it back, as VS Code keeps it.
+                let input = find.focus.unwrap_or(FIND_INPUT_ID);
+                find.focus = Some(input);
+                self.sync_find();
+                Task::batch([self.select_find_match(), operation::focus(input)])
+            }
+            Message::FindSubmit => self.find_step(!self.modifiers.shift()),
+            Message::FindStep(down) => self.find_step(down),
+            Message::FindReplaceOne => self.replace_one(),
+            Message::FindReplaceAll => {
+                let Some(find) = &self.find else {
+                    return Task::none();
+                };
+                let ranges = find.found.clone();
+                let text = find.replace.clone().unwrap_or_default();
+                if ranges.is_empty() {
+                    return Task::none();
+                }
+                self.run(Command::ReplaceAll { ranges, text })
+            }
+            Message::FindClose => {
+                self.find = None;
+                Task::none()
             }
             Message::SplitButton => self.perform(if self.modifiers.alt() {
                 Action::SplitDown
@@ -1934,6 +2120,27 @@ impl App {
             Action::Redo => self.run(Command::Redo),
             Action::SelectAll => self.run(Command::SelectAll),
             Action::SelectLine => self.run(Command::SelectLine),
+            Action::Find => self.open_find(false),
+            Action::Replace => self.open_find(true),
+            Action::FindNext | Action::FindPrev if self.find.is_none() => self.open_find(false),
+            Action::FindNext => self.find_step(true),
+            Action::FindPrev => self.find_step(false),
+            Action::GoToLine => self.open_palette(":"),
+            Action::ToggleComment => {
+                let path = self.workspace.active().and_then(|t| t.path());
+                let (line, block) = comment_tokens(language(path));
+                self.run(Command::ToggleComment {
+                    line: line.map(Into::into),
+                    block: block.map(|(o, c)| (o.into(), c.into())),
+                })
+            }
+            Action::DeleteLine => self.run(Command::DeleteLines),
+            Action::MoveLineUp => self.run(Command::MoveLines { down: false }),
+            Action::MoveLineDown => self.run(Command::MoveLines { down: true }),
+            Action::CopyLineUp => self.run(Command::CopyLines { down: false }),
+            Action::CopyLineDown => self.run(Command::CopyLines { down: true }),
+            Action::AddNextOccurrence => self.select(Command::AddNextOccurrence),
+            Action::SelectAllOccurrences => self.select(Command::SelectAllOccurrences),
             Action::Copy => match self.workspace.active() {
                 Some(tab) => iced::clipboard::write(copy_text(tab.doc())),
                 None => Task::none(),
@@ -3244,6 +3451,16 @@ impl App {
         match target {
             Target::Action(action) => self.perform(action),
             Target::File(path) => self.open(&path),
+            Target::Line(line, col) => {
+                if let Some(tab) = self.workspace.active_mut() {
+                    let pos = tab.doc().buffer().char_at(LineCol {
+                        line: line - 1,
+                        col: col - 1,
+                    });
+                    let _ = execute(tab.doc_mut(), Command::SetCursor(pos));
+                }
+                self.reveal_cursor()
+            }
             Target::Choice(i) if matches!(self.quick_pick, Some(QuickPick::ClaudeModel)) => {
                 self.quick_pick = None;
                 let Some((_, alias)) = CLAUDE_MODELS.get(i) else {
@@ -3710,6 +3927,147 @@ impl App {
             )),
             None => Task::none(),
         }
+    }
+
+    /// Like `scroll_to_cursor`, but a cursor off screen comes to the middle, as
+    /// VS Code reveals find matches and Go to Line targets.
+    fn reveal_cursor(&self) -> Task<Message> {
+        let Some(doc) = self.workspace.active().map(|t| t.doc()) else {
+            return Task::none();
+        };
+        let Some(last) = doc.selections().as_slice().last() else {
+            return Task::none();
+        };
+        let line = doc.buffer().line_col(last.head).line;
+        if editor::scroll_target(line, self.top, self.height).is_none() {
+            return Task::none();
+        }
+        let y = (line as f32 * LINE_HEIGHT - self.height / 2.0).max(0.0);
+        redraw_after(operation::scroll_to(
+            editor::scroll_id(self.focused),
+            AbsoluteOffset {
+                x: None,
+                y: Some(y),
+            },
+        ))
+    }
+
+    /// Selection-only commands (Ctrl+D): no edit, so `run`'s guards don't apply.
+    fn select(&mut self, cmd: Command) -> Task<Message> {
+        let Some(tab) = self.workspace.active_mut() else {
+            return Task::none();
+        };
+        if let Err(e) = execute(tab.doc_mut(), cmd) {
+            self.log(e.to_string());
+        }
+        self.scroll_to_cursor()
+    }
+
+    /// Ctrl+F / Ctrl+H: open the find widget, seeded with a one-line selection.
+    fn open_find(&mut self, replace: bool) -> Task<Message> {
+        let seed = self.workspace.active().and_then(|tab| {
+            let doc = tab.doc();
+            let s = doc.selections().as_slice().last()?;
+            let text = doc.buffer().slice(s.range()).ok()?;
+            (!text.is_empty() && !text.contains(['\n', '\r'])).then_some(text)
+        });
+        let find = self.find.get_or_insert_with(FindWidget::default);
+        if let Some(seed) = seed {
+            find.query = seed;
+        }
+        if replace && find.replace.is_none() {
+            find.replace = Some(String::new());
+        }
+        let input = if replace && !find.query.is_empty() {
+            REPLACE_INPUT_ID
+        } else {
+            FIND_INPUT_ID
+        };
+        find.focus = Some(input);
+        self.sync_find();
+        Task::batch([operation::focus(input), operation::select_all(input)])
+    }
+
+    /// Recompute the matches when the query, options or document changed; the
+    /// current match is then the first at or after the cursor.
+    fn sync_find(&mut self) {
+        let Some(find) = &mut self.find else {
+            return;
+        };
+        let Some(tab) = self.workspace.active() else {
+            find.found.clear();
+            find.current = None;
+            find.key = None;
+            return;
+        };
+        let doc = tab.doc();
+        let key = (tab.id(), doc.version(), find.query.clone(), find.opts);
+        if find.key.as_ref() == Some(&key) {
+            return;
+        }
+        find.found = find_in_document(doc, &find.query, find.opts);
+        let at = doc.selections().as_slice().last().map_or(0, |s| s.start());
+        let n = find.found.len();
+        find.current = (n > 0).then(|| find.found.partition_point(|r| r.start < at) % n);
+        find.key = Some(key);
+    }
+
+    /// Select the current match and bring it into view.
+    fn select_find_match(&mut self) -> Task<Message> {
+        let Some(range) = self
+            .find
+            .as_ref()
+            .and_then(|f| f.found.get(f.current?).cloned())
+        else {
+            return Task::none();
+        };
+        let Some(tab) = self.workspace.active_mut() else {
+            return Task::none();
+        };
+        let doc = tab.doc_mut();
+        let _ = execute(doc, Command::SetCursor(range.start))
+            .and_then(|()| execute(doc, Command::SelectTo(range.end)));
+        self.reveal_cursor()
+    }
+
+    /// The next (or previous) match from the selection, wrapping around.
+    fn find_step(&mut self, down: bool) -> Task<Message> {
+        self.sync_find();
+        let Some(sel) = self
+            .workspace
+            .active()
+            .and_then(|t| t.doc().selections().as_slice().last().copied())
+        else {
+            return Task::none();
+        };
+        let Some(find) = self.find.as_mut().filter(|f| !f.found.is_empty()) else {
+            return Task::none();
+        };
+        let n = find.found.len();
+        find.current = Some(if down {
+            find.found.partition_point(|r| r.start < sel.end()) % n
+        } else {
+            (find.found.partition_point(|r| r.end <= sel.start()) + n - 1) % n
+        });
+        self.select_find_match()
+    }
+
+    /// Replace the selected match, then move on to the next one.
+    fn replace_one(&mut self) -> Task<Message> {
+        let Some(find) = &self.find else {
+            return Task::none();
+        };
+        let text = find.replace.clone().unwrap_or_default();
+        let current = find.current.and_then(|i| find.found.get(i)).cloned();
+        let selected = self
+            .workspace
+            .active()
+            .and_then(|t| t.doc().selections().as_slice().last().map(|s| s.range()));
+        if current.is_none() || current != selected {
+            return self.find_step(true);
+        }
+        let edit = self.run(Command::InsertText(text));
+        Task::batch([edit, self.find_step(true)])
     }
 
     /// `--screenshot`: once the window is up and git status is known, capture it.
@@ -4858,6 +5216,9 @@ impl App {
             let (card, height) = completion_view(c);
             layers.push(place(c.anchor, card, height, false));
         }
+        if let Some(find) = &self.find {
+            layers.push(find_view(find));
+        }
         layers
     }
 
@@ -4882,6 +5243,12 @@ impl App {
                     .path()
                     .and_then(|p| self.diagnostics.get(p))
                     .map_or(&[], Vec::as_slice),
+                found: self
+                    .find
+                    .as_ref()
+                    .filter(|_| group == self.focused)
+                    .map_or(&[], |f| f.found.as_slice()),
+                current: self.find.as_ref().and_then(|f| f.current),
             },
             self.char_width,
             top,
@@ -5558,6 +5925,130 @@ struct RenameBox {
 /// Put a card under the line whose top is `top` (in the editor's viewport of
 /// `view` height), or above it when asked and there is room, or when it
 /// doesn't fit below.
+/// The find widget at the top right of the editor: query with its toggles,
+/// match count, arrows and close; the replace row under it.
+fn find_view(find: &FindWidget) -> Element<'_, Message> {
+    let toggle = |glyph: char, on: bool, message: Message, tip: &str| {
+        let button = button(icon(glyph, 14).color(theme::colors().fg))
+            .padding([2, 3])
+            .on_press(message)
+            .style(move |_, status| {
+                let mut style = theme::flat(false, status, theme::colors().fg);
+                if on {
+                    let accent = theme::colors().accent;
+                    style.background = Some(Background::Color(accent.scale_alpha(0.3)));
+                    style.border = Border {
+                        color: accent,
+                        width: 1.0,
+                        radius: 3.0.into(),
+                    };
+                }
+                style
+            });
+        tip_button(button.into(), tip.to_string())
+    };
+    let input = |id: &'static str, placeholder: &'static str, value: &str| {
+        text_input(placeholder, value)
+            .id(id)
+            .padding([3, 6])
+            .size(13)
+            .width(220)
+            .style(input_style)
+    };
+    let count = match (find.query.is_empty(), find.found.len(), find.current) {
+        (true, _, _) => String::new(),
+        (false, 0, _) => "No results".into(),
+        (false, n, Some(i)) => format!("{} of {n}", i + 1),
+        (false, n, None) => format!("? of {n}"),
+    };
+    let no_results = !find.query.is_empty() && find.found.is_empty();
+    let find_row = row![
+        input(FIND_INPUT_ID, "Find", &find.query)
+            .on_input(Message::FindInput)
+            .on_submit(Message::FindSubmit),
+        toggle(
+            glyph::CASE_SENSITIVE,
+            find.opts.match_case,
+            Message::FindToggle(FindToggle::MatchCase),
+            "Match Case",
+        ),
+        toggle(
+            glyph::WHOLE_WORD,
+            find.opts.whole_word,
+            Message::FindToggle(FindToggle::WholeWord),
+            "Match Whole Word",
+        ),
+        container(text(count).size(12).color(if no_results {
+            theme::colors().error
+        } else {
+            theme::colors().fg
+        }))
+        .width(70)
+        .padding([0, 4]),
+        toggle(
+            glyph::ARROW_UP,
+            false,
+            Message::FindStep(false),
+            "Previous Match (Shift+Enter)",
+        ),
+        toggle(
+            glyph::ARROW_DOWN,
+            false,
+            Message::FindStep(true),
+            "Next Match (Enter)",
+        ),
+        toggle(glyph::CLOSE, false, Message::FindClose, "Close (Escape)"),
+    ]
+    .spacing(2)
+    .align_y(Alignment::Center);
+    let mut rows = column![find_row].spacing(4);
+    if let Some(replace) = &find.replace {
+        rows = rows.push(
+            row![
+                input(REPLACE_INPUT_ID, "Replace", replace)
+                    .on_input(Message::FindReplaceInput)
+                    .on_submit(Message::FindReplaceOne),
+                toggle(
+                    glyph::REPLACE,
+                    false,
+                    Message::FindReplaceOne,
+                    "Replace (Enter)"
+                ),
+                toggle(
+                    glyph::REPLACE_ALL,
+                    false,
+                    Message::FindReplaceAll,
+                    "Replace All"
+                ),
+            ]
+            .spacing(2)
+            .align_y(Alignment::Center),
+        );
+    }
+    let chevron = toggle(
+        if find.replace.is_some() {
+            glyph::CHEVRON_DOWN
+        } else {
+            glyph::CHEVRON_RIGHT
+        },
+        false,
+        Message::FindToggle(FindToggle::Replace),
+        "Toggle Replace",
+    );
+    let card = container(row![chevron, rows].spacing(2))
+        .padding([4, 6])
+        .style(widget_card);
+    // Right-aligned with room for the scrollbar, like VS Code.
+    container(card)
+        .width(Length::Fill)
+        .align_x(Alignment::End)
+        .padding(iced::Padding {
+            right: 14.0,
+            ..Default::default()
+        })
+        .into()
+}
+
 fn place_card(
     x: f32,
     top: f32,
@@ -6802,6 +7293,123 @@ mod tests {
         (dir, app, ids)
     }
 
+    fn selection_of(app: &App) -> std::ops::Range<usize> {
+        let doc = app.workspace.active().unwrap().doc();
+        doc.selections().as_slice().last().unwrap().range()
+    }
+
+    #[test]
+    fn find_widget_finds_steps_replaces_and_closes() {
+        let (dir, mut app, _) = split_app("find", &[("a.rs", "foo bar Foo\nfoo")]);
+        press(
+            &mut app,
+            Key::Character("f".into()),
+            Modifiers::COMMAND,
+            None,
+        );
+        assert!(app.find.is_some());
+        let _ = app.update(Message::FindInput("foo".into()));
+        let find = |app: &App| {
+            let f = app.find.as_ref().unwrap();
+            (f.found.len(), f.current)
+        };
+        assert_eq!(find(&app), (3, Some(0)));
+        assert_eq!(selection_of(&app), 0..3, "typing selects the first match");
+        let _ = app.update(Message::FindSubmit);
+        assert_eq!((find(&app), selection_of(&app)), ((3, Some(1)), 8..11));
+        let _ = app.update(Message::FindStep(true));
+        let _ = app.update(Message::FindStep(true)); // wraps around
+        assert_eq!((find(&app), selection_of(&app)), ((3, Some(0)), 0..3));
+        let _ = app.update(Message::FindStep(false));
+        assert_eq!(find(&app).1, Some(2));
+        let _ = app.update(Message::FindToggle(FindToggle::MatchCase));
+        assert_eq!(find(&app).0, 2);
+        let _ = app.view();
+
+        // Ctrl+H opens the replace row; Replace replaces the selected match only.
+        let _ = app.update(Message::Action(Action::Replace));
+        let _ = app.update(Message::FindReplaceInput("x".into()));
+        let _ = app.update(Message::FindStep(true));
+        let _ = app.update(Message::FindReplaceOne);
+        assert_eq!(text_of(&app), "x bar Foo\nfoo");
+        let _ = app.view();
+        let _ = app.update(Message::FindReplaceAll);
+        assert_eq!(text_of(&app), "x bar Foo\nx");
+        assert_eq!(find(&app), (0, None));
+        let _ = app.update(Message::Action(Action::Undo));
+        assert_eq!(
+            text_of(&app),
+            "x bar Foo\nfoo",
+            "Replace All is one undo step"
+        );
+
+        // Tab, which the inputs let through, moves between them instead of editing.
+        press(&mut app, Key::Named(Named::Tab), Modifiers::empty(), None);
+        assert_eq!(text_of(&app), "x bar Foo\nfoo");
+        assert_eq!(app.find.as_ref().unwrap().focus, Some(FIND_INPUT_ID));
+        // A click in the editor gives it the keyboard back.
+        let _ = app.update(Message::EditorPress(
+            0,
+            iced::Point::ORIGIN,
+            Modifiers::empty(),
+        ));
+        press(&mut app, Key::Named(Named::Tab), Modifiers::empty(), None);
+        assert_eq!(text_of(&app), "    x bar Foo\nfoo");
+
+        let _ = app.update(Message::Escape);
+        assert!(app.find.is_none());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn go_to_line_and_line_editing_keys() {
+        let (dir, mut app, _) = split_app("lines", &[("a.rs", "one\ntwo\nthree")]);
+        press(&mut app, Key::Character("g".into()), Modifiers::CTRL, None);
+        assert!(app.palette.as_ref().is_some_and(Palette::is_go_to_line));
+        let _ = app.update(Message::PaletteInput(":2:3".into()));
+        let _ = app.view();
+        let _ = app.update(Message::PaletteSubmit);
+        assert!(app.palette.is_none());
+        assert_eq!(selection_of(&app), 6..6, "line 2, character 3");
+
+        press(&mut app, Key::Named(Named::ArrowDown), Modifiers::ALT, None);
+        assert_eq!(text_of(&app), "one\nthree\ntwo");
+        press(
+            &mut app,
+            Key::Named(Named::ArrowUp),
+            Modifiers::ALT | Modifiers::SHIFT,
+            None,
+        );
+        assert_eq!(text_of(&app), "one\nthree\ntwo\ntwo");
+        press(
+            &mut app,
+            Key::Character("/".into()),
+            Modifiers::COMMAND,
+            None,
+        );
+        assert_eq!(text_of(&app), "one\nthree\n// two\ntwo");
+        press(
+            &mut app,
+            Key::Character("k".into()),
+            Modifiers::COMMAND | Modifiers::SHIFT,
+            None,
+        );
+        assert_eq!(text_of(&app), "one\nthree\ntwo");
+        press(&mut app, Key::Named(Named::Home), Modifiers::empty(), None);
+        press(&mut app, Key::Named(Named::Tab), Modifiers::empty(), None);
+        assert_eq!(text_of(&app), "one\nthree\n    two");
+        press(&mut app, Key::Named(Named::Tab), Modifiers::SHIFT, None);
+        assert_eq!(text_of(&app), "one\nthree\ntwo");
+        press(
+            &mut app,
+            Key::Character("d".into()),
+            Modifiers::COMMAND,
+            None,
+        );
+        assert_eq!(selection_of(&app), 10..13, "Ctrl+D selects the word");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[test]
     fn split_editor_right_shares_the_document() {
         let (dir, mut app, ids) = split_app("split", &[("a.rs", "a"), ("b.rs", "b")]);
@@ -7124,7 +7732,7 @@ mod tests {
         }
         // Steps follow the measured labels: the old fixed 52 px step misplaced
         // every dropdown after a short title like "Go".
-        let go = x[4] - x[3];
+        let go = x[5] - x[4];
         assert_eq!(
             go,
             editor::text_width("Go", 13.0, iced::Font::DEFAULT) + 2.0 * MENU_PAD

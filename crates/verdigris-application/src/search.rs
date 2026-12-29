@@ -135,6 +135,58 @@ fn find(haystack: &str, needle: &str) -> Option<usize> {
     h.windows(n.len()).position(|w| w.eq_ignore_ascii_case(n))
 }
 
+/// The find widget's toggles (VS Code's Alt+C and Alt+W).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FindOptions {
+    pub match_case: bool,
+    pub whole_word: bool,
+}
+
+/// Every match of `query` in the document, as char ranges, for the find widget.
+// LIMIT: no regex; ignoring case folds ASCII only, as `search` does.
+pub fn find_in_document(doc: &Document, query: &str, opts: FindOptions) -> Vec<Range<usize>> {
+    let mut out = Vec::new();
+    if query.is_empty() {
+        return out;
+    }
+    let text = doc.buffer().to_string();
+    let is_word = |c: char| c.is_alphanumeric() || c == '_';
+    let (mut byte, mut ch, mut from) = (0, 0, 0);
+    while let Some(i) = if opts.match_case {
+        text[from..].find(query)
+    } else {
+        find(&text[from..], query)
+    } {
+        let (start, end) = (from + i, from + i + query.len());
+        let cut = opts.whole_word
+            && (text[..start].chars().next_back().is_some_and(is_word)
+                || text[end..].chars().next().is_some_and(is_word));
+        if cut {
+            from = start + text[start..].chars().next().map_or(1, char::len_utf8);
+            continue;
+        }
+        ch += text[byte..start].chars().count();
+        let len = text[start..end].chars().count();
+        out.push(ch..ch + len);
+        ch += len;
+        (byte, from) = (end, end);
+    }
+    out
+}
+
+/// Replace the given matches as one undoable edit (the find widget's Replace All).
+pub fn replace_matches(
+    doc: &mut Document,
+    matches: &[Range<usize>],
+    replacement: &str,
+) -> Result<(), DomainError> {
+    let edits = matches
+        .iter()
+        .map(|r| Edit::replace(r.clone(), replacement))
+        .collect();
+    doc.apply(Transaction::new(edits)?)
+}
+
 /// Subsequence match, case-insensitive: every query char appears in order.
 /// Returns a score (higher is better) and the matched char positions for
 /// highlighting. Rewards consecutive runs and matches at word starts.
@@ -177,6 +229,31 @@ mod tests {
 
     use super::*;
     use crate::DirEntry;
+
+    #[test]
+    fn find_in_document_with_options() {
+        let doc = Document::new("Foo foo_bar fOO añfoo");
+        let find = |q, match_case, whole_word| {
+            find_in_document(
+                &doc,
+                q,
+                FindOptions {
+                    match_case,
+                    whole_word,
+                },
+            )
+        };
+        assert_eq!(find("foo", false, false), [0..3, 4..7, 12..15, 18..21]);
+        assert_eq!(find("foo", true, false), [4..7, 18..21]);
+        assert_eq!(find("foo", false, true), [0..3, 12..15]);
+        assert!(find("", false, false).is_empty());
+        let mut doc = Document::new("a-a-a");
+        let hits = find_in_document(&doc, "a", FindOptions::default());
+        replace_matches(&mut doc, &hits, "bb").unwrap();
+        assert_eq!(doc.buffer().to_string(), "bb-bb-bb");
+        doc.undo().unwrap();
+        assert_eq!(doc.buffer().to_string(), "a-a-a");
+    }
 
     #[derive(Default)]
     struct MemFs(RefCell<HashMap<PathBuf, Vec<u8>>>);
