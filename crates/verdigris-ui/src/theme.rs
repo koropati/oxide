@@ -305,6 +305,10 @@ pub mod glyph {
     pub const TRASH: char = '\u{ea81}';
     pub const VERIFIED: char = '\u{ebe9}';
     pub const LAYOUT: char = '\u{ebeb}';
+    pub const CHROME_MINIMIZE: char = '\u{eaba}';
+    pub const CHROME_MAXIMIZE: char = '\u{eab9}';
+    pub const CHROME_RESTORE: char = '\u{eabb}';
+    pub const CHROME_CLOSE: char = '\u{eab8}';
     pub const SPLIT: char = '\u{eb56}';
     pub const OPEN_PREVIEW: char = '\u{eb28}';
     pub const PREVIEW: char = '\u{eb2f}';

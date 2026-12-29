@@ -79,6 +79,15 @@ const SIDEBAR_WIDTH: f32 = 260.0;
 const PANEL_HEIGHT: f32 = 180.0;
 const TIMELINE_HEIGHT: f32 = 200.0;
 const SECONDARY_WIDTH: f32 = 340.0;
+/// VS Code's custom title bar: no system decorations (on KDE their frame was
+/// a second title bar and a see-through border under the status bar), our own
+/// window buttons, dragging and edge resizing. macOS keeps its native buttons
+/// over a transparent title bar instead.
+const CUSTOM_TITLE_BAR: bool = !cfg!(target_os = "macos");
+/// Room for macOS' traffic lights at the title bar's left.
+const TRAFFIC_LIGHTS: f32 = if cfg!(target_os = "macos") { 72.0 } else { 0.0 };
+/// Grab width of the window edges (and twice that at the corners) for resizing.
+const RESIZE_EDGE: f32 = 4.0;
 const SECONDARY_MIN: f32 = 220.0;
 /// Smallest sizes a sash can drag a part to (VS Code: side bar 170).
 const SIDEBAR_MIN: f32 = 170.0;
@@ -575,6 +584,8 @@ struct App {
     split: SplitAxis,
     /// Keyboard modifiers now (Alt on the split button splits down).
     modifiers: Modifiers,
+    /// Maximized from our title bar (its button shows Restore; edges don't resize).
+    maximized: bool,
     /// Scroll offset and height of the visible text, for virtualization.
     // LIMIT: one scroll position shared by all tabs (reset on switch); keep one per tab.
     top: f32,
@@ -697,6 +708,15 @@ enum Message {
     CloseTab(usize, u64),
     /// The split button: right, or down with Alt held.
     SplitButton,
+    /// A press on the title bar's empty space: closes a menu, else moves the window.
+    TitleBarPress,
+    WindowMinimize,
+    WindowToggleMaximize,
+    WindowClose,
+    WindowResize(window::Direction),
+    /// The window changed size: maximized (by us or the window manager) or not.
+    WindowResized(window::Id),
+    Maximized(bool),
     /// An editor action from a group's tab bar: focus the group, then run it
     /// (Alt turns Split Right into Split Down, as in VS Code).
     ActionIn(usize, Action),
@@ -818,6 +838,7 @@ impl App {
             focused: 0,
             split: SplitAxis::Right,
             modifiers: Modifiers::empty(),
+            maximized: false,
             top: 0.0,
             height: 1200.0,
             char_width: editor::measure_char_width(),
@@ -1701,6 +1722,23 @@ impl App {
                 Task::none()
             }
             Message::Key(_) => Task::none(),
+            Message::TitleBarPress => {
+                if self.menu.take().is_some() {
+                    return Task::none();
+                }
+                window::latest().and_then(window::drag)
+            }
+            Message::WindowMinimize => window::latest().and_then(|id| window::minimize(id, true)),
+            Message::WindowToggleMaximize => window::latest().and_then(window::toggle_maximize),
+            Message::WindowResized(id) => window::is_maximized(id).map(Message::Maximized),
+            Message::Maximized(maximized) => {
+                self.maximized = maximized;
+                Task::none()
+            }
+            Message::WindowClose => window::latest().and_then(window::close),
+            Message::WindowResize(direction) => {
+                window::latest().and_then(move |id| window::drag_resize(id, direction))
+            }
             Message::SplitButton => self.perform(if self.modifiers.alt() {
                 Action::SplitDown
             } else {
@@ -3719,6 +3757,15 @@ impl App {
     }
 
     fn view(&self) -> Element<'_, Message> {
+        // Benchmarks run fullscreen, where a window has no edges to drag.
+        if CUSTOM_TITLE_BAR && !self.maximized && self.config.bench_frames == 0 {
+            self.resize_edges(self.view_inner())
+        } else {
+            self.view_inner()
+        }
+    }
+
+    fn view_inner(&self) -> Element<'_, Message> {
         let mut parts = vec![self.activity_bar()];
         if self.sidebar {
             parts.push(self.sidebar_view());
@@ -3801,7 +3848,7 @@ impl App {
 
     /// Menus left, command center in the middle, layout toggles right.
     fn title_bar(&self) -> Element<'_, Message> {
-        let mut menus = row![Space::new().width(MENU_PAD)];
+        let mut menus = row![Space::new().width(MENU_PAD + TRAFFIC_LIGHTS)];
         for (menu, label) in MENUS {
             let open = self.menu == Some(menu);
             let hot = open || self.menu_hover == Some(menu);
@@ -3863,7 +3910,7 @@ impl App {
         let control = |glyph: char, on: bool, action: Action, tip: String| {
             tip_button(icon_button(glyph, on, Message::Action(action)), tip)
         };
-        let toggles = row![
+        let mut toggles = row![
             control(
                 glyph::LAYOUT,
                 true,
@@ -3906,6 +3953,9 @@ impl App {
             Space::new().width(8),
         ]
         .spacing(2);
+        if CUSTOM_TITLE_BAR {
+            toggles = toggles.push(self.window_controls());
+        }
         let bar = row![
             menus.width(Length::Fill).align_y(Alignment::Center),
             center,
@@ -3919,12 +3969,95 @@ impl App {
             .width(Length::Fill)
             .center_y(TITLE_HEIGHT)
             .style(|_| bottom_bordered(theme::colors().title_bg));
-        // The menu backdrop stops at the title bar; empty title bar closes the menu too.
-        if self.menu.is_some() {
-            mouse_area(bar).on_press(Message::CloseMenu).into()
+        // Empty title bar: closes an open menu, else drags the window (double-click
+        // maximizes), as VS Code's custom title bar does.
+        let bar = mouse_area(bar).on_press(Message::TitleBarPress);
+        if CUSTOM_TITLE_BAR {
+            bar.on_double_click(Message::WindowToggleMaximize).into()
         } else {
             bar.into()
         }
+    }
+
+    /// Minimize, maximize/restore and close, VS Code's custom title bar buttons.
+    fn window_controls(&self) -> Element<'_, Message> {
+        let control = |glyph: char, message: Message, close: bool| {
+            button(
+                container(icon(glyph, 16).color(theme::colors().title_fg))
+                    .center_x(46)
+                    .center_y(TITLE_HEIGHT),
+            )
+            .padding(0)
+            .on_press(message)
+            .style(move |_, status| {
+                let hover = matches!(status, button::Status::Hovered | button::Status::Pressed);
+                button::Style {
+                    background: hover.then(|| {
+                        Background::Color(if close {
+                            // VS Code's close hover red.
+                            iced::Color::from_rgb8(0xe8, 0x11, 0x23)
+                        } else {
+                            theme::colors().list_hover
+                        })
+                    }),
+                    text_color: theme::colors().title_fg,
+                    ..Default::default()
+                }
+            })
+        };
+        row![
+            control(glyph::CHROME_MINIMIZE, Message::WindowMinimize, false),
+            control(
+                if self.maximized {
+                    glyph::CHROME_RESTORE
+                } else {
+                    glyph::CHROME_MAXIMIZE
+                },
+                Message::WindowToggleMaximize,
+                false
+            ),
+            control(glyph::CHROME_CLOSE, Message::WindowClose, true),
+        ]
+        .into()
+    }
+
+    /// Without system decorations the window resizes from thin strips along
+    /// its edges and corners. They frame the content rather than overlay it:
+    /// on the CPU renderer a full-window `stack` layer cost ~7% per scrolled frame.
+    fn resize_edges<'a>(&self, content: Element<'a, Message>) -> Element<'a, Message> {
+        use iced::mouse::Interaction as I;
+        use window::Direction as D;
+        let grip = |w: Length, h: Length, direction: D, cursor: I| -> Element<'a, Message> {
+            mouse_area(
+                container(Space::new().width(w).height(h))
+                    .style(|_| container::Style::default().background(theme::colors().title_bg)),
+            )
+            .on_press(Message::WindowResize(direction))
+            .interaction(cursor)
+            .into()
+        };
+        let edge = Length::Fixed(RESIZE_EDGE);
+        let corner = Length::Fixed(RESIZE_EDGE * 2.0);
+        let fill = Length::Fill;
+        column![
+            row![
+                grip(corner, edge, D::NorthWest, I::ResizingDiagonallyDown),
+                grip(fill, edge, D::North, I::ResizingVertically),
+                grip(corner, edge, D::NorthEast, I::ResizingDiagonallyUp),
+            ],
+            row![
+                grip(edge, fill, D::West, I::ResizingHorizontally),
+                content,
+                grip(edge, fill, D::East, I::ResizingHorizontally),
+            ]
+            .height(fill),
+            row![
+                grip(corner, edge, D::SouthWest, I::ResizingDiagonallyUp),
+                grip(fill, edge, D::South, I::ResizingVertically),
+                grip(corner, edge, D::SouthEast, I::ResizingDiagonallyDown),
+            ],
+        ]
+        .into()
     }
 
     fn activity_bar(&self) -> Element<'_, Message> {
@@ -5134,6 +5267,9 @@ impl App {
             || (self.config.screenshot.is_some() && !self.shot_requested)
             || (self.config.bench_frames > 0);
         let mut subs = vec![keys, escape];
+        if CUSTOM_TITLE_BAR {
+            subs.push(window::resize_events().map(|(id, _)| Message::WindowResized(id)));
+        }
         if wants_frames {
             subs.push(window::frames().map(Message::Frame));
         }
@@ -5896,6 +6032,13 @@ fn main() -> iced::Result {
             application_id: "verdigris".into(),
             ..Default::default()
         },
+        #[cfg(target_os = "macos")]
+        platform_specific: window::settings::PlatformSpecific {
+            title_hidden: true,
+            titlebar_transparent: true,
+            fullsize_content_view: true,
+        },
+        decorations: !CUSTOM_TITLE_BAR,
         ..Default::default()
     };
     iced::application(
@@ -6060,6 +6203,23 @@ mod tests {
             text: text.map(Into::into),
             repeat: false,
         }));
+    }
+
+    #[test]
+    fn the_custom_title_bar_closes_menus_and_follows_maximize() {
+        let mut app = app();
+        let _ = app.view();
+        app.menu = Some(Menu::File);
+        // A press on the empty title bar closes the menu instead of moving the window.
+        let _ = app.update(Message::TitleBarPress);
+        assert!(app.menu.is_none());
+        // Maximized (from our button or the window manager): Restore button, no edges.
+        let _ = app.update(Message::Maximized(true));
+        assert!(app.maximized);
+        let _ = app.view();
+        let _ = app.update(Message::Maximized(false));
+        assert!(!app.maximized);
+        let _ = app.view();
     }
 
     #[test]
