@@ -349,6 +349,7 @@ enum Action {
     GitFetch,
     GitSync,
     GitDiscardAll,
+    RevertFile,
 }
 
 /// Commands only in the palette, as VS Code's Git ones are.
@@ -370,6 +371,7 @@ fn menu_items(menu: Menu) -> &'static [(&'static str, &'static str, Action)] {
             ("New File", "N", Action::NewFile),
             ("Save", "S", Action::Save),
             ("Save As...", "Shift+S", Action::SaveAs),
+            ("Revert File", "", Action::RevertFile),
             ("Close Editor", "W", Action::CloseTab),
             ("Color Theme...", "", Action::ColorTheme),
             ("File Icon Theme...", "", Action::FileIconTheme),
@@ -668,6 +670,8 @@ struct App {
     branch_input: Option<String>,
     /// Changes shown inline instead of side by side.
     diff_inline: bool,
+    /// A save refused because this file changed on disk: the editor asks what to do.
+    save_conflict: Option<PathBuf>,
     /// Pending Find All References and Go to Symbol requests.
     references_request: Option<u64>,
     symbols_request: Option<u64>,
@@ -825,6 +829,10 @@ enum Message {
     BranchSubmit,
     /// Side by side or inline changes.
     ToggleDiffInline,
+    /// The save conflict's answers.
+    ConflictCompare,
+    ConflictOverwrite,
+    ConflictDismiss,
     ShowSecondary(Secondary),
     /// A link clicked in a Markdown preview.
     PreviewLink(String),
@@ -1009,6 +1017,7 @@ impl App {
             confirm_discard: None,
             branch_input: None,
             diff_inline: false,
+            save_conflict: None,
             panel_tab: PanelTab::Problems,
             panel_terms: vec![TermPane {
                 grid: (24, 80),
@@ -1914,6 +1923,38 @@ impl App {
                 self.diff_inline ^= true;
                 Task::none()
             }
+            Message::ConflictCompare => {
+                let Some(tab) = self.workspace.active() else {
+                    return Task::none();
+                };
+                let Some(path) = tab.path().map(Path::to_path_buf) else {
+                    return Task::none();
+                };
+                let mine = tab.doc().buffer().to_string();
+                let (hunks, error) = match verdigris_application::open(&LocalFs, &path) {
+                    Ok(disk) => (
+                        unified_diff(&disk.buffer().to_string(), &mine, DIFF_CONTEXT),
+                        None,
+                    ),
+                    Err(e) => (Vec::new(), Some(e.to_string())),
+                };
+                self.diff = Some(DiffView {
+                    path,
+                    label: "On Disk ↔ Your Changes",
+                    hunks,
+                    error,
+                });
+                Task::none()
+            }
+            Message::ConflictOverwrite => {
+                self.save_conflict = None;
+                let saved = self.workspace.overwrite_active(&LocalFs);
+                self.after_save(saved)
+            }
+            Message::ConflictDismiss => {
+                self.save_conflict = None;
+                Task::none()
+            }
             Message::GitStatus(result) => {
                 self.git_checked = true;
                 match result {
@@ -2351,6 +2392,15 @@ impl App {
                 self.reset_scroll()
             }
             Action::Save => self.save(),
+            Action::RevertFile => {
+                self.save_conflict = None;
+                self.diff = None;
+                match self.workspace.revert_active(&LocalFs) {
+                    Reload::Missing => self.log("The file is gone or can't be read".into()),
+                    Reload::Reloaded | Reload::Unchanged | Reload::Conflict => {}
+                }
+                Task::none()
+            }
             Action::SaveAs => self.open_save_as(),
             Action::CloseTab => match self.workspace.active().map(|t| t.id()) {
                 Some(id) => self.close_tab(self.focused, id),
@@ -4301,8 +4351,27 @@ impl App {
 
     // LIMIT: saves on the UI thread; move to a Task (ADR-0002).
     fn save(&mut self) -> Task<Message> {
-        match self.workspace.save_active(&LocalFs) {
+        let saved = self.workspace.save_active(&LocalFs);
+        self.after_save(saved)
+    }
+
+    fn after_save(
+        &mut self,
+        saved: Result<Option<PathBuf>, verdigris_application::FileError>,
+    ) -> Task<Message> {
+        match saved {
+            Err(verdigris_application::FileError::Conflict { path }) => {
+                self.log(format!(
+                    "Not saved: {} changed on disk. Compare, overwrite it, or revert to it.",
+                    path.file_name()
+                        .map_or_else(String::new, |n| n.to_string_lossy().into_owned())
+                ));
+                self.save_conflict = Some(path);
+            }
             Ok(Some(path)) => {
+                if self.save_conflict.as_ref() == Some(&path) {
+                    self.save_conflict = None;
+                }
                 self.log(format!("Saved {}", path.display()));
                 // Servers run their slower checks (rust-analyzer: cargo check) on save.
                 if let Some((name, _)) = self.lsp_synced.get(&path)
@@ -5859,6 +5928,12 @@ impl App {
             },
             Some(tab) => {
                 let editor = self.editor_view(group, tab);
+                let editor = match &self.save_conflict {
+                    Some(path) if focused && tab.path() == Some(path.as_path()) => {
+                        column![conflict_banner(), editor].into()
+                    }
+                    _ => editor,
+                };
                 // Completion and hover cards follow the cursor of the focused editor.
                 let popups = if focused {
                     self.popups(tab)
@@ -7074,7 +7149,8 @@ enum ChatStream {
 #[derive(Debug, Clone)]
 struct DiffView {
     path: PathBuf,
-    staged: bool,
+    /// What is compared, shown after the name: "Working Tree", "Index"...
+    label: &'static str,
     hunks: Vec<Vec<DiffLine>>,
     error: Option<String>,
 }
@@ -7115,7 +7191,7 @@ async fn load_diff(path: PathBuf, staged: bool, open: Option<String>) -> DiffVie
     };
     DiffView {
         path,
-        staged,
+        label: if staged { "Index" } else { "Working Tree" },
         hunks,
         error,
     }
@@ -7123,6 +7199,50 @@ async fn load_diff(path: PathBuf, staged: bool, open: Option<String>) -> DiffVie
 
 /// VS Code's inline diff: removed lines on red, added on green, both line numbers.
 // LIMIT: no syntax colors or word-level highlights inside changed lines.
+/// VS Code's save conflict, as a bar over the editor: the file on disk is
+/// newer than the changes being saved.
+fn conflict_banner() -> Element<'static, Message> {
+    let action = |label: &'static str, message: Message| {
+        button(text(label).size(12))
+            .padding([2, 10])
+            .on_press(message)
+            .style(|_, status| button::Style {
+                background: Some(Background::Color(
+                    if matches!(status, button::Status::Hovered) {
+                        theme::colors().button_hover_bg
+                    } else {
+                        theme::colors().button_bg
+                    },
+                )),
+                text_color: theme::colors().button_fg,
+                border: Border {
+                    radius: 2.0.into(),
+                    ..Border::default()
+                },
+                ..Default::default()
+            })
+    };
+    container(
+        row![
+            icon(glyph::WARNING, 14).color(theme::colors().warning),
+            text("The file on disk is newer than your changes; your save was not written.")
+                .size(12)
+                .color(theme::colors().fg)
+                .width(Length::Fill),
+            action("Compare", Message::ConflictCompare),
+            action("Overwrite", Message::ConflictOverwrite),
+            action("Revert", Message::Action(Action::RevertFile)),
+            icon_button(glyph::CLOSE, false, Message::ConflictDismiss),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center),
+    )
+    .padding([4, 12])
+    .width(Length::Fill)
+    .style(|_| theme::filled(theme::colors().widget_bg))
+    .into()
+}
+
 /// A hunk as rows of (old side, new side): unchanged lines on both, each run
 /// of removed lines beside the added run after it, the shorter one padded.
 fn side_by_side(hunk: &[DiffLine]) -> Vec<(Option<&DiffLine>, Option<&DiffLine>)> {
@@ -7157,7 +7277,7 @@ fn diff_view(diff: &DiffView, inline: bool) -> Element<'_, Message> {
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
-    let side = if diff.staged { "Index" } else { "Working Tree" };
+    let side = diff.label;
     let header = row![
         icon(glyph::DIFF, 14),
         text(format!("{name} ({side})"))
@@ -8508,7 +8628,7 @@ mod tests {
         // Changes view: side by side by default, inline on request.
         app.diff = Some(DiffView {
             path: root.join("a.rs"),
-            staged: false,
+            label: "Working Tree",
             hunks: vec![vec![DiffLine {
                 kind: DiffLineKind::Added,
                 old: None,
@@ -8521,6 +8641,60 @@ mod tests {
         let _ = app.update(Message::ToggleDiffInline);
         assert!(app.diff_inline);
         let _ = app.view();
+    }
+
+    #[test]
+    fn saving_over_a_newer_file_asks_compare_overwrite_or_revert() {
+        let (dir, mut app, _) = split_app("conflict", &[("a.rs", "one\n")]);
+        let path = dir.join("a.rs");
+        let _ = app.update(Message::Action(Action::SelectAll));
+        let _ = app.update(Message::Paste(Some("mine\n".into())));
+        std::fs::write(&path, "theirs\n").unwrap();
+        let _ = app.update(Message::Action(Action::Save));
+        assert_eq!(app.save_conflict.as_ref(), Some(&path));
+        assert!(app.message.starts_with("Not saved"), "{}", app.message);
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "theirs\n",
+            "not overwritten"
+        );
+        let _ = app.view();
+
+        // Compare: the disk's text against the editor's.
+        let _ = app.update(Message::ConflictCompare);
+        let diff = app.diff.as_ref().unwrap();
+        assert_eq!(diff.label, "On Disk ↔ Your Changes");
+        let texts: Vec<(DiffLineKind, &str)> = diff
+            .hunks
+            .iter()
+            .flatten()
+            .map(|l| (l.kind, l.text.as_str()))
+            .collect();
+        assert_eq!(
+            texts,
+            [
+                (DiffLineKind::Removed, "theirs"),
+                (DiffLineKind::Added, "mine")
+            ]
+        );
+        let _ = app.view();
+        let _ = app.update(Message::CloseDiff);
+
+        // Overwrite writes ours and ends the conflict.
+        let _ = app.update(Message::ConflictOverwrite);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "mine\n");
+        assert!(app.save_conflict.is_none());
+
+        // Revert takes theirs instead.
+        let _ = app.update(Message::Paste(Some("more".into())));
+        std::fs::write(&path, "theirs again\n").unwrap();
+        let _ = app.update(Message::Action(Action::Save));
+        assert!(app.save_conflict.is_some());
+        let _ = app.update(Message::Action(Action::RevertFile));
+        assert_eq!(text_of(&app), "theirs again\n");
+        assert!(app.save_conflict.is_none());
+        assert!(!app.workspace.active().unwrap().is_dirty());
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
