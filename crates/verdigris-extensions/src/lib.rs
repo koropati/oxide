@@ -21,7 +21,7 @@ pub use catalog::{
 pub use icon_theme::{IconTheme, language_id};
 pub use openvsx::{
     InstalledExtension, Listing, OPEN_VSX, install as install_from_open_vsx, installed_extensions,
-    search_themes, uninstall,
+    search_extensions, uninstall,
 };
 pub use settings::Settings;
 pub use theme::{ColorTheme, Rgba, ThemeKind};

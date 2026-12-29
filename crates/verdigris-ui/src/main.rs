@@ -76,6 +76,8 @@ const ACTIVITY_WIDTH: f32 = 48.0;
 const SIDEBAR_WIDTH: f32 = 260.0;
 const PANEL_HEIGHT: f32 = 180.0;
 const TIMELINE_HEIGHT: f32 = 200.0;
+const SECONDARY_WIDTH: f32 = 340.0;
+const SECONDARY_MIN: f32 = 220.0;
 /// Smallest sizes a sash can drag a part to (VS Code: side bar 170).
 const SIDEBAR_MIN: f32 = 170.0;
 const PANEL_MIN: f32 = 80.0;
@@ -103,6 +105,8 @@ struct Config {
     settings: Option<PathBuf>,
     /// Shell for the terminal; `None` is the user's login shell.
     shell: Option<PathBuf>,
+    /// The Claude Code CLI instead of `claude` on PATH (tests): `Some(None)` = not installed.
+    claude: Option<Option<PathBuf>>,
     /// AI settings instead of settings.json and the environment (tests).
     ai: Option<(verdigris_ai::AiConfig, HashMap<String, String>)>,
 }
@@ -155,6 +159,7 @@ const MENUS: [(Menu, &str); 5] = [
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Part {
     Sidebar,
+    Secondary,
     Panel,
     Timeline,
 }
@@ -166,7 +171,30 @@ enum View {
     Search,
     SourceControl,
     Extensions,
+}
+
+/// Views of the secondary side bar (VS Code's auxiliary bar, where its chat lives).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Secondary {
     Chat,
+    Claude,
+}
+
+/// Where a terminal lives: the panel's TERMINAL tab, or Claude Code in the
+/// secondary side bar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Pane {
+    Panel,
+    Claude,
+}
+
+/// One terminal and the grid its area fits.
+#[derive(Default)]
+struct TermPane {
+    term: Option<Terminal>,
+    /// Bumped per spawn, so output of a closed terminal is dropped.
+    id: u64,
+    grid: (u16, u16),
 }
 
 /// Everything a menu item, palette command or shortcut can do; all go through `perform`.
@@ -194,6 +222,10 @@ enum Action {
     ShowSourceControl,
     ShowExtensions,
     ShowChat,
+    ShowClaudeCode,
+    ToggleSecondarySidebar,
+    ToggleStatusBar,
+    CustomizeLayout,
     QuickOpen,
     CommandPalette,
     GoToDefinition,
@@ -235,13 +267,21 @@ fn menu_items(menu: Menu) -> &'static [(&'static str, &'static str, Action)] {
             ("Source Control", "Shift+G", Action::ShowSourceControl),
             ("Extensions", "Shift+X", Action::ShowExtensions),
             ("Chat", "Ctrl+Alt+I", Action::ShowChat),
+            ("Claude Code", "", Action::ShowClaudeCode),
+            ("Customize Layout...", "", Action::CustomizeLayout),
             ("Toggle Primary Side Bar", "B", Action::ToggleSidebar),
             (
                 "Toggle Primary Side Bar Position",
                 "",
                 Action::ToggleSidebarPosition,
             ),
+            (
+                "Toggle Secondary Side Bar",
+                "Ctrl+Alt+B",
+                Action::ToggleSecondarySidebar,
+            ),
             ("Toggle Panel", "J", Action::TogglePanel),
+            ("Toggle Status Bar", "", Action::ToggleStatusBar),
             ("Terminal", "Ctrl+`", Action::ToggleTerminal),
         ],
         Menu::Go => &[
@@ -293,6 +333,10 @@ fn shortcut_action(key: &Key, m: Modifiers) -> Option<Action> {
             Action::NextTab
         }),
         Key::Named(Named::F1) => Some(Action::CommandPalette),
+        // VS Code's secondary side bar: Ctrl+Alt+B.
+        Key::Character(c) if m.control() && m.alt() && c.eq_ignore_ascii_case("b") => {
+            Some(Action::ToggleSecondarySidebar)
+        }
         // VS Code's chat: Ctrl+Alt+I.
         Key::Character(c) if m.control() && m.alt() && c.eq_ignore_ascii_case("i") => {
             Some(Action::ShowChat)
@@ -406,14 +450,18 @@ struct App {
     /// The Go to Definition request still wanted (newer ones replace it).
     definition_request: Option<u64>,
     panel_tab: PanelTab,
-    /// The integrated terminal, started the first time it is shown.
-    terminal: Option<Terminal>,
-    /// Bumped per spawned terminal, so output of a closed one is dropped.
-    terminal_id: u64,
-    /// Keys go to the terminal (from a click in it until a click in the editor).
-    terminal_focused: bool,
-    /// Rows and columns that fit the terminal area, from its last layout.
-    terminal_grid: (u16, u16),
+    /// The panel's terminal and Claude Code's, each started when first shown.
+    panel_term: TermPane,
+    claude_term: TermPane,
+    /// The terminal that gets the keys (from a click in it until a click in the editor).
+    focus_pane: Option<Pane>,
+    /// Claude Code wasn't found on PATH when last opened.
+    claude_missing: bool,
+    /// The secondary side bar, opposite the primary one.
+    secondary: bool,
+    secondary_view: Secondary,
+    secondary_width: f32,
+    status_bar: bool,
     completion: Option<CompletionPopup>,
     /// Ask for completions after this update's changes reach the server.
     completion_wanted: bool,
@@ -499,13 +547,14 @@ enum Message {
     /// A file icon theme finished loading; `true` saves it as the user's choice.
     IconThemeLoaded(IconThemeEntry, Result<Arc<IconTheme>, String>, bool),
     SettingsSaved(Result<(), String>),
-    TerminalEvent(u64, verdigris_terminal::Event),
-    /// The terminal area was laid out at this size.
-    TerminalArea(iced::Size),
-    TerminalFocus,
-    /// Mouse wheel over the terminal, in lines (positive = back in history).
-    TerminalScroll(f32),
-    TerminalPaste(Option<String>),
+    TerminalEvent(Pane, u64, verdigris_terminal::Event),
+    /// A terminal area was laid out at this size.
+    TerminalArea(Pane, iced::Size),
+    TerminalFocus(Pane),
+    /// Mouse wheel over a terminal, in lines (positive = back in history).
+    TerminalScroll(Pane, f32),
+    TerminalPaste(Pane, Option<String>),
+    ShowSecondary(Secondary),
     ChatInput(String),
     ChatSend,
     ChatStop,
@@ -638,10 +687,20 @@ impl App {
             diagnostics: Default::default(),
             definition_request: None,
             panel_tab: PanelTab::Problems,
-            terminal: None,
-            terminal_id: 0,
-            terminal_focused: false,
-            terminal_grid: (24, 80),
+            panel_term: TermPane {
+                grid: (24, 80),
+                ..TermPane::default()
+            },
+            claude_term: TermPane {
+                grid: (40, 60),
+                ..TermPane::default()
+            },
+            focus_pane: None,
+            claude_missing: false,
+            secondary: false,
+            secondary_view: Secondary::Chat,
+            secondary_width: SECONDARY_WIDTH,
+            status_bar: true,
             completion: None,
             completion_wanted: false,
             hover: None,
@@ -740,7 +799,7 @@ impl App {
                 }
                 self.load_icon_theme(entry, false)
             }
-            None => Task::none(),
+            Some(QuickPick::Layout) | None => Task::none(),
         }
     }
 
@@ -765,7 +824,7 @@ impl App {
                 self.icon_loading = None;
                 self.icon_theme = before;
             }
-            None => {}
+            Some(QuickPick::Layout) | None => {}
         }
         was_open
     }
@@ -923,7 +982,7 @@ impl App {
                 Task::none()
             }
             Message::EditorPress(point, modifiers) => {
-                self.terminal_focused = false;
+                self.focus_pane = None;
                 self.completion = None;
                 self.hover = None;
                 self.signature = None;
@@ -951,12 +1010,17 @@ impl App {
             }
             Message::Escape => {
                 // Escape belongs to the shell (vim!) unless a popup is open over it.
-                if self.terminal_has_keys()
+                if let Some(pane) = self.focused_pane()
                     && self.save_as.is_none()
                     && self.vsix.is_none()
                     && self.menu.is_none()
                 {
-                    return self.terminal_key(&Key::Named(Named::Escape), Modifiers::empty(), None);
+                    return self.terminal_key(
+                        pane,
+                        &Key::Named(Named::Escape),
+                        Modifiers::empty(),
+                        None,
+                    );
                 }
                 if self.completion.take().is_some()
                     || self.hover.take().is_some()
@@ -1063,6 +1127,9 @@ impl App {
                 ) else {
                     return Task::none();
                 };
+                if !listing.theme {
+                    return Task::none(); // code extensions can't run yet (no extension host)
+                }
                 self.market.installing = Some(listing.id.clone());
                 self.market.notice = None;
                 Task::perform(
@@ -1129,42 +1196,48 @@ impl App {
                 self.market.installed = list;
                 Task::none()
             }
-            Message::TerminalEvent(id, event) => {
-                if id == self.terminal_id
-                    && let Some(term) = &mut self.terminal
+            Message::TerminalEvent(pane, id, event) => {
+                let tp = self.pane_mut(pane);
+                if id == tp.id
+                    && let Some(term) = &mut tp.term
                 {
                     term.feed(&event);
                 }
                 Task::none()
             }
-            Message::TerminalArea(size) => {
-                self.terminal_grid = term_view::grid(size.width, size.height, self.char_width);
-                let (rows, cols) = self.terminal_grid;
-                if let Some(term) = &mut self.terminal
-                    && let Err(e) = term.resize(rows, cols)
+            Message::TerminalArea(pane, size) => {
+                let grid = term_view::grid(size.width, size.height, self.char_width);
+                let tp = self.pane_mut(pane);
+                tp.grid = grid;
+                if let Some(term) = &mut tp.term
+                    && let Err(e) = term.resize(grid.0, grid.1)
                 {
                     self.log(e.to_string());
                 }
                 Task::none()
             }
-            Message::TerminalFocus => {
-                self.terminal_focused = true;
+            Message::TerminalFocus(pane) => {
+                self.focus_pane = Some(pane);
                 Task::none()
             }
-            Message::TerminalScroll(lines) => {
-                if let Some(term) = &mut self.terminal {
+            Message::TerminalScroll(pane, lines) => {
+                if let Some(term) = &mut self.pane_mut(pane).term {
                     term.scroll(lines.round() as i32);
                 }
                 Task::none()
             }
-            Message::TerminalPaste(text) => {
-                if let (Some(text), Some(term)) = (text, &mut self.terminal)
+            Message::TerminalPaste(pane, text) => {
+                if let (Some(text), Some(term)) = (text, &mut self.pane_mut(pane).term)
                     && let Err(e) = term.paste(&text)
                 {
                     self.log(e.to_string());
                 }
                 Task::none()
             }
+            Message::ShowSecondary(view) => self.perform(match view {
+                Secondary::Chat => Action::ShowChat,
+                Secondary::Claude => Action::ShowClaudeCode,
+            }),
             Message::SettingsSaved(result) => {
                 if let Err(e) = result {
                     self.log(e);
@@ -1307,8 +1380,8 @@ impl App {
             Message::ShowPanel(tab) => {
                 self.show_panel(tab);
                 if tab == PanelTab::Terminal {
-                    self.terminal_focused = true;
-                    return self.ensure_terminal();
+                    self.focus_pane = Some(Pane::Panel);
+                    return self.ensure_terminal(Pane::Panel);
                 }
                 Task::none()
             }
@@ -1356,8 +1429,8 @@ impl App {
                     palette.move_selection(down, len);
                     return self.preview_theme();
                 }
-                if self.terminal_has_keys() {
-                    return self.terminal_key(&key, modifiers, text.as_deref());
+                if let Some(pane) = self.focused_pane() {
+                    return self.terminal_key(pane, &key, modifiers, text.as_deref());
                 }
                 self.hover = None;
                 if let Some(task) = self.completion_key(&key, modifiers) {
@@ -1434,6 +1507,7 @@ impl App {
             Message::Resize(part, size) => {
                 match part {
                     Part::Sidebar => self.sidebar_width = size.max(SIDEBAR_MIN),
+                    Part::Secondary => self.secondary_width = size.max(SECONDARY_MIN),
                     Part::Panel => self.panel_height = size.max(PANEL_MIN),
                     Part::Timeline => self.timeline_height = size.max(TIMELINE_MIN),
                 }
@@ -1559,20 +1633,48 @@ impl App {
             }
             Action::ToggleTerminal => {
                 // Like VS Code: a focused, visible terminal hides; otherwise it is shown and focused.
-                if self.panel && self.panel_tab == PanelTab::Terminal && self.terminal_focused {
+                if self.panel
+                    && self.panel_tab == PanelTab::Terminal
+                    && self.focus_pane == Some(Pane::Panel)
+                {
                     self.panel = false;
-                    self.terminal_focused = false;
+                    self.focus_pane = None;
                     return Task::none();
                 }
                 self.show_panel(PanelTab::Terminal);
-                self.terminal_focused = true;
-                self.ensure_terminal()
+                self.focus_pane = Some(Pane::Panel);
+                self.ensure_terminal(Pane::Panel)
             }
             Action::ShowExplorer => self.show_view(View::Explorer),
             Action::ShowSearch => self.show_view(View::Search),
             Action::ShowSourceControl => self.show_view(View::SourceControl),
             Action::ShowExtensions => self.show_view(View::Extensions),
-            Action::ShowChat => self.show_view(View::Chat),
+            Action::ShowChat => {
+                self.secondary = true;
+                self.secondary_view = Secondary::Chat;
+                operation::focus(chat_view::INPUT_ID)
+            }
+            Action::ShowClaudeCode => {
+                self.secondary = true;
+                self.secondary_view = Secondary::Claude;
+                self.focus_pane = Some(Pane::Claude);
+                self.ensure_terminal(Pane::Claude)
+            }
+            Action::ToggleSecondarySidebar => {
+                self.secondary = !self.secondary;
+                if self.secondary && self.secondary_view == Secondary::Claude {
+                    return self.ensure_terminal(Pane::Claude);
+                }
+                if !self.secondary && self.focus_pane == Some(Pane::Claude) {
+                    self.focus_pane = None;
+                }
+                Task::none()
+            }
+            Action::ToggleStatusBar => {
+                self.status_bar = !self.status_bar;
+                Task::none()
+            }
+            Action::CustomizeLayout => self.open_layout_picker(0),
             Action::QuickOpen => self.open_palette(""),
             Action::FileIconTheme => Task::perform(
                 async {
@@ -1862,7 +1964,7 @@ impl App {
         let query = self.market.query.clone();
         Task::perform(
             async move {
-                verdigris_extensions::search_themes(verdigris_extensions::OPEN_VSX, &query)
+                verdigris_extensions::search_extensions(verdigris_extensions::OPEN_VSX, &query)
                     .map_err(|e| e.to_string())
             },
             move |result| Message::ExtResults(id, result),
@@ -1879,56 +1981,106 @@ impl App {
         )
     }
 
-    fn terminal_has_keys(&self) -> bool {
-        self.terminal_focused
-            && self.panel
-            && self.panel_tab == PanelTab::Terminal
-            && self.palette.is_none()
+    fn pane_mut(&mut self, pane: Pane) -> &mut TermPane {
+        match pane {
+            Pane::Panel => &mut self.panel_term,
+            Pane::Claude => &mut self.claude_term,
+        }
     }
 
-    /// Starts the shell unless one is running (spawned lazily: no process
-    /// exists until the terminal is first shown).
-    fn ensure_terminal(&mut self) -> Task<Message> {
-        if self.terminal.as_ref().is_some_and(|t| !t.exited()) {
+    fn pane(&self, pane: Pane) -> &TermPane {
+        match pane {
+            Pane::Panel => &self.panel_term,
+            Pane::Claude => &self.claude_term,
+        }
+    }
+
+    /// The terminal that takes the keys now, if it has focus and is visible.
+    fn focused_pane(&self) -> Option<Pane> {
+        if self.palette.is_some() {
+            return None;
+        }
+        match self.focus_pane? {
+            Pane::Panel if self.panel && self.panel_tab == PanelTab::Terminal => Some(Pane::Panel),
+            Pane::Claude if self.secondary && self.secondary_view == Secondary::Claude => {
+                Some(Pane::Claude)
+            }
+            _ => None,
+        }
+    }
+
+    /// The Claude Code CLI (`claude` on PATH, `claude.cmd` from npm on Windows).
+    fn claude_program(&self) -> Option<PathBuf> {
+        match &self.config.claude {
+            Some(program) => program.clone(),
+            None => verdigris_terminal::find_program("claude", std::env::var_os("PATH").as_deref()),
+        }
+    }
+
+    /// Starts the pane's program unless it is running (spawned lazily: no
+    /// process exists until the terminal is first shown). The panel runs the
+    /// user's shell; Claude Code runs the `claude` CLI in the workspace.
+    fn ensure_terminal(&mut self, pane: Pane) -> Task<Message> {
+        if self.pane(pane).term.as_ref().is_some_and(|t| !t.exited()) {
             return Task::none();
         }
-        self.terminal_id += 1;
-        let id = self.terminal_id;
+        let program = match pane {
+            Pane::Panel => self.config.shell.clone(),
+            Pane::Claude => match self.claude_program() {
+                Some(claude) => {
+                    self.claude_missing = false;
+                    Some(claude)
+                }
+                None => {
+                    self.claude_missing = true;
+                    return Task::none();
+                }
+            },
+        };
+        let root = self.root();
+        let tp = self.pane_mut(pane);
+        tp.id += 1;
+        let id = tp.id;
+        let (rows, cols) = tp.grid;
         let (tx, rx) = iced::futures::channel::mpsc::unbounded();
-        let (rows, cols) = self.terminal_grid;
-        match Terminal::spawn(
-            self.config.shell.as_deref(),
-            &self.root(),
-            rows,
-            cols,
-            move |event| tx.unbounded_send(event).is_ok(),
-        ) {
+        match Terminal::spawn(program.as_deref(), &root, rows, cols, move |event| {
+            tx.unbounded_send(event).is_ok()
+        }) {
             Ok(term) => {
-                self.terminal = Some(term);
-                Task::run(rx, move |event| Message::TerminalEvent(id, event))
+                self.pane_mut(pane).term = Some(term);
+                Task::run(rx, move |event| Message::TerminalEvent(pane, id, event))
             }
             Err(e) => {
-                self.terminal = None;
+                self.pane_mut(pane).term = None;
                 self.log(e.to_string());
                 Task::none()
             }
         }
     }
 
-    /// A key press while the terminal has focus. Workbench shortcuts VS Code
+    /// A key press while a terminal has focus. Workbench shortcuts VS Code
     /// keeps from the shell (its commandsToSkipShell) still work.
-    fn terminal_key(&mut self, key: &Key, m: Modifiers, text: Option<&str>) -> Task<Message> {
+    fn terminal_key(
+        &mut self,
+        pane: Pane,
+        key: &Key,
+        m: Modifiers,
+        text: Option<&str>,
+    ) -> Task<Message> {
         if let Some(action) = shortcut_action(key, m)
             && matches!(
                 action,
                 Action::QuickOpen
                     | Action::CommandPalette
                     | Action::ToggleSidebar
+                    | Action::ToggleSecondarySidebar
                     | Action::TogglePanel
                     | Action::ToggleTerminal
                     | Action::ShowExplorer
                     | Action::ShowSearch
                     | Action::ShowSourceControl
+                    | Action::ShowExtensions
+                    | Action::ShowChat
                     | Action::NextTab
                     | Action::PrevTab
             )
@@ -1940,16 +2092,16 @@ impl App {
             && m.shift()
             && c.eq_ignore_ascii_case("v")
         {
-            return iced::clipboard::read().map(Message::TerminalPaste);
+            return iced::clipboard::read().map(move |text| Message::TerminalPaste(pane, text));
         }
         let Some((key, mods)) = term_view::key(key, m, text) else {
             return Task::none();
         };
-        // A shell that exited comes back on the next key, as VS Code offers.
-        if self.terminal.as_ref().is_none_or(Terminal::exited) {
-            return self.ensure_terminal();
+        // A program that exited comes back on the next key, as VS Code offers.
+        if self.pane(pane).term.as_ref().is_none_or(Terminal::exited) {
+            return self.ensure_terminal(pane);
         }
-        let Some(term) = &mut self.terminal else {
+        let Some(term) = &mut self.pane_mut(pane).term else {
             return Task::none();
         };
         let Some(bytes) = verdigris_terminal::key_bytes(&key, mods, term.application_cursor())
@@ -1960,6 +2112,35 @@ impl App {
             self.log(e.to_string());
         }
         Task::none()
+    }
+
+    /// Customize Layout: toggles shown as a quick pick that stays open, like VS Code's.
+    fn open_layout_picker(&mut self, selected: usize) -> Task<Message> {
+        let check = |on: bool, label: &str| format!("{} {label}", if on { "✓" } else { "  " });
+        let choices = vec![
+            (check(self.sidebar, "Primary Side Bar"), shortcut_label("B")),
+            (
+                check(self.secondary, "Secondary Side Bar"),
+                shortcut_label("Ctrl+Alt+B"),
+            ),
+            (check(self.panel, "Panel"), shortcut_label("J")),
+            (check(self.status_bar, "Status Bar"), String::new()),
+            (
+                format!(
+                    "   Primary Side Bar Position: {}",
+                    if self.sidebar_right { "Right" } else { "Left" }
+                ),
+                format!(
+                    "move to the {}",
+                    if self.sidebar_right { "left" } else { "right" }
+                ),
+            ),
+        ];
+        self.menu = None;
+        self.close_palette();
+        self.quick_pick = Some(QuickPick::Layout);
+        self.palette = Some(Palette::pick("Customize Layout", choices, selected));
+        operation::focus(palette::INPUT_ID)
     }
 
     fn show_panel(&mut self, tab: PanelTab) {
@@ -2525,7 +2706,6 @@ impl App {
             View::Search => operation::focus(SEARCH_INPUT_ID),
             View::Explorer => Task::none(),
             View::SourceControl => self.refresh_git(),
-            View::Chat => operation::focus(chat_view::INPUT_ID),
             View::Extensions => {
                 let mut tasks = vec![operation::focus(ext_view::INPUT_ID), self.load_installed()];
                 if self.market.results.is_none() && !self.market.searching {
@@ -2557,6 +2737,18 @@ impl App {
         match target {
             Target::Action(action) => self.perform(action),
             Target::File(path) => self.open(&path),
+            Target::Choice(i) if matches!(self.quick_pick, Some(QuickPick::Layout)) => {
+                self.quick_pick = None;
+                let toggle = match i {
+                    0 => Action::ToggleSidebar,
+                    1 => Action::ToggleSecondarySidebar,
+                    2 => Action::TogglePanel,
+                    3 => Action::ToggleStatusBar,
+                    _ => Action::ToggleSidebarPosition,
+                };
+                let task = self.perform(toggle);
+                Task::batch([task, self.open_layout_picker(i)])
+            }
             Target::Choice(i) if matches!(self.quick_pick, Some(QuickPick::IconTheme(_))) => {
                 self.quick_pick = None;
                 let entry = self.icon_choice(i);
@@ -2858,6 +3050,9 @@ impl App {
                 .width(Length::Fill)
                 .into(),
         );
+        if self.secondary {
+            parts.push(self.secondary_view());
+        }
         // VS Code mirrors the whole strip: side bar next to the editor, activity bar at the edge.
         if self.sidebar_right {
             parts.reverse();
@@ -2871,7 +3066,10 @@ impl App {
         // No background fill: the window's clear color is already the editor
         // background (see `theme::iced_theme`), and on the CPU renderer every
         // stacked full-size fill is repainted under scrolled text each frame.
-        let base = container(body.push(self.status_bar()));
+        if self.status_bar {
+            body = body.push(self.status_bar());
+        }
+        let base = container(body);
 
         if let Some((path, _)) = &self.save_as {
             let input = text_input("Path to save to", path)
@@ -2976,16 +3174,60 @@ impl App {
             },
             ..Default::default()
         });
+        // VS Code's layout controls; the side bar icons follow the primary side bar's side.
+        let (left, left_off, right, right_off) = (
+            glyph::SIDEBAR,
+            glyph::SIDEBAR_LEFT_OFF,
+            glyph::SIDEBAR_RIGHT,
+            glyph::SIDEBAR_RIGHT_OFF,
+        );
+        let (primary_on, primary_off, second_on, second_off) = if self.sidebar_right {
+            (right, right_off, left, left_off)
+        } else {
+            (left, left_off, right, right_off)
+        };
+        let control = |glyph: char, on: bool, action: Action, tip: String| {
+            tip_button(icon_button(glyph, on, Message::Action(action)), tip)
+        };
         let toggles = row![
-            icon_button(
-                glyph::SIDEBAR,
-                self.sidebar,
-                Message::Action(Action::ToggleSidebar)
+            control(
+                glyph::LAYOUT,
+                true,
+                Action::CustomizeLayout,
+                "Customize Layout...".into()
             ),
-            icon_button(
-                glyph::PANEL,
+            control(
+                if self.sidebar {
+                    primary_on
+                } else {
+                    primary_off
+                },
+                self.sidebar,
+                Action::ToggleSidebar,
+                format!("Toggle Primary Side Bar ({})", shortcut_label("B"))
+            ),
+            control(
+                if self.panel {
+                    glyph::PANEL
+                } else {
+                    glyph::PANEL_OFF
+                },
                 self.panel,
-                Message::Action(Action::TogglePanel)
+                Action::TogglePanel,
+                format!("Toggle Panel ({})", shortcut_label("J"))
+            ),
+            control(
+                if self.secondary {
+                    second_on
+                } else {
+                    second_off
+                },
+                self.secondary,
+                Action::ToggleSecondarySidebar,
+                format!(
+                    "Toggle Secondary Side Bar ({})",
+                    shortcut_label("Ctrl+Alt+B")
+                )
             ),
             Space::new().width(8),
         ]
@@ -3079,7 +3321,6 @@ impl App {
             item(glyph::SEARCH, View::Search),
             scm,
             item(glyph::EXTENSIONS, View::Extensions),
-            item(glyph::CHAT, View::Chat),
         ])
         .width(ACTIVITY_WIDTH)
         .height(Length::Fill)
@@ -3114,10 +3355,10 @@ impl App {
                         search: Message::ExtSearch,
                         install: Message::ExtInstall,
                         uninstall: Message::ExtUninstall,
+                        open_claude: Message::Action(Action::ShowClaudeCode),
                     },
                 ),
             ),
-            View::Chat => ("CHAT", self.chat_view()),
         };
         let header = container(text(title).size(11).color(theme::colors().fg)).padding([10, 20]);
         let part = container(column![header, body])
@@ -3745,7 +3986,7 @@ impl App {
                 .height(Length::Fill)
                 .width(Length::Fill)
                 .into(),
-            PanelTab::Terminal => self.terminal_view(),
+            PanelTab::Terminal => self.terminal_view(Pane::Panel),
         };
         let part = container(column![header, body].spacing(6))
             .padding([6, 16])
@@ -3758,23 +3999,26 @@ impl App {
         .into()
     }
 
-    fn terminal_view(&self) -> Element<'_, Message> {
-        let body: Element<'_, Message> = match &self.terminal {
+    fn terminal_view(&self, pane: Pane) -> Element<'_, Message> {
+        let focused = self.focus_pane == Some(pane);
+        let ended = match pane {
+            Pane::Panel => "The terminal process exited. Press any key to start a new one.",
+            Pane::Claude => "Claude Code exited. Press any key to start it again.",
+        };
+        let body: Element<'_, Message> = match &self.pane(pane).term {
             Some(term) => {
-                let screen = term_view::view(term, self.terminal_focused);
+                let screen = term_view::view(term, focused);
                 if term.exited() {
                     column![
                         screen,
-                        text("The terminal process exited. Press any key to start a new one.")
-                            .size(12)
-                            .color(theme::colors().description_fg)
+                        text(ended).size(12).color(theme::colors().description_fg)
                     ]
                     .into()
                 } else {
                     screen
                 }
             }
-            None => text("Starting terminal…")
+            None => text("Starting…")
                 .size(12)
                 .color(theme::colors().description_fg)
                 .into(),
@@ -3785,19 +4029,88 @@ impl App {
                 .height(Length::Fill)
                 .style(|_| theme::filled(theme::colors().terminal_bg)),
         )
-        .on_press(Message::TerminalFocus)
-        .on_scroll(|delta| {
+        .on_press(Message::TerminalFocus(pane))
+        .on_scroll(move |delta| {
             let lines = match delta {
                 iced::mouse::ScrollDelta::Lines { y, .. } => y * 3.0,
                 iced::mouse::ScrollDelta::Pixels { y, .. } => y / editor::LINE_HEIGHT,
             };
-            Message::TerminalScroll(lines)
+            Message::TerminalScroll(pane, lines)
         })
         .interaction(iced::mouse::Interaction::Text);
         iced::widget::sensor(area)
-            .on_show(Message::TerminalArea)
-            .on_resize(Message::TerminalArea)
+            .on_show(move |size| Message::TerminalArea(pane, size))
+            .on_resize(move |size| Message::TerminalArea(pane, size))
             .into()
+    }
+
+    /// The secondary side bar: Chat and Claude Code, as tabs over one view.
+    fn secondary_view(&self) -> Element<'_, Message> {
+        let c = theme::colors();
+        let tab = |label: &'static str, view: Secondary| {
+            let on = self.secondary_view == view;
+            let mut title = column![text(label).size(11).color(if on {
+                c.panel_title_fg
+            } else {
+                c.panel_title_inactive_fg
+            })]
+            .spacing(4);
+            if on {
+                title = title.push(
+                    container(Space::new().width(label.len() as f32 * 7.0).height(1))
+                        .style(|_| theme::filled(theme::colors().panel_title_border)),
+                );
+            }
+            mouse_area(title).on_press(Message::ShowSecondary(view))
+        };
+        let header = row![
+            tab("CHAT", Secondary::Chat),
+            tab("CLAUDE CODE", Secondary::Claude),
+            Space::new().width(Length::Fill),
+            icon_button(
+                glyph::CLOSE,
+                false,
+                Message::Action(Action::ToggleSecondarySidebar)
+            )
+        ]
+        .spacing(16)
+        .align_y(Alignment::Start)
+        .padding([8, 12]);
+        let body: Element<'_, Message> = match self.secondary_view {
+            Secondary::Chat => self.chat_view(),
+            Secondary::Claude if self.claude_missing => container(
+                column![
+                    text("Claude Code isn't installed (no `claude` on PATH).")
+                        .size(13)
+                        .color(c.sidebar_fg),
+                    text(
+                        "Install the CLI, then open this view again:\n\
+                         npm install -g @anthropic-ai/claude-code\n\
+                         or see https://docs.claude.com/en/docs/claude-code"
+                    )
+                    .size(12)
+                    .color(c.description_fg),
+                ]
+                .spacing(8),
+            )
+            .padding([4, 12])
+            .into(),
+            Secondary::Claude => self.terminal_view(Pane::Claude),
+        };
+        let part = container(column![header, body])
+            .width(self.secondary_width)
+            .height(Length::Fill)
+            .style(|_| right_bordered(theme::colors().sidebar_bg));
+        // The edge facing the editor is the one to drag.
+        let edge = if self.sidebar_right {
+            Edge::Right
+        } else {
+            Edge::Left
+        };
+        Sash::new(part, edge, self.secondary_width, |w| {
+            Message::Resize(Part::Secondary, w)
+        })
+        .into()
     }
 
     /// Problems panel: one row per diagnostic, click to jump to it.
@@ -4079,6 +4392,7 @@ fn theme_picker_for(dir: &Path) -> Option<Action> {
 enum QuickPick {
     ColorTheme(ThemeEntry),
     IconTheme(Option<(IconThemeEntry, Arc<IconTheme>)>),
+    Layout,
 }
 
 /// VS Code's picker order: dark, light, then high contrast themes.
@@ -4550,6 +4864,28 @@ fn diff_view(diff: &DiffView) -> Element<'_, Message> {
     .into()
 }
 
+/// `content` with VS Code's hover hint under it.
+fn tip_button(content: Element<'static, Message>, tip: String) -> Element<'static, Message> {
+    iced::widget::tooltip(
+        content,
+        container(text(tip).size(12).color(theme::colors().widget_fg))
+            .padding([4, 8])
+            .style(|_| container::Style {
+                background: Some(Background::Color(theme::colors().widget_bg)),
+                border: Border {
+                    color: theme::colors().widget_edge,
+                    width: 1.0,
+                    radius: 4.0.into(),
+                },
+                ..Default::default()
+            }),
+        iced::widget::tooltip::Position::Bottom,
+    )
+    .gap(4)
+    .delay(std::time::Duration::from_millis(500))
+    .into()
+}
+
 fn icon_button(glyph: char, on: bool, message: Message) -> Element<'static, Message> {
     button(icon(glyph, 16).color(if on {
         theme::colors().fg
@@ -4841,24 +5177,27 @@ mod tests {
     fn terminal_opens_lazily_takes_keys_and_toggles() {
         let mut app = app();
         assert!(
-            app.terminal.is_none(),
+            app.panel_term.term.is_none(),
             "no shell until the terminal is shown"
         );
         let _ = app.update(Message::Action(Action::ToggleTerminal));
         assert!(app.panel && app.panel_tab == PanelTab::Terminal);
-        assert!(app.terminal_focused && app.terminal_has_keys());
+        assert!(app.focused_pane() == Some(Pane::Panel));
         #[cfg(unix)]
-        assert!(app.terminal.is_some());
+        assert!(app.panel_term.term.is_some());
         let _ = app.view();
 
         // The panel's size decides the shell's rows and columns.
-        let _ = app.update(Message::TerminalArea(iced::Size::new(
-            app.char_width * 50.0,
-            editor::LINE_HEIGHT * 7.0,
-        )));
-        assert_eq!(app.terminal_grid, (7, 50));
+        let _ = app.update(Message::TerminalArea(
+            Pane::Panel,
+            iced::Size::new(app.char_width * 50.0, editor::LINE_HEIGHT * 7.0),
+        ));
+        assert_eq!(app.panel_term.grid, (7, 50));
         #[cfg(unix)]
-        assert_eq!(app.terminal.as_ref().map(Terminal::size), Some((7, 50)));
+        assert_eq!(
+            app.panel_term.term.as_ref().map(Terminal::size),
+            Some((7, 50))
+        );
 
         // Typing goes to the shell, not to a new editor tab; Escape too.
         press(
@@ -4878,29 +5217,30 @@ mod tests {
             None,
         );
         assert!(app.palette.is_some());
-        assert!(!app.terminal_has_keys(), "the quick input has the keys");
+        assert!(app.focused_pane().is_none(), "the quick input has the keys");
         let _ = app.update(Message::Escape);
         assert!(app.palette.is_none());
 
         // Output of an earlier, replaced terminal is ignored.
-        let stale = app.terminal_id.wrapping_sub(1);
+        let stale = app.panel_term.id.wrapping_sub(1);
         let _ = app.update(Message::TerminalEvent(
+            Pane::Panel,
             stale,
             verdigris_terminal::Event::Exited,
         ));
         #[cfg(unix)]
-        assert!(!app.terminal.as_ref().is_some_and(Terminal::exited));
+        assert!(!app.panel_term.term.as_ref().is_some_and(Terminal::exited));
 
         // A click in the editor takes focus back; Ctrl+` then shows/focuses, then hides.
         let _ = app.update(Message::EditorPress(
             iced::Point::ORIGIN,
             Modifiers::empty(),
         ));
-        assert!(!app.terminal_has_keys());
+        assert!(app.focused_pane().is_none());
         let _ = app.update(Message::Action(Action::ToggleTerminal));
-        assert!(app.panel && app.terminal_focused);
+        assert!(app.panel && app.focus_pane == Some(Pane::Panel));
         let _ = app.update(Message::Action(Action::ToggleTerminal));
-        assert!(!app.panel && !app.terminal_focused);
+        assert!(!app.panel && app.focus_pane.is_none());
     }
 
     /// An app whose AI talks to a closed local port with no key in its environment.
@@ -4923,7 +5263,7 @@ mod tests {
     fn chat_explains_missing_setup_and_keeps_the_question() {
         let mut app = chat_app(verdigris_ai::AiConfig::default());
         let _ = app.update(Message::Action(Action::ShowChat));
-        assert!(app.sidebar && app.view == View::Chat);
+        assert!(app.secondary && app.secondary_view == Secondary::Chat);
         let _ = app.update(Message::ChatInput("why?".into()));
         let _ = app.update(Message::ChatSend);
         assert!(
@@ -5070,21 +5410,154 @@ mod tests {
         );
     }
 
+    #[test]
+    fn customize_layout_toggles_and_stays_open() {
+        let mut app = app();
+        let _ = app.update(Message::Action(Action::CustomizeLayout));
+        let choices = |app: &App| {
+            app.palette
+                .as_ref()
+                .unwrap()
+                .choices
+                .as_ref()
+                .unwrap()
+                .1
+                .clone()
+        };
+        let labels: Vec<String> = choices(&app).into_iter().map(|c| c.0).collect();
+        assert_eq!(labels.len(), 5);
+        assert!(labels[0].starts_with('✓') && labels[0].ends_with("Primary Side Bar"));
+        assert!(
+            !labels[1].starts_with('✓'),
+            "secondary side bar starts hidden"
+        );
+        // Picking toggles and reopens on the same row.
+        app.palette.as_mut().unwrap().selected = 1;
+        let _ = app.update(Message::PaletteSubmit);
+        assert!(app.secondary);
+        assert_eq!(app.palette.as_ref().map(|p| p.selected), Some(1));
+        assert!(choices(&app)[1].0.starts_with('✓'));
+        for row in [3, 4] {
+            app.palette.as_mut().unwrap().selected = row;
+            let _ = app.update(Message::PaletteSubmit);
+        }
+        assert!(!app.status_bar && app.sidebar_right);
+        let _ = app.view();
+        let _ = app.update(Message::Escape);
+        assert!(app.palette.is_none() && app.quick_pick.is_none());
+        assert!(app.secondary, "Escape keeps what was toggled");
+    }
+
+    #[test]
+    fn the_secondary_side_bar_sits_opposite_the_primary() {
+        let mut app = app();
+        assert_eq!(
+            shortcut_action(
+                &Key::Character("b".into()),
+                Modifiers::CTRL | Modifiers::ALT
+            ),
+            Some(Action::ToggleSecondarySidebar)
+        );
+        let _ = app.update(Message::Action(Action::ShowChat));
+        assert!(app.secondary && app.secondary_view == Secondary::Chat);
+        let _ = app.view();
+        let _ = app.update(Message::Action(Action::ToggleSidebarPosition));
+        let _ = app.view();
+        let _ = app.update(Message::Resize(Part::Secondary, 50.0));
+        assert_eq!(app.secondary_width, SECONDARY_MIN);
+        let _ = app.update(Message::Action(Action::ToggleSecondarySidebar));
+        assert!(!app.secondary);
+    }
+
+    #[test]
+    fn claude_code_explains_a_missing_cli() {
+        let mut app = app();
+        app.config.claude = Some(None);
+        let _ = app.update(Message::Action(Action::ShowClaudeCode));
+        assert!(app.secondary && app.secondary_view == Secondary::Claude);
+        assert!(app.claude_missing && app.claude_term.term.is_none());
+        let _ = app.view();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn claude_code_runs_in_its_own_terminal() {
+        let mut app = app();
+        // Any program stands in for the CLI.
+        app.config.claude = Some(Some(PathBuf::from("/bin/sh")));
+        let _ = app.update(Message::ShowSecondary(Secondary::Claude));
+        assert!(!app.claude_missing);
+        assert!(app.claude_term.term.is_some() && app.panel_term.term.is_none());
+        assert_eq!(app.focused_pane(), Some(Pane::Claude));
+        let _ = app.view();
+        // The panel terminal is separate; focus moves between them by click.
+        let _ = app.update(Message::Action(Action::ToggleTerminal));
+        assert!(app.panel_term.term.is_some());
+        assert_eq!(app.focused_pane(), Some(Pane::Panel));
+        let _ = app.update(Message::TerminalFocus(Pane::Claude));
+        assert_eq!(app.focused_pane(), Some(Pane::Claude));
+        let claude = app.claude_term.id;
+        let _ = app.update(Message::TerminalEvent(
+            Pane::Claude,
+            claude,
+            verdigris_terminal::Event::Exited,
+        ));
+        assert!(app.claude_term.term.as_ref().is_some_and(Terminal::exited));
+        assert!(!app.panel_term.term.as_ref().is_some_and(Terminal::exited));
+        // Hiding the side bar takes the keys away from it.
+        let _ = app.update(Message::Action(Action::ToggleSecondarySidebar));
+        assert_eq!(app.focused_pane(), None);
+    }
+
+    #[test]
+    fn only_themes_install_from_open_vsx() {
+        let mut app = app();
+        let listing = |id: &str, theme: bool| verdigris_extensions::Listing {
+            id: id.into(),
+            display_name: id.into(),
+            description: String::new(),
+            version: "1".into(),
+            downloads: 0,
+            verified: true,
+            download_url: format!("{}/api/x", verdigris_extensions::OPEN_VSX),
+            sha256_url: None,
+            theme,
+        };
+        app.ext_search_id = 1;
+        let _ = app.update(Message::ExtResults(
+            1,
+            Ok(vec![
+                listing("anthropic.claude-code", false),
+                listing("ms-python.python", false),
+            ]),
+        ));
+        let _ = app.update(Message::ExtInstall(1));
+        assert!(
+            app.market.installing.is_none(),
+            "code extensions don't install"
+        );
+        app.view = View::Extensions;
+        app.sidebar = true;
+        app.market.query = "claude".into();
+        let _ = app.view();
+    }
+
     #[cfg(unix)]
     #[test]
     fn an_exited_shell_restarts_on_the_next_key() {
         let mut app = app();
         let _ = app.update(Message::Action(Action::ToggleTerminal));
-        let first = app.terminal_id;
+        let first = app.panel_term.id;
         let _ = app.update(Message::TerminalEvent(
+            Pane::Panel,
             first,
             verdigris_terminal::Event::Exited,
         ));
-        assert!(app.terminal.as_ref().is_some_and(Terminal::exited));
+        assert!(app.panel_term.term.as_ref().is_some_and(Terminal::exited));
         let _ = app.view();
         press(&mut app, Key::Named(Named::Enter), Modifiers::empty(), None);
-        assert_eq!(app.terminal_id, first + 1);
-        assert!(app.terminal.as_ref().is_some_and(|t| !t.exited()));
+        assert_eq!(app.panel_term.id, first + 1);
+        assert!(app.panel_term.term.as_ref().is_some_and(|t| !t.exited()));
     }
 
     #[test]
@@ -5163,6 +5636,7 @@ mod tests {
             let _ = app.update(Message::Resize(part, asked));
             let size = match part {
                 Part::Sidebar => app.sidebar_width,
+                Part::Secondary => app.secondary_width,
                 Part::Panel => app.panel_height,
                 Part::Timeline => app.timeline_height,
             };

@@ -300,11 +300,15 @@ pub mod glyph {
     pub const STOP_CIRCLE: char = '\u{eba5}';
     pub const CLEAR_ALL: char = '\u{eabf}';
     pub const FILE: char = '\u{eae9}';
-    pub const CHAT: char = '\u{eac7}';
     pub const EXTENSIONS: char = '\u{eae6}';
     pub const CLOUD_DOWNLOAD: char = '\u{eac2}';
     pub const TRASH: char = '\u{ea81}';
     pub const VERIFIED: char = '\u{ebe9}';
+    pub const LAYOUT: char = '\u{ebeb}';
+    pub const SIDEBAR_LEFT_OFF: char = '\u{ec02}';
+    pub const SIDEBAR_RIGHT: char = '\u{ebf4}';
+    pub const SIDEBAR_RIGHT_OFF: char = '\u{ec00}';
+    pub const PANEL_OFF: char = '\u{ec01}';
 }
 
 pub fn icon<'a>(glyph: char, size: impl Into<iced::Pixels>) -> text::Text<'a> {

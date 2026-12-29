@@ -105,3 +105,10 @@ Crate ini tidak bergantung pada UI. Isinya:
   - Ikon berbasis font (`fontCharacter`, misalnya Seti) dilewati.
   - Ikon PNG belum tampil, karena butuh fitur `image` iced.
   - Ikon belum tampil di Quick Open dan Source Control.
+
+## Tambahan: pencarian semua kategori (2026-12-29)
+
+- **Pencarian dengan kata kunci** mencakup semua kategori. Setiap hasil ditandai apakah termasuk kategori Themes; ini dicek lewat query kedua dengan `category=Themes`.
+- **Tanpa kata kunci**, yang tampil tetap tema terpopuler.
+- **Install** hanya tersedia untuk tema. Ekstensi lain diberi label "Not supported yet" sampai extension host ada.
+- **Claude Code** mendapat tombol "Open Claude Code", yang membuka view native-nya (lihat ADR-0008).
