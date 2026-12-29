@@ -25,6 +25,8 @@ criterion = { version = "0.8.2", default-features = false, features = ["cargo_be
 # `markdown` and `image-without-codecs` (+ `image` below): previews (ADR-0011).
 iced = { version = "0.14.0", default-features = false, features = ["tiny-skia", "crisp", "thread-pool", "x11", "wayland", "advanced", "svg", "markdown", "image-without-codecs"] }
 ignore = "0.4.35"
+# File watching (ADR-0012): inotify / FSEvents / ReadDirectoryChangesW. 8.x: 9.x needs Rust 1.91.
+notify = "8.2.2"
 # Syntax highlighting (ADR-0004). 0.26 is the newest tree-sitter that builds on MSRV 1.88.
 tree-sitter = "0.26.13"
 tree-sitter-highlight = "0.26.13"

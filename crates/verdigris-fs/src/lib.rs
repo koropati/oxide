@@ -9,6 +9,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use verdigris_application::{DirEntry, FileSystem};
 
+mod watch;
+pub use watch::DirWatcher;
+
 /// Never listed: VS Code's default `files.exclude`.
 const ALWAYS_HIDDEN: [&str; 6] = [".git", ".svn", ".hg", ".jj", ".DS_Store", "Thumbs.db"];
 

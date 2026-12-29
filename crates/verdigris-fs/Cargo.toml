@@ -8,6 +8,7 @@ rust-version.workspace = true
 
 [dependencies]
 ignore.workspace = true
+notify.workspace = true
 verdigris-application.workspace = true
 
 [lints]

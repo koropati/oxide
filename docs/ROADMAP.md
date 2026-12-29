@@ -23,7 +23,7 @@ Legenda: ✅ selesai · ⏳ berikutnya · ☐ belum
 - ✅ Port `FileSystem` di application + adapter `verdigris-fs` (sinkron, dijalankan di luar UI thread; lihat ADR-0002): buka/simpan UTF-8 ± BOM, deteksi line ending + `InsertNewline`, save atomik (temp + fsync + rename, symlink diikuti, permission dipertahankan, file read-only ditolak), CLI `save`
 - ☐ Encoding non-UTF-8 (UTF-16, legacy) via `encoding_rs`: saat ini ditolak dengan error, bukan dirusak
 - ✅ Project tree: `list_dir` lazy satu level per folder, urut folder dulu lalu nama (case-insensitive); entri gitignore (`.gitignore`, `.ignore`, `.git/info/exclude`, global excludes via crate `ignore`) tetap tampil dengan tanda `ignored` seperti VS Code; `.git`/`.svn`/`.hg`/`.jj`/`.DS_Store`/`Thumbs.db` disembunyikan (default `files.exclude` VS Code); CLI `tree <dir> [depth]`
-- ☐ File watcher (`notify`): dipindah ke Fase 2, karena konsumen pertamanya adalah panel file tree di UI
+- ✅ File watcher (`notify`): dipindah ke Fase 2 dan selesai di sana (ADR-0012)
 - ✅ Benchmark criterion: buka/simpan/edit file 100 MB, 10k cursor, plus puncak RSS CLI ([hasil](benchmarks/fase-1.md)); menemukan dan memperbaiki pemetaan cursor O(n²) (140 ms → 2,6 ms untuk 10k cursor)
 - ☐ Streaming baca/tulis untuk file sangat besar (puncak memori saat ini ~2× ukuran file)
 
@@ -53,13 +53,15 @@ Legenda: ✅ selesai · ⏳ berikutnya · ☐ belum
   - menu Selection
 - ☐ Find lanjutan: regex, preserve case, cari di dalam seleksi, riwayat pencarian; Go to Symbol (Ctrl+Shift+O, LSP documentSymbol)
 - ☐ Split lanjutan: grid campuran (kanan dan bawah sekaligus), drag tab antar group, ukuran group bisa di-drag, kursor terpisah per group
-- ☐ Simpan layout (ukuran dan posisi bagian) antar sesi
+- ✅ Pulihkan sesi per folder seperti VS Code: file yang terbuka beserta kursornya, scroll file aktif, folder Explorer yang terbuka, layout (side bar, panel, secondary side bar, status bar, ukuran); disimpan saat jendela ditutup di `sessions.json` (30 folder terakhir)
+- ☐ Sesi lanjutan: split group dan scroll semua tab, hot exit (perubahan yang belum disimpan ikut dipulihkan), ukuran jendela
 - ✅ Terminal terintegrasi ([ADR-0008](adr/0008-integrated-terminal.md)): shell login di pseudo-terminal (ConPTY di Windows), tab TERMINAL di panel (Ctrl+`), warna ANSI/256/truecolor dari tema, ukuran mengikuti panel, scrollback, paste Ctrl+Shift+V, di-spawn saat pertama dibuka
 - ✅ View Claude Code: CLI `claude` di terminal secondary side bar ([ADR-0008](adr/0008-integrated-terminal.md))
 - ✅ Panel Claude Code seperti ekstensi VS Code ([ADR-0010](adr/0010-claude-code-panel.md)): CLI `claude` lewat stream-json, kartu tool, pertanyaan izin, mode, model, konteks file/seleksi, riwayat sesi dan resume
 - ☐ Claude Code lanjutan: streaming per token, diff Edit di editor, server MCP IDE, lampiran gambar
 - ☐ Terminal lanjutan: seleksi dan copy, beberapa terminal, mouse reporting
-- ☐ File watcher (`notify`), dialog file native
+- ✅ File watcher (ADR-0012): tab tanpa perubahan yang belum disimpan mengikuti isi disk (satu edit minimal yang bisa di-undo), Explorer, daftar Quick Open, dan status Git ikut diperbarui; hanya folder yang terlihat yang dipantau, tanpa rekursi
+- ☐ Dialog konflik saat save bila file berubah di disk, penanda tab "(deleted)", dialog file native
 - ✅ Syntax highlighting tree-sitter (Rust, TOML, JSON, Python, JS/JSX, TS/TSX, Bash) dengan warna token VS Code, per jendela layar ([ADR-0004](adr/0004-syntax-highlighting.md)); ketik 6,4 ms/frame
 - ✅ Regresi scroll diperbaiki: 89,5 → 20,8 ms/frame di 1080p (editor lama 18,3 ms). Penyebab: dua lapisan latar penuh di bawah teks yang di-scroll; renderer CPU mengisinya ulang tiap frame. Latar editor kini jadi warna dasar jendela (tema)
 - ✅ Integrasi git lewat CLI `git` ([ADR-0005](adr/0005-git-cli.md)): warna dan huruf status di Explorer (folder ikut berwarna), branch di status bar, view Source Control (Ctrl+Shift+G: stage/unstage per file atau semua, commit), Timeline riwayat file aktif di bawah Explorer
