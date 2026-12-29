@@ -43,6 +43,11 @@ pub struct RepoStatus {
     pub root: PathBuf,
     /// Branch name, or `None` when HEAD is detached.
     pub branch: Option<String>,
+    /// The branch it tracks (e.g. "origin/main"), if any.
+    pub upstream: Option<String>,
+    /// Commits not yet pushed, and not yet pulled.
+    pub ahead: usize,
+    pub behind: usize,
     pub changes: Vec<FileChange>,
 }
 
@@ -86,6 +91,15 @@ pub struct Commit {
     pub subject: String,
 }
 
+/// A branch for Checkout to...
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Branch {
+    /// "main", or "origin/main" for a remote-tracking one.
+    pub name: String,
+    pub remote: bool,
+    pub current: bool,
+}
+
 /// Port implemented by `verdigris-git`.
 pub trait VersionControl {
     /// `Ok(None)` when `dir` is not inside a repository.
@@ -98,6 +112,73 @@ pub trait VersionControl {
     fn original(&self, file: &Path, revision: Revision) -> io::Result<Option<String>>;
     /// Newest first, following renames.
     fn history(&self, dir: &Path, file: &Path, limit: usize) -> io::Result<Vec<Commit>>;
+    /// Local branches, then remote-tracking ones.
+    fn branches(&self, dir: &Path) -> io::Result<Vec<Branch>>;
+    /// Switch to a branch; a remote one gets a local branch tracking it.
+    fn checkout(&self, dir: &Path, branch: &Branch) -> io::Result<()>;
+    /// Create `name` from HEAD and switch to it.
+    fn create_branch(&self, dir: &Path, name: &str) -> io::Result<()>;
+    /// Pull, push or fetch; returns the VCS's last line of output.
+    fn sync(&self, dir: &Path, op: SyncOp) -> io::Result<String>;
+    /// Throw away unstaged changes to these tracked files.
+    fn restore(&self, dir: &Path, paths: &[PathBuf]) -> io::Result<()>;
+    /// Delete these untracked files.
+    fn clean(&self, dir: &Path, paths: &[PathBuf]) -> io::Result<()>;
+}
+
+/// What `VersionControl::sync` does with the remote.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SyncOp {
+    Pull,
+    Push,
+    /// Push a branch without an upstream yet, and track it (VS Code's Publish Branch).
+    Publish,
+    Fetch,
+}
+
+/// Push, publishing the branch first when it has no upstream yet.
+pub fn push(vcs: &impl VersionControl, dir: &Path, status: &RepoStatus) -> io::Result<String> {
+    let op = if status.upstream.is_some() {
+        SyncOp::Push
+    } else {
+        SyncOp::Publish
+    };
+    vcs.sync(dir, op)
+}
+
+/// A new branch name the VCS won't read as an option or reject outright.
+pub fn create_branch(vcs: &impl VersionControl, dir: &Path, name: &str) -> io::Result<()> {
+    let name = name.trim();
+    if name.is_empty() || name.starts_with('-') || name.contains(char::is_whitespace) {
+        return Err(io::Error::other(format!(
+            "'{name}' is not a valid branch name"
+        )));
+    }
+    vcs.create_branch(dir, name)
+}
+
+/// Discard Changes: unstaged edits to tracked files are thrown away and
+/// untracked files deleted, as VS Code does (after asking).
+pub fn discard_changes(
+    vcs: &impl VersionControl,
+    dir: &Path,
+    status: &RepoStatus,
+    paths: &[PathBuf],
+) -> io::Result<()> {
+    let untracked = |p: &PathBuf| {
+        status
+            .changes
+            .iter()
+            .any(|c| c.path == *p && c.unstaged == Some(ChangeKind::Untracked))
+    };
+    let (new, tracked): (Vec<PathBuf>, Vec<PathBuf>) = paths.iter().cloned().partition(untracked);
+    if !tracked.is_empty() {
+        vcs.restore(dir, &tracked)?;
+    }
+    if !new.is_empty() {
+        vcs.clean(dir, &new)?;
+    }
+    Ok(())
 }
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
@@ -138,6 +219,12 @@ mod tests {
     #[derive(Default)]
     struct FakeVcs(RefCell<Vec<String>>);
 
+    impl FakeVcs {
+        fn calls(&self) -> Vec<String> {
+            self.0.borrow().clone()
+        }
+    }
+
     impl VersionControl for FakeVcs {
         fn status(&self, _dir: &Path) -> io::Result<Option<RepoStatus>> {
             Ok(None)
@@ -158,12 +245,40 @@ mod tests {
         fn history(&self, _dir: &Path, _file: &Path, _limit: usize) -> io::Result<Vec<Commit>> {
             Ok(Vec::new())
         }
+        fn branches(&self, _dir: &Path) -> io::Result<Vec<Branch>> {
+            Ok(Vec::new())
+        }
+        fn checkout(&self, _dir: &Path, branch: &Branch) -> io::Result<()> {
+            self.0
+                .borrow_mut()
+                .push(format!("checkout {}", branch.name));
+            Ok(())
+        }
+        fn create_branch(&self, _dir: &Path, name: &str) -> io::Result<()> {
+            self.0.borrow_mut().push(format!("branch {name}"));
+            Ok(())
+        }
+        fn sync(&self, _dir: &Path, op: SyncOp) -> io::Result<String> {
+            self.0.borrow_mut().push(format!("{op:?}"));
+            Ok(String::new())
+        }
+        fn restore(&self, _dir: &Path, paths: &[PathBuf]) -> io::Result<()> {
+            self.0.borrow_mut().push(format!("restore {paths:?}"));
+            Ok(())
+        }
+        fn clean(&self, _dir: &Path, paths: &[PathBuf]) -> io::Result<()> {
+            self.0.borrow_mut().push(format!("clean {paths:?}"));
+            Ok(())
+        }
     }
 
     fn status() -> RepoStatus {
         RepoStatus {
             root: "/r".into(),
             branch: Some("main".into()),
+            upstream: None,
+            ahead: 0,
+            behind: 0,
             changes: vec![
                 FileChange {
                     path: "/r/a.rs".into(),
@@ -206,6 +321,43 @@ mod tests {
         ); // staged only
         assert_eq!(s.decoration(Path::new("/r/clean.rs")), None);
         assert_eq!(ChangeKind::Untracked.letter(), 'U');
+    }
+
+    #[test]
+    fn discard_restores_tracked_files_and_cleans_untracked_ones() {
+        let vcs = FakeVcs::default();
+        let paths = [PathBuf::from("/r/a.rs"), PathBuf::from("/r/new.rs")];
+        discard_changes(&vcs, Path::new("/r"), &status(), &paths).unwrap();
+        assert_eq!(
+            vcs.calls(),
+            [r#"restore ["/r/a.rs"]"#, r#"clean ["/r/new.rs"]"#]
+        );
+        let vcs = FakeVcs::default();
+        discard_changes(&vcs, Path::new("/r"), &status(), &paths[..1]).unwrap();
+        assert_eq!(vcs.calls().len(), 1, "no clean without untracked files");
+    }
+
+    #[test]
+    fn push_publishes_a_branch_without_upstream_and_names_are_checked() {
+        let vcs = FakeVcs::default();
+        push(&vcs, Path::new("/r"), &status()).unwrap();
+        let tracked = RepoStatus {
+            upstream: Some("origin/main".into()),
+            ..status()
+        };
+        push(&vcs, Path::new("/r"), &tracked).unwrap();
+        assert_eq!(vcs.calls(), ["Publish", "Push"]);
+        for bad in ["", "  ", "-f", "a b"] {
+            assert!(
+                create_branch(&vcs, Path::new("/r"), bad).is_err(),
+                "{bad:?}"
+            );
+        }
+        create_branch(&vcs, Path::new("/r"), " feat/x ").unwrap();
+        assert_eq!(
+            vcs.calls().last().map(String::as_str),
+            Some("branch feat/x")
+        );
     }
 
     #[test]
