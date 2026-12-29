@@ -44,6 +44,14 @@ Legenda: ✅ selesai · ⏳ berikutnya · ☐ belum
 - ✅ Kontrol layout di title bar seperti VS Code (Customize Layout, toggle primary/secondary side bar dan panel, dengan tooltip), secondary side bar (Ctrl+Alt+B) berisi Chat dan Claude Code, toggle status bar
 - ✅ Title bar kustom seperti VS Code (Linux/Windows): tanpa dekorasi sistem, tombol minimize/maximize/close sendiri, drag dan double-click maximize, resize dari tepi dan sudut; macOS memakai traffic lights di atas title bar transparan
 - ✅ Split editor seperti VS Code: Split Editor Right (Ctrl+\\) dan Down (Alt pada tombol split), sampai 4 group dengan tab, scroll, dan breadcrumb sendiri; file yang sama di dua group berbagi satu dokumen; Ctrl+1–4 pindah group; group kosong tertutup
+- ✅ Dasar-dasar mengedit seperti VS Code:
+  - **Find/Replace** di file aktif (Ctrl+F / Ctrl+H, F3, Match Case, Whole Word, Replace All sebagai satu langkah undo, hasil disorot di editor);
+  - **Go to Line** (Ctrl+G, `:` di Quick Open);
+  - **perintah baris:** toggle comment per bahasa (Ctrl+/), pindah/duplikat/hapus baris (Alt+↑/↓, Shift+Alt+↑/↓, Ctrl+Shift+K), indent/outdent (Tab/Shift+Tab);
+  - **auto-close** bracket dan tanda kutip;
+  - **Ctrl+D / Ctrl+Shift+L;**
+  - menu Selection
+- ☐ Find lanjutan: regex, preserve case, cari di dalam seleksi, riwayat pencarian; Go to Symbol (Ctrl+Shift+O, LSP documentSymbol)
 - ☐ Split lanjutan: grid campuran (kanan dan bawah sekaligus), drag tab antar group, ukuran group bisa di-drag, kursor terpisah per group
 - ☐ Simpan layout (ukuran dan posisi bagian) antar sesi
 - ✅ Terminal terintegrasi ([ADR-0008](adr/0008-integrated-terminal.md)): shell login di pseudo-terminal (ConPTY di Windows), tab TERMINAL di panel (Ctrl+`), warna ANSI/256/truecolor dari tema, ukuran mengikuti panel, scrollback, paste Ctrl+Shift+V, di-spawn saat pertama dibuka

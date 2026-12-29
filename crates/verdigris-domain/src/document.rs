@@ -147,12 +147,45 @@ impl Document {
         self.record(tx, Some(group))
     }
 
+    /// Like [`Document::apply`], but the cursors end up at `after` (offsets in the
+    /// edited text) instead of where the edit pushes them: moved or copied lines
+    /// take their cursors along. `group` works as in [`Document::apply_grouped`].
+    /// Nothing changes if `after` is out of bounds.
+    pub fn apply_selecting(
+        &mut self,
+        tx: Transaction,
+        group: Option<UndoGroup>,
+        after: Selections,
+    ) -> Result<()> {
+        self.record_selecting(tx, group, Some(after))
+    }
+
     fn record(&mut self, tx: Transaction, group: Option<UndoGroup>) -> Result<()> {
+        self.record_selecting(tx, group, None)
+    }
+
+    fn record_selecting(
+        &mut self,
+        tx: Transaction,
+        group: Option<UndoGroup>,
+        after: Option<Selections>,
+    ) -> Result<()> {
         if tx.is_empty() {
-            return Ok(());
+            return match after {
+                Some(after) => self.set_selections(after),
+                None => Ok(()),
+            };
         }
         let inverse = self.buffer.apply(&tx)?;
-        let after = self.selections.map(&tx);
+        let after = match after {
+            Some(after) if after.max_offset() > self.buffer.len_chars() => {
+                let (offset, len) = (after.max_offset(), self.buffer.len_chars());
+                self.buffer.apply(&inverse)?;
+                return Err(DomainError::OutOfBounds { offset, len });
+            }
+            Some(after) => after,
+            None => self.selections.map(&tx),
+        };
         let before = std::mem::replace(&mut self.selections, after.clone());
         match self.undo.last_mut() {
             Some(rev) if group.is_some() && group == self.open_group => {
@@ -369,6 +402,25 @@ mod tests {
         );
         // UTF-16 LE BOM is not UTF-8.
         assert!(Document::from_bytes(b"\xFF\xFEa\x00").is_err());
+    }
+
+    #[test]
+    fn apply_selecting_places_cursors_and_undoes_in_one_step() {
+        let mut d = Document::new("ab");
+        let tx = || Transaction::new(vec![Edit::insert(0, "xy")]).unwrap();
+        d.apply_selecting(tx(), None, Selections::single(Selection::new(0, 2)))
+            .unwrap();
+        assert_eq!(d.buffer().to_string(), "xyab");
+        assert_eq!(d.selections().as_slice(), &[Selection::new(0, 2)]);
+        d.undo().unwrap();
+        d.redo().unwrap();
+        assert_eq!(d.selections().as_slice(), &[Selection::new(0, 2)]);
+        // Out of bounds afterwards: the text is left as it was.
+        assert_eq!(
+            d.apply_selecting(tx(), None, Selections::single(Selection::cursor(99))),
+            Err(DomainError::OutOfBounds { offset: 99, len: 6 })
+        );
+        assert_eq!(d.buffer().to_string(), "xyab");
     }
 
     #[test]

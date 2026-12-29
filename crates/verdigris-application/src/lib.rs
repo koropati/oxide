@@ -2,6 +2,7 @@
 //! through [`execute`]; they never build transactions themselves.
 
 mod assistant;
+mod editing;
 mod files;
 mod language;
 mod line_diff;
@@ -25,7 +26,10 @@ pub use language::{
 pub use line_diff::{
     DiffLine, DiffLineKind, LineChange, LineChangeKind, line_changes, quick_diff, unified_diff,
 };
-pub use search::{MAX_FILES, SearchHit, fuzzy_match, replace_in_document, replace_in_file, search};
+pub use search::{
+    FindOptions, MAX_FILES, SearchHit, find_in_document, fuzzy_match, replace_in_document,
+    replace_in_file, replace_matches, search,
+};
 pub use syntax::{
     ByteToken, Highlighted, LineSpans, SyntaxHighlighter, TokenKind, highlight_window, line_spans,
 };
@@ -87,18 +91,53 @@ pub enum Command {
     SelectWordAt(usize),
     Undo,
     Redo,
+    /// Alt+Up/Down: move the selected lines.
+    MoveLines {
+        down: bool,
+    },
+    /// Shift+Alt+Up/Down: duplicate the selected lines.
+    CopyLines {
+        down: bool,
+    },
+    /// Ctrl+Shift+K.
+    DeleteLines,
+    /// Tab with this indentation unit (e.g. four spaces).
+    Tab(String),
+    /// Shift+Tab with this tab width.
+    Outdent(usize),
+    /// Ctrl+/ with the language's line comment, or its block comment pair when
+    /// it has no line comment.
+    ToggleComment {
+        line: Option<String>,
+        block: Option<(String, String)>,
+    },
+    /// Ctrl+D.
+    AddNextOccurrence,
+    /// Ctrl+Shift+L.
+    SelectAllOccurrences,
+    /// The find widget's Replace All: replace these char ranges as one step.
+    ReplaceAll {
+        ranges: Vec<Range<usize>>,
+        text: String,
+    },
 }
 
 pub fn execute(doc: &mut Document, cmd: Command) -> Result<()> {
     let sels = doc.selections().clone();
     match cmd {
-        Command::Type(text) => insert(doc, &text, Some(UndoGroup::Typing)),
+        Command::Type(text) => {
+            if editing::type_paired(doc, &text)? {
+                return Ok(());
+            }
+            insert(doc, &text, Some(UndoGroup::Typing))
+        }
         Command::InsertText(text) => insert(doc, &text, None),
         Command::InsertNewline => {
             execute(doc, Command::InsertText(doc.line_ending().as_str().into()))
         }
         Command::DeleteBackward => delete(doc, Some(UndoGroup::Deleting), |b, s| {
-            b.prev_boundary(s.head)..s.head
+            let end = s.head + usize::from(editing::pair_around(b, s.head));
+            b.prev_boundary(s.head)..end
         }),
         Command::DeleteForward => delete(doc, Some(UndoGroup::Deleting), |b, s| {
             s.head..b.next_boundary(s.head)
@@ -137,6 +176,19 @@ pub fn execute(doc: &mut Document, cmd: Command) -> Result<()> {
         }
         Command::Undo => doc.undo().map(drop),
         Command::Redo => doc.redo().map(drop),
+        Command::MoveLines { down } => editing::move_lines(doc, down),
+        Command::CopyLines { down } => editing::copy_lines(doc, down),
+        Command::DeleteLines => editing::delete_lines(doc),
+        Command::Tab(unit) => editing::tab(doc, &unit),
+        Command::Outdent(width) => editing::outdent(doc, width),
+        Command::ToggleComment { line, block } => editing::toggle_comment(
+            doc,
+            line.as_deref(),
+            block.as_ref().map(|(o, c)| (o.as_str(), c.as_str())),
+        ),
+        Command::AddNextOccurrence => editing::add_next_occurrence(doc),
+        Command::SelectAllOccurrences => editing::select_all_occurrences(doc),
+        Command::ReplaceAll { ranges, text } => search::replace_matches(doc, &ranges, &text),
     }
 }
 

@@ -69,7 +69,9 @@ pub fn key_command(key: &Key, m: Modifiers, text: Option<&str>) -> Option<Comman
                 Command::DeleteForward
             }),
             Named::Enter => Some(Command::InsertNewline),
-            Named::Tab if !m.control() => Some(Command::Type("    ".into())),
+            // LIMIT: four spaces; read editor.tabSize/insertSpaces from settings.json.
+            Named::Tab if !m.control() && m.shift() => Some(Command::Outdent(4)),
+            Named::Tab if !m.control() => Some(Command::Tab("    ".into())),
             Named::Space if !primary => Some(Command::Type(" ".into())),
             _ => None,
         },
@@ -121,6 +123,9 @@ pub struct Marks<'m> {
     /// Quick diff against the staged copy, sorted by line.
     pub changes: &'m [LineChange],
     pub diagnostics: &'m [Diagnostic],
+    /// Find widget matches (char ranges, sorted) and the current one's index.
+    pub found: &'m [std::ops::Range<usize>],
+    pub current: Option<usize>,
 }
 
 /// Char ranges on `line` to underline, with their severity. Hints get none
@@ -153,6 +158,33 @@ fn squiggles(
                 (false, false) => a.saturating_sub(1)..len,
             };
             (range, d.severity)
+        })
+        .filter(|(r, _)| !r.is_empty())
+        .collect()
+}
+
+/// Find matches on `line`, as char ranges within it, flagged when current.
+fn matches_on(
+    doc: &Document,
+    found: &[std::ops::Range<usize>],
+    current: Option<usize>,
+    line: usize,
+) -> Vec<(std::ops::Range<usize>, bool)> {
+    if found.is_empty() {
+        return Vec::new();
+    }
+    let b = doc.buffer();
+    let start = b.char_at(LineCol { line, col: 0 });
+    let end = start + b.line_len(line);
+    let first = found.partition_point(|r| r.end <= start);
+    found[first..]
+        .iter()
+        .enumerate()
+        .take_while(|(_, r)| r.start < end || (r.start == end && r.is_empty()))
+        .map(|(i, r)| {
+            let a = r.start.max(start) - start;
+            let z = r.end.min(end) - start;
+            (a..z, current == Some(first + i))
         })
         .filter(|(r, _)| !r.is_empty())
         .collect()
@@ -266,6 +298,8 @@ pub fn view<'a, M: Clone + 'a>(
         spans,
         changes,
         diagnostics,
+        found,
+        current: current_match,
     } = marks;
     let Events {
         id: scroll_id,
@@ -327,6 +361,7 @@ pub fn view<'a, M: Clone + 'a>(
                     line,
                     spans.map_or(&[], |h| h.line(line)),
                     &squiggles(diagnostics, line, doc.buffer().line_len(line)),
+                    &matches_on(doc, found, current_match, line),
                     &colors,
                 )
             ])
@@ -374,6 +409,7 @@ fn render_line<'a, M: 'a>(
     line: usize,
     tokens: &[(std::ops::Range<usize>, TokenKind)],
     squiggles: &[(std::ops::Range<usize>, Severity)],
+    found: &[(std::ops::Range<usize>, bool)],
     colors: &theme::Colors,
 ) -> Element<'a, M> {
     let buffer = doc.buffer();
@@ -395,6 +431,7 @@ fn render_line<'a, M: 'a>(
         .iter()
         .map(|t| &t.0)
         .chain(squiggles.iter().map(|s| &s.0))
+        .chain(found.iter().map(|f| &f.0))
     {
         cuts.extend([range.start.min(chars.len()), range.end.min(chars.len())]);
     }
@@ -437,10 +474,17 @@ fn render_line<'a, M: 'a>(
             .filter(|(r, _)| r.start <= cut && next <= r.end)
             .map(|(_, s)| *s)
             .min();
-        spans.push(match (selected, squiggle) {
-            (true, _) => segment.background(colors.selection),
-            (false, Some(severity)) => segment.background(theme::squiggle(severity)),
-            (false, None) => segment,
+        let hit = found
+            .iter()
+            .filter(|(r, _)| r.start <= cut && next <= r.end)
+            .map(|(_, current)| *current)
+            .max();
+        spans.push(match (selected, hit, squiggle) {
+            (true, _, _) => segment.background(colors.selection),
+            (false, Some(true), _) => segment.background(colors.find_current),
+            (false, Some(false), _) => segment.background(colors.find_match),
+            (false, None, Some(severity)) => segment.background(theme::squiggle(severity)),
+            (false, None, None) => segment,
         });
     }
     pieces.push(paragraph(spans));
