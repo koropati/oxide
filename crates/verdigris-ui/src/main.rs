@@ -10,12 +10,17 @@
 //! - `--bench-scroll N` / `--bench-type N`: fullscreen; each frame scrolls one line
 //!   (full repaint) or types one char (small repaint); prints frame times, then exits
 
+mod chat_view;
 mod click_area;
 mod editor;
 mod explorer;
+mod ext_view;
 mod palette;
+mod sash;
+mod term_view;
 mod theme;
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -32,6 +37,7 @@ use iced::{
 };
 use verdigris_application::FileSystem as _;
 use verdigris_application::VersionControl as _;
+use verdigris_application::{ChatMessage, Role};
 use verdigris_application::{
     Close, Command, Highlighted, LineChange, LineCol, LineEnding, MAX_FILES, SearchHit, Workspace,
     copy_text, cut, execute, highlight_window, quick_diff, replace_in_document, replace_in_file,
@@ -43,14 +49,17 @@ use verdigris_application::{
     problem_counts, problems, rank_completions, triggers_completion, unified_diff,
     word_before_cursor,
 };
+use verdigris_extensions::{Settings as UserSettings, ThemeEntry, ThemeKind, ThemeSource};
 use verdigris_fs::LocalFs;
 use verdigris_git::GitCli;
 use verdigris_lsp::LspClient;
 use verdigris_syntax::TreeSitter;
+use verdigris_terminal::Terminal;
 
 use editor::{LINE_HEIGHT, SCROLL_ID};
 use explorer::Explorer;
 use palette::{Palette, Target};
+use sash::{Edge, Sash};
 use theme::{glyph, icon};
 
 /// Window icon: docs/brand/verdigris-icon.svg rendered to raw 64x64 RGBA
@@ -63,8 +72,14 @@ const TITLE_HEIGHT: f32 = 35.0;
 const ACTIVITY_WIDTH: f32 = 48.0;
 const SIDEBAR_WIDTH: f32 = 260.0;
 const PANEL_HEIGHT: f32 = 180.0;
+const TIMELINE_HEIGHT: f32 = 200.0;
+/// Smallest sizes a sash can drag a part to (VS Code: side bar 170).
+const SIDEBAR_MIN: f32 = 170.0;
+const PANEL_MIN: f32 = 80.0;
+const TIMELINE_MIN: f32 = 60.0;
 const SEARCH_INPUT_ID: &str = "search-input";
 const SAVE_AS_INPUT_ID: &str = "save-as-input";
+const VSIX_INPUT_ID: &str = "vsix-input";
 const RENAME_INPUT_ID: &str = "rename-input";
 const MAX_SEARCH_HITS: usize = 2_000;
 const PRIMARY: &str = if cfg!(target_os = "macos") {
@@ -81,11 +96,20 @@ struct Config {
     screenshot: Option<PathBuf>,
     bench_frames: usize,
     bench_type: bool,
+    /// The user's settings.json; `None` (tests) reads and writes no settings.
+    settings: Option<PathBuf>,
+    /// Shell for the terminal; `None` is the user's login shell.
+    shell: Option<PathBuf>,
+    /// AI settings instead of settings.json and the environment (tests).
+    ai: Option<(verdigris_ai::AiConfig, HashMap<String, String>)>,
 }
 
 impl Config {
     fn parse() -> Result<Self, String> {
-        let mut config = Self::default();
+        let mut config = Self {
+            settings: verdigris_extensions::settings_path(),
+            ..Self::default()
+        };
         let mut args = std::env::args_os().skip(1);
         while let Some(arg) = args.next() {
             match arg.to_str() {
@@ -124,12 +148,22 @@ const MENUS: [(Menu, &str); 5] = [
     (Menu::Help, "Help"),
 ];
 
+/// Parts resizable by dragging their edge.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Part {
+    Sidebar,
+    Panel,
+    Timeline,
+}
+
 /// Sidebar views reachable from the activity bar.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum View {
     Explorer,
     Search,
     SourceControl,
+    Extensions,
+    Chat,
 }
 
 /// Everything a menu item, palette command or shortcut can do; all go through `perform`.
@@ -149,15 +183,21 @@ enum Action {
     SelectAll,
     SelectLine,
     ToggleSidebar,
+    ToggleSidebarPosition,
     TogglePanel,
+    ToggleTerminal,
     ShowExplorer,
     ShowSearch,
     ShowSourceControl,
+    ShowExtensions,
+    ShowChat,
     QuickOpen,
     CommandPalette,
     GoToDefinition,
     FormatDocument,
     RenameSymbol,
+    ColorTheme,
+    InstallVsix,
     About,
 }
 
@@ -170,6 +210,8 @@ fn menu_items(menu: Menu) -> &'static [(&'static str, &'static str, Action)] {
             ("Save", "S", Action::Save),
             ("Save As...", "Shift+S", Action::SaveAs),
             ("Close Editor", "W", Action::CloseTab),
+            ("Color Theme...", "", Action::ColorTheme),
+            ("Install Extension from VSIX...", "", Action::InstallVsix),
         ],
         Menu::Edit => &[
             ("Undo", "Z", Action::Undo),
@@ -186,8 +228,16 @@ fn menu_items(menu: Menu) -> &'static [(&'static str, &'static str, Action)] {
             ("Explorer", "Shift+E", Action::ShowExplorer),
             ("Search", "Shift+F", Action::ShowSearch),
             ("Source Control", "Shift+G", Action::ShowSourceControl),
+            ("Extensions", "Shift+X", Action::ShowExtensions),
+            ("Chat", "Ctrl+Alt+I", Action::ShowChat),
             ("Toggle Primary Side Bar", "B", Action::ToggleSidebar),
+            (
+                "Toggle Primary Side Bar Position",
+                "",
+                Action::ToggleSidebarPosition,
+            ),
             ("Toggle Panel", "J", Action::TogglePanel),
+            ("Terminal", "Ctrl+`", Action::ToggleTerminal),
         ],
         Menu::Go => &[
             ("Go to File...", "P", Action::QuickOpen),
@@ -238,6 +288,14 @@ fn shortcut_action(key: &Key, m: Modifiers) -> Option<Action> {
             Action::NextTab
         }),
         Key::Named(Named::F1) => Some(Action::CommandPalette),
+        // VS Code's chat: Ctrl+Alt+I.
+        Key::Character(c) if m.control() && m.alt() && c.eq_ignore_ascii_case("i") => {
+            Some(Action::ShowChat)
+        }
+        // Ctrl+` on every platform, as in VS Code.
+        Key::Character(c) if m.control() && !m.shift() && c.as_str() == "`" => {
+            Some(Action::ToggleTerminal)
+        }
         Key::Named(Named::F12) => Some(Action::GoToDefinition),
         Key::Named(Named::F2) => Some(Action::RenameSymbol),
         // VS Code's Format Document on Windows and macOS (Linux's Ctrl+Shift+I is below).
@@ -262,6 +320,7 @@ fn shortcut_action(key: &Key, m: Modifiers) -> Option<Action> {
                 ("e", true) => Some(Action::ShowExplorer),
                 ("f", true) => Some(Action::ShowSearch),
                 ("g", true) => Some(Action::ShowSourceControl),
+                ("x", true) => Some(Action::ShowExtensions),
                 ("i", true) => Some(Action::FormatDocument),
                 _ => None,
             }
@@ -300,7 +359,15 @@ struct App {
     explorer: Explorer,
     view: View,
     sidebar: bool,
+    /// Activity bar and side bar on the right of the editor.
+    sidebar_right: bool,
     panel: bool,
+    /// Part sizes, changed by dragging their sashes.
+    sidebar_width: f32,
+    panel_height: f32,
+    /// Menu title under the pointer.
+    menu_hover: Option<Menu>,
+    timeline_height: f32,
     menu: Option<Menu>,
     palette: Option<Palette>,
     /// Workspace files for Quick Open, loaded once in the background.
@@ -334,6 +401,14 @@ struct App {
     /// The Go to Definition request still wanted (newer ones replace it).
     definition_request: Option<u64>,
     panel_tab: PanelTab,
+    /// The integrated terminal, started the first time it is shown.
+    terminal: Option<Terminal>,
+    /// Bumped per spawned terminal, so output of a closed one is dropped.
+    terminal_id: u64,
+    /// Keys go to the terminal (from a click in it until a click in the editor).
+    terminal_focused: bool,
+    /// Rows and columns that fit the terminal area, from its last layout.
+    terminal_grid: (u16, u16),
     completion: Option<CompletionPopup>,
     /// Ask for completions after this update's changes reach the server.
     completion_wanted: bool,
@@ -351,6 +426,19 @@ struct App {
     replace_armed: bool,
     /// Save As prompt: the path being typed, and whether overwriting was confirmed.
     save_as: Option<(String, bool)>,
+    chat: Chat,
+    market: ext_view::Marketplace,
+    /// Bumped per Open VSX search, so a slow older answer is dropped.
+    ext_search_id: u64,
+    /// Path typed into the "Install from VSIX" prompt.
+    vsix: Option<String>,
+    /// The applied color theme and iced's theme made from it.
+    theme: ThemeEntry,
+    iced_theme: iced::Theme,
+    /// Themes listed by the open color theme picker, and the theme to restore
+    /// if it is dismissed (arrows preview each one).
+    themes: Vec<ThemeEntry>,
+    theme_before_pick: Option<ThemeEntry>,
     search_hits: Vec<SearchHit>,
     search_status: String,
     /// Bumped per query so slower, stale searches are dropped.
@@ -366,6 +454,8 @@ struct App {
     height: f32,
     /// Measured monospace cell width, for mapping clicks to columns.
     char_width: f32,
+    /// Left edge of each menu title, where its dropdown opens.
+    menu_x: [f32; MENUS.len()],
     highlighter: TreeSitter,
     /// Highlighted lines per file, valid for one document version. Filled lazily
     /// from `view` (hence the RefCell): only files actually shown get parsed.
@@ -392,6 +482,32 @@ enum Message {
     ReplaceAll,
     SaveAsInput(String),
     SaveAsSubmit,
+    /// Installed themes found on disk, to list in the theme picker.
+    ThemesLoaded(Vec<ThemeEntry>),
+    SettingsSaved(Result<(), String>),
+    TerminalEvent(u64, verdigris_terminal::Event),
+    /// The terminal area was laid out at this size.
+    TerminalArea(iced::Size),
+    TerminalFocus,
+    /// Mouse wheel over the terminal, in lines (positive = back in history).
+    TerminalScroll(f32),
+    TerminalPaste(Option<String>),
+    ChatInput(String),
+    ChatSend,
+    ChatStop,
+    ChatNew,
+    ChatToggleContext,
+    ChatStream(u64, ChatStream),
+    ExtQuery(String),
+    ExtSearch,
+    ExtResults(u64, Result<Vec<verdigris_extensions::Listing>, String>),
+    ExtInstall(usize),
+    ExtInstalled(Result<verdigris_extensions::Installed, String>),
+    ExtUninstall(PathBuf),
+    ExtList(Vec<verdigris_extensions::InstalledExtension>),
+    VsixInput(String),
+    VsixSubmit,
+    VsixInstalled(Result<verdigris_extensions::Installed, String>),
     GitRefresh,
     GitStatus(Result<Option<RepoStatus>, String>),
     Stage(Vec<PathBuf>),
@@ -431,6 +547,10 @@ enum Message {
     ActivateTab(usize),
     CloseTab(usize),
     OpenMenu(Menu),
+    /// The pointer entered a menu title: switches menus while one is open.
+    HoverMenu(Menu),
+    LeaveMenu,
+    Resize(Part, f32),
     CloseMenu,
     ShowView(View),
     SearchInput(String),
@@ -467,9 +587,22 @@ impl App {
             explorer: Explorer::new(root),
             view: View::Explorer,
             sidebar: true,
+            sidebar_right: false,
             panel: false,
+            sidebar_width: SIDEBAR_WIDTH,
+            menu_hover: None,
+            panel_height: PANEL_HEIGHT,
+            timeline_height: TIMELINE_HEIGHT,
             menu: None,
             palette: None,
+            vsix: None,
+            chat: Chat::default(),
+            market: ext_view::Marketplace::default(),
+            ext_search_id: 0,
+            theme: verdigris_extensions::default_theme(),
+            iced_theme: theme::iced_theme(verdigris_extensions::DEFAULT_THEME),
+            themes: Vec::new(),
+            theme_before_pick: None,
             files: None,
             search_query: String::new(),
             repo: None,
@@ -488,6 +621,10 @@ impl App {
             diagnostics: Default::default(),
             definition_request: None,
             panel_tab: PanelTab::Problems,
+            terminal: None,
+            terminal_id: 0,
+            terminal_focused: false,
+            terminal_grid: (24, 80),
             completion: None,
             completion_wanted: false,
             hover: None,
@@ -508,6 +645,7 @@ impl App {
             top: 0.0,
             height: 1200.0,
             char_width: editor::measure_char_width(),
+            menu_x: menu_offsets(),
             highlighter: TreeSitter::default(),
             highlights: Default::default(),
             started,
@@ -522,8 +660,103 @@ impl App {
                 app.log(e.to_string());
             }
         }
+        // The saved theme is applied before the first frame, so it never flashes.
+        // LIMIT: reads settings.json and one theme file on the UI thread (~1 ms).
+        if let Some(path) = &app.config.settings {
+            let entry = saved_theme(&UserSettings::load(path));
+            if entry != app.theme
+                && let Err(e) = app.apply_theme(entry)
+            {
+                app.log(e);
+            }
+        }
         let git = app.refresh_git();
         (app, git)
+    }
+
+    /// Loads and applies a theme (colors are read on the next redraw).
+    fn apply_theme(&mut self, entry: ThemeEntry) -> Result<(), String> {
+        let loaded = entry
+            .load()
+            .map_err(|e| format!("Color theme \"{}\": {e}", entry.label))?;
+        theme::set_colors(theme::resolve(&loaded));
+        self.iced_theme = theme::iced_theme(&entry.label);
+        self.theme = entry;
+        Ok(())
+    }
+
+    /// The theme under the picker's selection, applied without saving.
+    fn preview_theme(&mut self) {
+        let Some(palette) = &self.palette else {
+            return;
+        };
+        if palette.choices.is_none() {
+            return;
+        }
+        let items = palette.items::<Action>(self.explorer.root(), &[]);
+        if let Some(Target::Choice(i)) = items.get(palette.selected).map(|i| i.target.clone())
+            && let Some(entry) = self.themes.get(i).cloned()
+            && entry != self.theme
+            && let Err(e) = self.apply_theme(entry)
+        {
+            self.log(e);
+        }
+    }
+
+    /// Closes the quick input; a dismissed theme picker restores the old theme.
+    fn close_palette(&mut self) -> bool {
+        let was_open = self.palette.take().is_some();
+        if let Some(entry) = self.theme_before_pick.take()
+            && entry != self.theme
+            && let Err(e) = self.apply_theme(entry)
+        {
+            self.log(e);
+        }
+        was_open
+    }
+
+    fn open_theme_picker(&mut self, installed: Vec<ThemeEntry>) -> Task<Message> {
+        let mut themes = verdigris_extensions::builtin_themes();
+        themes.extend(installed);
+        // Stable: bundled themes stay ahead of installed ones within a group.
+        themes.sort_by_key(|t| theme_group(t.kind));
+        let choices = themes
+            .iter()
+            .map(|t| {
+                let kind = match t.kind {
+                    ThemeKind::Dark => "dark",
+                    ThemeKind::Light => "light",
+                    ThemeKind::HighContrastDark | ThemeKind::HighContrastLight => "high contrast",
+                };
+                let detail = match t.extension.as_str() {
+                    "" => kind.to_string(),
+                    ext => format!("{kind} · {ext}"),
+                };
+                (t.label.clone(), detail)
+            })
+            .collect();
+        let selected = themes.iter().position(|t| *t == self.theme).unwrap_or(0);
+        self.themes = themes;
+        self.menu = None;
+        self.theme_before_pick = Some(self.theme.clone());
+        self.palette = Some(Palette::pick(
+            "Select Color Theme (Up/Down Keys to Preview)",
+            choices,
+            selected,
+        ));
+        operation::focus(palette::INPUT_ID)
+    }
+
+    /// Writes the applied theme to settings.json in the background.
+    fn save_theme(&self) -> Task<Message> {
+        let Some(path) = self.config.settings.clone() else {
+            return Task::none();
+        };
+        let entry = self.theme.clone();
+        Task::perform(
+            async move { save_theme_setting(&path, &entry) },
+            Message::SettingsSaved,
+        )
     }
 
     fn root(&self) -> PathBuf {
@@ -562,6 +795,7 @@ impl App {
                 Task::none()
             }
             Message::EditorPress(point, modifiers) => {
+                self.terminal_focused = false;
                 self.completion = None;
                 self.hover = None;
                 self.signature = None;
@@ -588,6 +822,14 @@ impl App {
                 self.run(Command::SelectTo(pos))
             }
             Message::Escape => {
+                // Escape belongs to the shell (vim!) unless a popup is open over it.
+                if self.terminal_has_keys()
+                    && self.save_as.is_none()
+                    && self.vsix.is_none()
+                    && self.menu.is_none()
+                {
+                    return self.terminal_key(&Key::Named(Named::Escape), Modifiers::empty(), None);
+                }
                 if self.completion.take().is_some()
                     || self.hover.take().is_some()
                     || self.signature.take().is_some()
@@ -596,7 +838,8 @@ impl App {
                     return Task::none();
                 }
                 if self.save_as.take().is_none()
-                    && self.palette.take().is_none()
+                    && self.vsix.take().is_none()
+                    && !self.close_palette()
                     && self.menu.take().is_none()
                 {
                     self.diff = None;
@@ -621,6 +864,204 @@ impl App {
                 Task::none()
             }
             Message::SaveAsSubmit => self.submit_save_as(),
+            Message::ThemesLoaded(installed) => self.open_theme_picker(installed),
+            Message::ChatInput(text) => {
+                self.chat.input = text;
+                Task::none()
+            }
+            Message::ChatSend => self.send_chat(),
+            Message::ChatStop => {
+                if let Some((_, cancel)) = self.chat.streaming.take() {
+                    cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                    self.chat.notice = Some("Stopped.".into());
+                }
+                Task::none()
+            }
+            Message::ChatNew => {
+                if let Some((_, cancel)) = self.chat.streaming.take() {
+                    cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+                self.chat.messages.clear();
+                self.chat.notice = None;
+                operation::focus(chat_view::INPUT_ID)
+            }
+            Message::ChatToggleContext => {
+                self.chat.without_file = !self.chat.without_file;
+                Task::none()
+            }
+            Message::ChatStream(id, event) => {
+                self.on_chat_stream(id, event);
+                Task::none()
+            }
+            Message::ExtQuery(query) => {
+                self.market.query = query;
+                Task::none()
+            }
+            Message::ExtSearch => self.search_extensions(),
+            Message::ExtResults(id, result) => {
+                if id == self.ext_search_id {
+                    self.market.searching = false;
+                    match result {
+                        Ok(found) => self.market.results = Some(found),
+                        Err(e) => {
+                            self.market.results = Some(Vec::new());
+                            self.market.notice = Some(e);
+                        }
+                    }
+                }
+                Task::none()
+            }
+            Message::ExtInstall(i) => {
+                let (Some(listing), Some(dir)) = (
+                    self.market.results.as_ref().and_then(|r| r.get(i)).cloned(),
+                    verdigris_extensions::extensions_dir(),
+                ) else {
+                    return Task::none();
+                };
+                self.market.installing = Some(listing.id.clone());
+                self.market.notice = None;
+                Task::perform(
+                    async move {
+                        verdigris_extensions::install_from_open_vsx(
+                            verdigris_extensions::OPEN_VSX,
+                            &listing,
+                            &dir,
+                        )
+                        .map_err(|e| e.to_string())
+                    },
+                    Message::ExtInstalled,
+                )
+            }
+            Message::ExtInstalled(result) => {
+                self.market.installing = None;
+                let list = self.load_installed();
+                match result {
+                    Ok(installed) => {
+                        self.log(format!(
+                            "Installed {} to {}",
+                            installed.name,
+                            installed.dir.display()
+                        ));
+                        let themes = verdigris_extensions::extension_themes(&installed.dir)
+                            .map_or(0, |t| t.len());
+                        if themes > 0 {
+                            return Task::batch([list, self.perform(Action::ColorTheme)]);
+                        }
+                        self.market.notice = Some(format!(
+                            "{} is installed, but it has no color themes Verdigris can use \
+                             (icon themes and code extensions aren't supported yet).",
+                            installed.name
+                        ));
+                    }
+                    Err(e) => self.market.notice = Some(e),
+                }
+                list
+            }
+            Message::ExtUninstall(dir) => {
+                let Some(root) = verdigris_extensions::extensions_dir() else {
+                    return Task::none();
+                };
+                if let Err(e) = verdigris_extensions::uninstall(&root, &dir) {
+                    self.market.notice = Some(e.to_string());
+                    return Task::none();
+                }
+                let mut tasks = vec![self.load_installed()];
+                // Its theme can't stay applied once its files are gone.
+                if matches!(&self.theme.source, ThemeSource::File(p) if p.starts_with(&dir)) {
+                    if let Err(e) = self.apply_theme(verdigris_extensions::default_theme()) {
+                        self.log(e);
+                    }
+                    tasks.push(self.save_theme());
+                }
+                Task::batch(tasks)
+            }
+            Message::ExtList(list) => {
+                self.market.installed = list;
+                Task::none()
+            }
+            Message::TerminalEvent(id, event) => {
+                if id == self.terminal_id
+                    && let Some(term) = &mut self.terminal
+                {
+                    term.feed(&event);
+                }
+                Task::none()
+            }
+            Message::TerminalArea(size) => {
+                self.terminal_grid = term_view::grid(size.width, size.height, self.char_width);
+                let (rows, cols) = self.terminal_grid;
+                if let Some(term) = &mut self.terminal
+                    && let Err(e) = term.resize(rows, cols)
+                {
+                    self.log(e.to_string());
+                }
+                Task::none()
+            }
+            Message::TerminalFocus => {
+                self.terminal_focused = true;
+                Task::none()
+            }
+            Message::TerminalScroll(lines) => {
+                if let Some(term) = &mut self.terminal {
+                    term.scroll(lines.round() as i32);
+                }
+                Task::none()
+            }
+            Message::TerminalPaste(text) => {
+                if let (Some(text), Some(term)) = (text, &mut self.terminal)
+                    && let Err(e) = term.paste(&text)
+                {
+                    self.log(e.to_string());
+                }
+                Task::none()
+            }
+            Message::SettingsSaved(result) => {
+                if let Err(e) = result {
+                    self.log(e);
+                }
+                Task::none()
+            }
+            Message::VsixInput(path) => {
+                self.vsix = Some(path);
+                Task::none()
+            }
+            Message::VsixSubmit => {
+                let (Some(typed), Some(into)) =
+                    (self.vsix.take(), verdigris_extensions::extensions_dir())
+                else {
+                    return Task::none();
+                };
+                let vsix = expand_home(typed.trim());
+                self.message = format!("Installing {}…", vsix.display());
+                Task::perform(
+                    async move {
+                        verdigris_extensions::install_vsix(&vsix, &into).map_err(|e| e.to_string())
+                    },
+                    Message::VsixInstalled,
+                )
+            }
+            Message::VsixInstalled(result) => match result {
+                Ok(installed) => {
+                    let list = self.load_installed();
+                    self.log(format!(
+                        "Installed {} to {}",
+                        installed.name,
+                        installed.dir.display()
+                    ));
+                    // Like VS Code after installing a theme: offer the themes right away.
+                    let has_themes = verdigris_extensions::extension_themes(&installed.dir)
+                        .is_ok_and(|t| !t.is_empty());
+                    if has_themes {
+                        Task::batch([list, self.perform(Action::ColorTheme)])
+                    } else {
+                        list
+                    }
+                }
+                Err(e) => {
+                    self.log(e);
+                    Task::none()
+                }
+            },
             Message::GitRefresh => self.refresh_git(),
             Message::GitStatus(result) => {
                 self.git_checked = true;
@@ -718,6 +1159,10 @@ impl App {
             }
             Message::ShowPanel(tab) => {
                 self.show_panel(tab);
+                if tab == PanelTab::Terminal {
+                    self.terminal_focused = true;
+                    return self.ensure_terminal();
+                }
                 Task::none()
             }
             Message::Lsp(server, event) => self.on_language_event(server, event),
@@ -762,7 +1207,11 @@ impl App {
                         .items(self.explorer.root(), &palette_commands())
                         .len();
                     palette.move_selection(down, len);
+                    self.preview_theme();
                     return Task::none();
+                }
+                if self.terminal_has_keys() {
+                    return self.terminal_key(&key, modifiers, text.as_deref());
                 }
                 self.hover = None;
                 if let Some(task) = self.completion_key(&key, modifiers) {
@@ -825,6 +1274,25 @@ impl App {
                 };
                 Task::none()
             }
+            Message::HoverMenu(menu) => {
+                self.menu_hover = Some(menu);
+                if self.menu.is_some() {
+                    self.menu = Some(menu);
+                }
+                Task::none()
+            }
+            Message::LeaveMenu => {
+                self.menu_hover = None;
+                Task::none()
+            }
+            Message::Resize(part, size) => {
+                match part {
+                    Part::Sidebar => self.sidebar_width = size.max(SIDEBAR_MIN),
+                    Part::Panel => self.panel_height = size.max(PANEL_MIN),
+                    Part::Timeline => self.timeline_height = size.max(TIMELINE_MIN),
+                }
+                Task::none()
+            }
             Message::CloseMenu => {
                 self.menu = None;
                 Task::none()
@@ -871,6 +1339,7 @@ impl App {
                     palette.query = query;
                     palette.selected = 0;
                 }
+                self.preview_theme();
                 Task::none()
             }
             Message::PaletteSubmit => {
@@ -885,7 +1354,7 @@ impl App {
             }
             Message::PalettePick(target) => self.pick(target),
             Message::ClosePalette => {
-                self.palette = None;
+                self.close_palette();
                 Task::none()
             }
         }
@@ -935,14 +1404,45 @@ impl App {
                 self.sidebar = !self.sidebar;
                 Task::none()
             }
+            Action::ToggleSidebarPosition => {
+                self.sidebar_right = !self.sidebar_right;
+                Task::none()
+            }
             Action::TogglePanel => {
                 self.panel = !self.panel;
                 Task::none()
             }
+            Action::ToggleTerminal => {
+                // Like VS Code: a focused, visible terminal hides; otherwise it is shown and focused.
+                if self.panel && self.panel_tab == PanelTab::Terminal && self.terminal_focused {
+                    self.panel = false;
+                    self.terminal_focused = false;
+                    return Task::none();
+                }
+                self.show_panel(PanelTab::Terminal);
+                self.terminal_focused = true;
+                self.ensure_terminal()
+            }
             Action::ShowExplorer => self.show_view(View::Explorer),
             Action::ShowSearch => self.show_view(View::Search),
             Action::ShowSourceControl => self.show_view(View::SourceControl),
+            Action::ShowExtensions => self.show_view(View::Extensions),
+            Action::ShowChat => self.show_view(View::Chat),
             Action::QuickOpen => self.open_palette(""),
+            Action::ColorTheme => Task::perform(
+                async {
+                    verdigris_extensions::installed_themes(&verdigris_extensions::extension_dirs())
+                },
+                Message::ThemesLoaded,
+            ),
+            Action::InstallVsix => {
+                self.close_palette();
+                let start = std::env::home_dir()
+                    .map(|h| format!("{}{}", h.display(), std::path::MAIN_SEPARATOR))
+                    .unwrap_or_default();
+                self.vsix = Some(start);
+                operation::focus(VSIX_INPUT_ID)
+            }
             Action::CommandPalette => self.open_palette(">"),
             Action::GoToDefinition => {
                 self.go_to_definition();
@@ -1011,6 +1511,302 @@ impl App {
             },
             |(file, result)| Message::TimelineLoaded(file, result),
         )
+    }
+
+    /// `verdigris.ai.*` from settings.json (defaults: Claude, ANTHROPIC_API_KEY).
+    fn ai_config(&self) -> verdigris_ai::AiConfig {
+        if let Some((config, _)) = &self.config.ai {
+            return config.clone();
+        }
+        let Some(path) = &self.config.settings else {
+            return verdigris_ai::AiConfig::default();
+        };
+        let settings = UserSettings::load(path);
+        let get = |k: &str| settings.get(k).map(str::to_string);
+        verdigris_ai::AiConfig {
+            provider: get("verdigris.ai.provider"),
+            model: get("verdigris.ai.model"),
+            base_url: get("verdigris.ai.baseUrl"),
+            api_key_env: get("verdigris.ai.apiKeyEnv"),
+            effort: get("verdigris.ai.effort"),
+        }
+    }
+
+    /// The active file's path relative to the workspace, if it has one.
+    fn active_file_name(&self) -> Option<String> {
+        let path = self.workspace.active()?.path()?;
+        let root = self.explorer.root();
+        Some(
+            path.strip_prefix(root)
+                .unwrap_or(path)
+                .display()
+                .to_string(),
+        )
+    }
+
+    fn chat_system_prompt(&self) -> String {
+        let folder = self
+            .explorer
+            .root()
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let mut ctx = verdigris_application::CodeContext {
+            workspace: &folder,
+            ..Default::default()
+        };
+        let (name, text, selection);
+        if !self.chat.without_file
+            && let Some(tab) = self.workspace.active()
+        {
+            let doc = tab.doc();
+            name = self.active_file_name().unwrap_or_else(|| tab.title());
+            text = doc.buffer().to_string();
+            selection = doc
+                .selections()
+                .as_slice()
+                .iter()
+                .find(|s| !s.is_empty())
+                .and_then(|s| doc.buffer().slice(s.start()..s.end()).ok());
+            let head = doc.selections().as_slice().first().map_or(0, |s| s.head);
+            ctx.file = Some(&name);
+            ctx.language = language(tab.path());
+            ctx.text = Some(&text);
+            ctx.cursor_line = doc.buffer().line_col(head).line;
+            ctx.selection = selection.as_deref();
+            return verdigris_application::system_prompt(&ctx);
+        }
+        verdigris_application::system_prompt(&ctx)
+    }
+
+    /// Sends the typed question; the answer streams in from a worker thread.
+    fn send_chat(&mut self) -> Task<Message> {
+        let question = self.chat.input.trim().to_string();
+        if question.is_empty() || self.chat.streaming.is_some() {
+            return Task::none();
+        }
+        let env = |var: &str| match &self.config.ai {
+            Some((_, vars)) => vars.get(var).cloned(),
+            None => std::env::var(var).ok(),
+        };
+        let provider = match verdigris_ai::provider(&self.ai_config(), &env) {
+            Ok(p) => p,
+            Err(e) => {
+                self.chat.notice = Some(e.to_string());
+                return Task::none();
+            }
+        };
+        let system = self.chat_system_prompt();
+        self.chat.input.clear();
+        self.chat.notice = None;
+        self.chat.label = provider.label();
+        self.chat.messages.push(ChatMessage {
+            role: Role::User,
+            text: question,
+        });
+        let history = self.chat.messages.clone();
+        self.chat.messages.push(ChatMessage {
+            role: Role::Assistant,
+            text: String::new(),
+        });
+        self.chat.request += 1;
+        let id = self.chat.request;
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        self.chat.streaming = Some((id, cancel.clone()));
+        let (tx, rx) = iced::futures::channel::mpsc::unbounded();
+        let spawned = std::thread::Builder::new()
+            .name("ai-chat".into())
+            .spawn(move || {
+                let text_tx = tx.clone();
+                let result = provider.chat(&system, &history, &mut |piece| {
+                    !cancel.load(std::sync::atomic::Ordering::Relaxed)
+                        && text_tx
+                            .unbounded_send(ChatStream::Text(piece.to_string()))
+                            .is_ok()
+                });
+                let _ = tx.unbounded_send(ChatStream::Done(result.map_err(|e| e.to_string())));
+            });
+        if let Err(e) = spawned {
+            self.on_chat_stream(id, ChatStream::Done(Err(e.to_string())));
+            return Task::none();
+        }
+        Task::run(rx, move |event| Message::ChatStream(id, event))
+    }
+
+    fn on_chat_stream(&mut self, id: u64, event: ChatStream) {
+        if self
+            .chat
+            .streaming
+            .as_ref()
+            .is_none_or(|(current, _)| *current != id)
+        {
+            return; // stopped, or a newer question replaced it
+        }
+        match event {
+            ChatStream::Text(piece) => {
+                if let Some(answer) = self.chat.messages.last_mut() {
+                    answer.text.push_str(&piece);
+                }
+            }
+            ChatStream::Done(result) => {
+                self.chat.streaming = None;
+                self.chat.notice = match result {
+                    Ok(verdigris_application::Finish::Complete) => None,
+                    Ok(verdigris_application::Finish::Cancelled) => Some("Stopped.".into()),
+                    Ok(verdigris_application::Finish::Truncated) => {
+                        Some("The answer was cut off at the output limit.".into())
+                    }
+                    Ok(verdigris_application::Finish::Refused) => {
+                        Some("The model declined to answer this.".into())
+                    }
+                    Err(e) => {
+                        // Nothing came back: take the question back into the input to retry.
+                        if self.chat.messages.last().is_some_and(|m| m.text.is_empty()) {
+                            self.chat.messages.pop();
+                            if let Some(question) = self.chat.messages.pop()
+                                && self.chat.input.is_empty()
+                            {
+                                self.chat.input = question.text;
+                            }
+                        }
+                        Some(e)
+                    }
+                };
+            }
+        }
+    }
+
+    fn chat_view(&self) -> Element<'_, Message> {
+        let file = self.active_file_name();
+        chat_view::view(
+            chat_view::ChatState {
+                messages: &self.chat.messages,
+                input: &self.chat.input,
+                streaming: self.chat.streaming.is_some(),
+                label: if self.chat.label.is_empty() {
+                    "Assistant"
+                } else {
+                    &self.chat.label
+                },
+                notice: self.chat.notice.as_deref(),
+                context: file.map(|f| (f, !self.chat.without_file)),
+            },
+            chat_view::ChatEvents {
+                input: Message::ChatInput,
+                send: Message::ChatSend,
+                stop: Message::ChatStop,
+                new_chat: Message::ChatNew,
+                toggle_context: Message::ChatToggleContext,
+            },
+        )
+    }
+
+    fn search_extensions(&mut self) -> Task<Message> {
+        self.ext_search_id += 1;
+        let id = self.ext_search_id;
+        self.market.searching = true;
+        self.market.notice = None;
+        let query = self.market.query.clone();
+        Task::perform(
+            async move {
+                verdigris_extensions::search_themes(verdigris_extensions::OPEN_VSX, &query)
+                    .map_err(|e| e.to_string())
+            },
+            move |result| Message::ExtResults(id, result),
+        )
+    }
+
+    fn load_installed(&self) -> Task<Message> {
+        let Some(dir) = verdigris_extensions::extensions_dir() else {
+            return Task::none();
+        };
+        Task::perform(
+            async move { verdigris_extensions::installed_extensions(&dir) },
+            Message::ExtList,
+        )
+    }
+
+    fn terminal_has_keys(&self) -> bool {
+        self.terminal_focused
+            && self.panel
+            && self.panel_tab == PanelTab::Terminal
+            && self.palette.is_none()
+    }
+
+    /// Starts the shell unless one is running (spawned lazily: no process
+    /// exists until the terminal is first shown).
+    fn ensure_terminal(&mut self) -> Task<Message> {
+        if self.terminal.as_ref().is_some_and(|t| !t.exited()) {
+            return Task::none();
+        }
+        self.terminal_id += 1;
+        let id = self.terminal_id;
+        let (tx, rx) = iced::futures::channel::mpsc::unbounded();
+        let (rows, cols) = self.terminal_grid;
+        match Terminal::spawn(
+            self.config.shell.as_deref(),
+            &self.root(),
+            rows,
+            cols,
+            move |event| tx.unbounded_send(event).is_ok(),
+        ) {
+            Ok(term) => {
+                self.terminal = Some(term);
+                Task::run(rx, move |event| Message::TerminalEvent(id, event))
+            }
+            Err(e) => {
+                self.terminal = None;
+                self.log(e.to_string());
+                Task::none()
+            }
+        }
+    }
+
+    /// A key press while the terminal has focus. Workbench shortcuts VS Code
+    /// keeps from the shell (its commandsToSkipShell) still work.
+    fn terminal_key(&mut self, key: &Key, m: Modifiers, text: Option<&str>) -> Task<Message> {
+        if let Some(action) = shortcut_action(key, m)
+            && matches!(
+                action,
+                Action::QuickOpen
+                    | Action::CommandPalette
+                    | Action::ToggleSidebar
+                    | Action::TogglePanel
+                    | Action::ToggleTerminal
+                    | Action::ShowExplorer
+                    | Action::ShowSearch
+                    | Action::ShowSourceControl
+                    | Action::NextTab
+                    | Action::PrevTab
+            )
+        {
+            return self.perform(action);
+        }
+        if let Key::Character(c) = key
+            && m.control()
+            && m.shift()
+            && c.eq_ignore_ascii_case("v")
+        {
+            return iced::clipboard::read().map(Message::TerminalPaste);
+        }
+        let Some((key, mods)) = term_view::key(key, m, text) else {
+            return Task::none();
+        };
+        // A shell that exited comes back on the next key, as VS Code offers.
+        if self.terminal.as_ref().is_none_or(Terminal::exited) {
+            return self.ensure_terminal();
+        }
+        let Some(term) = &mut self.terminal else {
+            return Task::none();
+        };
+        let Some(bytes) = verdigris_terminal::key_bytes(&key, mods, term.application_cursor())
+        else {
+            return Task::none();
+        };
+        if let Err(e) = term.write(&bytes) {
+            self.log(e.to_string());
+        }
+        Task::none()
     }
 
     fn show_panel(&mut self, tab: PanelTab) {
@@ -1576,10 +2372,19 @@ impl App {
             View::Search => operation::focus(SEARCH_INPUT_ID),
             View::Explorer => Task::none(),
             View::SourceControl => self.refresh_git(),
+            View::Chat => operation::focus(chat_view::INPUT_ID),
+            View::Extensions => {
+                let mut tasks = vec![operation::focus(ext_view::INPUT_ID), self.load_installed()];
+                if self.market.results.is_none() && !self.market.searching {
+                    tasks.push(self.search_extensions());
+                }
+                Task::batch(tasks)
+            }
         }
     }
 
     fn open_palette(&mut self, query: &str) -> Task<Message> {
+        self.close_palette();
         self.menu = None;
         self.palette = Some(Palette::new(query, self.files.clone()));
         let focus = operation::focus(palette::INPUT_ID);
@@ -1599,6 +2404,19 @@ impl App {
         match target {
             Target::Action(action) => self.perform(action),
             Target::File(path) => self.open(&path),
+            Target::Choice(i) => {
+                self.theme_before_pick = None;
+                let Some(entry) = self.themes.get(i).cloned() else {
+                    return Task::none();
+                };
+                if entry != self.theme
+                    && let Err(e) = self.apply_theme(entry)
+                {
+                    self.log(e);
+                    return Task::none();
+                }
+                self.save_theme()
+            }
         }
     }
 
@@ -1869,58 +2687,47 @@ impl App {
     }
 
     fn view(&self) -> Element<'_, Message> {
-        let mut middle = row![self.activity_bar()];
+        let mut parts = vec![self.activity_bar()];
         if self.sidebar {
-            middle = middle.push(self.sidebar_view());
+            parts.push(self.sidebar_view());
         }
-        middle = middle.push(
-            column![self.tab_bar(), self.breadcrumbs(), self.editor_area()].width(Length::Fill),
+        parts.push(
+            column![self.tab_bar(), self.breadcrumbs(), self.editor_area()]
+                .width(Length::Fill)
+                .into(),
         );
+        // VS Code mirrors the whole strip: side bar next to the editor, activity bar at the edge.
+        if self.sidebar_right {
+            parts.reverse();
+        }
+        let middle = row(parts);
 
         let mut body = column![self.title_bar(), middle.height(Length::Fill)];
         if self.panel {
             body = body.push(self.panel_view());
         }
         // No background fill: the window's clear color is already the editor
-        // background (see `theme::palette`), and on the CPU renderer every
+        // background (see `theme::iced_theme`), and on the CPU renderer every
         // stacked full-size fill is repainted under scrolled text each frame.
         let base = container(body.push(self.status_bar()));
 
         if let Some((path, _)) = &self.save_as {
-            let backdrop = mouse_area(Space::new().width(Length::Fill).height(Length::Fill))
-                .on_press(Message::Escape);
-            let prompt = text_input("Path to save to", path)
+            let input = text_input("Path to save to", path)
                 .id(SAVE_AS_INPUT_ID)
                 .on_input(Message::SaveAsInput)
-                .on_submit(Message::SaveAsSubmit)
-                .padding([4, 8])
-                .size(13)
-                .style(input_style);
-            let card = container(
-                column![
-                    text("Save As (Enter to save, Esc to cancel)")
-                        .size(12)
-                        .color(theme::DESCRIPTION_FG),
-                    prompt
-                ]
-                .spacing(6),
-            )
-            .padding(8)
-            .width(600)
-            .style(|_| container::Style {
-                background: Some(Background::Color(theme::QUICK_INPUT_BG)),
-                border: Border {
-                    color: theme::WIDGET_BORDER,
-                    width: 1.0,
-                    radius: 6.0.into(),
-                },
-                ..Default::default()
-            });
-            let overlay = column![
-                Space::new().height(TITLE_HEIGHT + 4.0),
-                container(card).width(Length::Fill).center_x(Length::Fill)
-            ];
-            return stack![base, backdrop, overlay].into();
+                .on_submit(Message::SaveAsSubmit);
+            return prompt_overlay(base, "Save As (Enter to save, Esc to cancel)", input);
+        }
+        if let Some(path) = &self.vsix {
+            let input = text_input("Path to a .vsix file", path)
+                .id(VSIX_INPUT_ID)
+                .on_input(Message::VsixInput)
+                .on_submit(Message::VsixSubmit);
+            return prompt_overlay(
+                base,
+                "Install Extension from VSIX (Enter to install, Esc to cancel)",
+                input,
+            );
         }
         if let Some(palette) = &self.palette {
             let items = palette.items(self.explorer.root(), &palette_commands());
@@ -1941,9 +2748,16 @@ impl App {
         let Some(menu) = self.menu else {
             return base.into();
         };
-        let x = 8.0 + MENUS.iter().position(|(m, _)| *m == menu).unwrap_or(0) as f32 * 52.0;
-        let backdrop = mouse_area(Space::new().width(Length::Fill).height(Length::Fill))
-            .on_press(Message::CloseMenu);
+        let x = MENUS
+            .iter()
+            .position(|(m, _)| *m == menu)
+            .map_or(0.0, |i| self.menu_x[i]);
+        // Below the title bar, which stays live: another title switches menus at once.
+        let backdrop = column![
+            Space::new().height(TITLE_HEIGHT),
+            mouse_area(Space::new().width(Length::Fill).height(Length::Fill))
+                .on_press(Message::CloseMenu)
+        ];
         let dropdown = column![
             Space::new().height(TITLE_HEIGHT),
             row![Space::new().width(x), menu_dropdown(menu)]
@@ -1953,14 +2767,19 @@ impl App {
 
     /// Menus left, command center in the middle, layout toggles right.
     fn title_bar(&self) -> Element<'_, Message> {
-        let mut menus = row![Space::new().width(8)];
+        let mut menus = row![Space::new().width(MENU_PAD)];
         for (menu, label) in MENUS {
             let open = self.menu == Some(menu);
+            let hot = open || self.menu_hover == Some(menu);
+            let title = container(text(label).size(13).color(theme::colors().title_fg))
+                .padding([4.0, MENU_PAD])
+                .style(move |_| title_style(hot));
+            // Opens on mouse down like VS Code (a button would wait for the release).
             menus = menus.push(
-                button(text(label).size(13))
-                    .padding([4, 8])
+                mouse_area(title)
                     .on_press(Message::OpenMenu(menu))
-                    .style(move |_, status| title_button(open, status)),
+                    .on_enter(Message::HoverMenu(menu))
+                    .on_exit(Message::LeaveMenu),
             );
         }
         let folder = self
@@ -1970,8 +2789,8 @@ impl App {
             .map_or_else(|| "Verdigris".into(), |n| n.to_string_lossy().into_owned());
         let center = button(
             row![
-                icon(glyph::SEARCH, 14).color(theme::DESCRIPTION_FG),
-                text(folder).size(12).color(theme::FG)
+                icon(glyph::SEARCH, 14).color(theme::colors().description_fg),
+                text(folder).size(12).color(theme::colors().fg)
             ]
             .spacing(6)
             .align_y(Alignment::Center),
@@ -1982,14 +2801,14 @@ impl App {
         .style(|_, status| button::Style {
             background: Some(Background::Color(
                 if matches!(status, button::Status::Hovered) {
-                    theme::LIST_HOVER
+                    theme::colors().list_hover
                 } else {
-                    theme::INPUT_BG
+                    theme::colors().input_bg
                 },
             )),
-            text_color: theme::FG,
+            text_color: theme::colors().fg,
             border: Border {
-                color: theme::INPUT_BORDER,
+                color: theme::colors().input_border,
                 width: 1.0,
                 radius: 6.0.into(),
             },
@@ -2017,12 +2836,17 @@ impl App {
                 .align_x(Alignment::End),
         ]
         .align_y(Alignment::Center);
-        container(bar)
+        let bar = container(bar)
             .height(TITLE_HEIGHT)
             .width(Length::Fill)
             .center_y(TITLE_HEIGHT)
-            .style(|_| bottom_bordered(theme::CHROME))
-            .into()
+            .style(|_| bottom_bordered(theme::colors().title_bg));
+        // The menu backdrop stops at the title bar; empty title bar closes the menu too.
+        if self.menu.is_some() {
+            mouse_area(bar).on_press(Message::CloseMenu).into()
+        } else {
+            bar.into()
+        }
     }
 
     fn activity_bar(&self) -> Element<'_, Message> {
@@ -2030,15 +2854,15 @@ impl App {
             let active = self.sidebar && self.view == view;
             let indicator = container(Space::new().width(2).height(24)).style(move |_| {
                 if active {
-                    theme::filled(theme::ACCENT)
+                    theme::filled(theme::colors().activity_indicator)
                 } else {
                     container::Style::default()
                 }
             });
             let glyph = icon(glyph, 24).color(if active {
-                theme::ACTIVITY_FG
+                theme::colors().activity_fg
             } else {
-                theme::ACTIVITY_INACTIVE_FG
+                theme::colors().activity_inactive_fg
             });
             button(
                 row![
@@ -2053,7 +2877,7 @@ impl App {
             .on_press(Message::ShowView(view))
             .style(|_, _| button::Style {
                 background: None,
-                text_color: theme::FG,
+                text_color: theme::colors().fg,
                 ..Default::default()
             })
         };
@@ -2069,11 +2893,11 @@ impl App {
                     changes.to_string()
                 })
                 .size(10)
-                .color(iced::Color::WHITE),
+                .color(theme::colors().badge_fg),
             )
             .padding([1, 5])
             .style(|_| container::Style {
-                background: Some(Background::Color(theme::ACCENT)),
+                background: Some(Background::Color(theme::colors().badge_bg)),
                 border: Border {
                     radius: 8.0.into(),
                     ..Border::default()
@@ -2091,11 +2915,13 @@ impl App {
         container(column![
             item(glyph::FILES, View::Explorer),
             item(glyph::SEARCH, View::Search),
-            scm
+            scm,
+            item(glyph::EXTENSIONS, View::Extensions),
+            item(glyph::CHAT, View::Chat),
         ])
         .width(ACTIVITY_WIDTH)
         .height(Length::Fill)
-        .style(|_| right_bordered(theme::CHROME))
+        .style(|_| right_bordered(theme::colors().activity_bg))
         .into()
     }
 
@@ -2116,13 +2942,34 @@ impl App {
             ),
             View::Search => ("SEARCH", self.search_view()),
             View::SourceControl => ("SOURCE CONTROL", self.scm_view()),
+            View::Extensions => (
+                "EXTENSIONS",
+                ext_view::view(
+                    &self.market,
+                    ext_view::Events {
+                        query: Message::ExtQuery,
+                        search: Message::ExtSearch,
+                        install: Message::ExtInstall,
+                        uninstall: Message::ExtUninstall,
+                    },
+                ),
+            ),
+            View::Chat => ("CHAT", self.chat_view()),
         };
-        let header = container(text(title).size(11).color(theme::FG)).padding([10, 20]);
-        container(column![header, body])
-            .width(SIDEBAR_WIDTH)
+        let header = container(text(title).size(11).color(theme::colors().fg)).padding([10, 20]);
+        let part = container(column![header, body])
+            .width(self.sidebar_width)
             .height(Length::Fill)
-            .style(|_| right_bordered(theme::CHROME))
-            .into()
+            .style(|_| right_bordered(theme::colors().sidebar_bg));
+        let edge = if self.sidebar_right {
+            Edge::Left
+        } else {
+            Edge::Right
+        };
+        Sash::new(part, edge, self.sidebar_width, |w| {
+            Message::Resize(Part::Sidebar, w)
+        })
+        .into()
     }
 
     /// Source Control view: commit box, then staged and unstaged changes.
@@ -2131,7 +2978,7 @@ impl App {
             return container(
                 text("The folder currently open doesn't have a git repository (or git isn't installed).")
                     .size(13)
-                    .color(theme::DESCRIPTION_FG),
+                    .color(theme::colors().description_fg),
             )
             .padding([4, 20])
             .into();
@@ -2156,12 +3003,12 @@ impl App {
         .style(|_, status| button::Style {
             background: Some(Background::Color(
                 if matches!(status, button::Status::Hovered) {
-                    iced::Color::from_rgb8(0x02, 0x6e, 0xc1) // button.hoverBackground
+                    theme::colors().button_hover_bg
                 } else {
-                    theme::ACCENT
+                    theme::colors().button_bg
                 },
             )),
-            text_color: iced::Color::WHITE,
+            text_color: theme::colors().button_fg,
             border: Border {
                 radius: 2.0.into(),
                 ..Border::default()
@@ -2180,7 +3027,7 @@ impl App {
             let header = row![
                 text(format!("{title}  {}", rows.len()))
                     .size(12)
-                    .color(theme::FG)
+                    .color(theme::colors().fg)
                     .width(Length::Fill),
                 icon_button(glyph, false, all)
             ]
@@ -2207,7 +3054,7 @@ impl App {
                     container(
                         text(dir)
                             .size(12)
-                            .color(theme::DESCRIPTION_FG)
+                            .color(theme::colors().description_fg)
                             .wrapping(text::Wrapping::None)
                     )
                     .width(Length::Fill)
@@ -2224,7 +3071,7 @@ impl App {
                             .width(Length::Fill)
                             .padding([2, 4])
                             .on_press(Message::OpenChanges(path.to_path_buf(), staged))
-                            .style(|_, status| theme::flat(false, status, theme::FG)),
+                            .style(|_, status| theme::flat(false, status, theme::colors().fg)),
                         icon_button(
                             glyph::GO_TO_FILE,
                             false,
@@ -2259,7 +3106,8 @@ impl App {
 
     /// Commits that touched the active file (VS Code's Timeline, git source).
     fn timeline_view(&self) -> Element<'_, Message> {
-        let header = container(text("TIMELINE").size(11).color(theme::FG)).padding([6, 20]);
+        let header =
+            container(text("TIMELINE").size(11).color(theme::colors().fg)).padding([6, 20]);
         let mut list = column![];
         match (&self.timeline_for, self.repo.is_some()) {
             (_, false) => {}
@@ -2268,7 +3116,7 @@ impl App {
                     container(
                         text("No file selected")
                             .size(12)
-                            .color(theme::DESCRIPTION_FG),
+                            .color(theme::colors().description_fg),
                     )
                     .padding([2, 20]),
                 )
@@ -2278,7 +3126,7 @@ impl App {
                     container(
                         text("No commits for this file")
                             .size(12)
-                            .color(theme::DESCRIPTION_FG),
+                            .color(theme::colors().description_fg),
                     )
                     .padding([2, 20]),
                 )
@@ -2290,14 +3138,14 @@ impl App {
                         container(
                             text(c.subject.clone())
                                 .size(13)
-                                .color(theme::FG)
+                                .color(theme::colors().fg)
                                 .wrapping(text::Wrapping::None)
                         )
                         .width(Length::Fill)
                         .clip(true),
                         text(c.when.clone())
                             .size(12)
-                            .color(theme::DESCRIPTION_FG)
+                            .color(theme::colors().description_fg)
                             .wrapping(text::Wrapping::None),
                     ]
                     .spacing(6);
@@ -2313,16 +3161,19 @@ impl App {
                             .width(Length::Fill)
                             .padding([2, 20])
                             .on_press(Message::ShowInOutput(detail))
-                            .style(|_, status| theme::flat(false, status, theme::FG)),
+                            .style(|_, status| theme::flat(false, status, theme::colors().fg)),
                     );
                 }
             }
         }
-        container(column![header, scrollable(list).height(Length::Fill)])
+        let part = container(column![header, scrollable(list).height(Length::Fill)])
             .width(Length::Fill)
-            .height(200)
-            .style(|_| top_bordered(theme::CHROME))
-            .into()
+            .height(self.timeline_height)
+            .style(|_| top_bordered(theme::colors().sidebar_bg));
+        Sash::new(part, Edge::Top, self.timeline_height, |h| {
+            Message::Resize(Part::Timeline, h)
+        })
+        .into()
     }
 
     fn search_view(&self) -> Element<'_, Message> {
@@ -2339,13 +3190,13 @@ impl App {
             .size(13)
             .style(input_style);
         let replace_all = button(icon(glyph::REPLACE_ALL, 16).color(if self.replace_armed {
-            theme::ACCENT
+            theme::colors().accent
         } else {
-            theme::FG
+            theme::colors().fg
         }))
         .padding([3, 5])
         .on_press_maybe((!self.search_hits.is_empty()).then_some(Message::ReplaceAll))
-        .style(|_, status| theme::flat(false, status, theme::FG));
+        .style(|_, status| theme::flat(false, status, theme::colors().fg));
         let mut results = column![];
         let root = self.explorer.root();
         let mut current: Option<&Path> = None;
@@ -2369,16 +3220,16 @@ impl App {
                 results = results.push(
                     container(
                         row![
-                            icon(glyph::CHEVRON_DOWN, 14).color(theme::FG),
-                            text(name).size(13).color(theme::FG),
+                            icon(glyph::CHEVRON_DOWN, 14).color(theme::colors().fg),
+                            text(name).size(13).color(theme::colors().fg),
                             text(dir)
                                 .size(12)
-                                .color(theme::DESCRIPTION_FG)
+                                .color(theme::colors().description_fg)
                                 .width(Length::Fill),
-                            container(text(count.to_string()).size(11).color(theme::FG))
+                            container(text(count.to_string()).size(11).color(theme::colors().fg))
                                 .padding([0, 6])
                                 .style(|_| container::Style {
-                                    background: Some(Background::Color(theme::INPUT_BG)),
+                                    background: Some(Background::Color(theme::colors().input_bg)),
                                     border: Border {
                                         radius: 8.0.into(),
                                         ..Border::default()
@@ -2400,17 +3251,19 @@ impl App {
             let part = |r: std::ops::Range<usize>| chars[r].iter().collect::<String>();
             let line = row![
                 Space::new().width(28),
-                text(part(0..a)).size(13).color(theme::FG),
-                container(text(part(a..b)).size(13).color(theme::FG))
-                    .style(|_| theme::filled(theme::FIND_MATCH)),
-                text(part(b..chars.len())).size(13).color(theme::FG),
+                text(part(0..a)).size(13).color(theme::colors().fg),
+                container(text(part(a..b)).size(13).color(theme::colors().fg))
+                    .style(|_| theme::filled(theme::colors().find_match)),
+                text(part(b..chars.len()))
+                    .size(13)
+                    .color(theme::colors().fg),
             ];
             results = results.push(
                 button(line)
                     .width(Length::Fill)
                     .padding([1, 0])
                     .on_press(Message::OpenAt(hit.path.clone(), hit.line, hit.col))
-                    .style(|_, status| theme::flat(false, status, theme::FG)),
+                    .style(|_, status| theme::flat(false, status, theme::colors().fg)),
             );
         }
         column![
@@ -2427,7 +3280,7 @@ impl App {
             container(
                 text(self.search_status.clone())
                     .size(12)
-                    .color(theme::DESCRIPTION_FG)
+                    .color(theme::colors().description_fg)
             )
             .padding([6, 14]),
             scrollable(results).height(Length::Fill),
@@ -2446,18 +3299,18 @@ impl App {
                 glyph::CLOSE
             };
             let close = button(icon(close_glyph, 14).color(if active {
-                theme::TAB_ACTIVE_FG
+                theme::colors().tab_active_fg
             } else {
-                theme::TAB_INACTIVE_FG
+                theme::colors().tab_inactive_fg
             }))
             .padding([1, 2])
             .on_press(Message::CloseTab(i))
-            .style(|_, status| theme::flat(false, status, theme::FG));
+            .style(|_, status| theme::flat(false, status, theme::colors().fg));
             let label = row![
                 text(tab.title()).size(13).color(if active {
-                    theme::TAB_ACTIVE_FG
+                    theme::colors().tab_active_fg
                 } else {
-                    theme::TAB_INACTIVE_FG
+                    theme::colors().tab_inactive_fg
                 }),
                 close
             ]
@@ -2467,7 +3320,7 @@ impl App {
             // borders wrap all four sides, so it is drawn as its own strip).
             let top = container(Space::new().width(Length::Fill).height(1)).style(move |_| {
                 if active {
-                    theme::filled(theme::ACCENT)
+                    theme::filled(theme::colors().tab_active_border_top)
                 } else {
                     container::Style::default()
                 }
@@ -2475,9 +3328,9 @@ impl App {
             let body = container(label).padding([6, 12]);
             let cell = container(column![top, body].width(Length::Shrink)).style(move |_| {
                 theme::filled(if active {
-                    theme::EDITOR_BG
+                    theme::colors().tab_active_bg
                 } else {
-                    theme::CHROME
+                    theme::colors().tab_inactive_bg
                 })
             });
             tabs = tabs.push(mouse_area(cell).on_press(Message::ActivateTab(i)));
@@ -2488,7 +3341,7 @@ impl App {
             )),
         )
         .width(Length::Fill)
-        .style(|_| theme::filled(theme::CHROME))
+        .style(|_| theme::filled(theme::colors().tabs_bg))
         .into()
     }
 
@@ -2501,18 +3354,19 @@ impl App {
         let mut crumbs = row![].spacing(2).align_y(Alignment::Center);
         for (i, part) in rel.iter().enumerate() {
             if i > 0 {
-                crumbs = crumbs.push(icon(glyph::CHEVRON_RIGHT, 12).color(theme::DESCRIPTION_FG));
+                crumbs = crumbs
+                    .push(icon(glyph::CHEVRON_RIGHT, 12).color(theme::colors().breadcrumb_fg));
             }
             crumbs = crumbs.push(
                 text(part.to_string_lossy().into_owned())
                     .size(12)
-                    .color(theme::DESCRIPTION_FG),
+                    .color(theme::colors().breadcrumb_fg),
             );
         }
         container(crumbs)
             .padding([2, 16])
             .width(Length::Fill)
-            .style(|_| theme::filled(theme::EDITOR_BG))
+            .style(|_| theme::filled(theme::colors().editor_bg))
             .into()
     }
 
@@ -2651,10 +3505,10 @@ impl App {
             row![
                 text(label)
                     .size(13)
-                    .color(theme::DESCRIPTION_FG)
+                    .color(theme::colors().description_fg)
                     .width(170)
                     .align_x(Alignment::End),
-                text(keys).size(13).color(theme::FG),
+                text(keys).size(13).color(theme::colors().fg),
             ]
             .spacing(16)
         };
@@ -2669,7 +3523,7 @@ impl App {
             .spacing(10),
         )
         .center(Length::Fill)
-        .style(|_| theme::filled(theme::EDITOR_BG))
+        .style(|_| theme::filled(theme::colors().editor_bg))
         .into()
     }
 
@@ -2678,15 +3532,15 @@ impl App {
         let tab = |label: String, underline: f32, tab: PanelTab| {
             let on = self.panel_tab == tab;
             let mut title = column![text(label).size(11).color(if on {
-                theme::FG
+                theme::colors().panel_title_fg
             } else {
-                theme::DESCRIPTION_FG
+                theme::colors().panel_title_inactive_fg
             })]
             .spacing(4);
             if on {
                 title = title.push(
                     container(Space::new().width(underline).height(1))
-                        .style(|_| theme::filled(theme::ACCENT)),
+                        .style(|_| theme::filled(theme::colors().panel_title_border)),
                 );
             }
             mouse_area(title).on_press(Message::ShowPanel(tab))
@@ -2703,6 +3557,7 @@ impl App {
                 PanelTab::Problems
             ),
             tab("OUTPUT".into(), 52.0, PanelTab::Output),
+            tab("TERMINAL".into(), 64.0, PanelTab::Terminal),
             Space::new().width(Length::Fill),
             icon_button(glyph::CLOSE, false, Message::Action(Action::TogglePanel))
         ]
@@ -2712,7 +3567,7 @@ impl App {
             PanelTab::Output => scrollable(column(
                 self.output
                     .iter()
-                    .map(|l| editor::mono(l.clone()).color(theme::FG).into()),
+                    .map(|l| editor::mono(l.clone()).color(theme::colors().fg).into()),
             ))
             .anchor_bottom()
             .height(Length::Fill)
@@ -2722,12 +3577,58 @@ impl App {
                 .height(Length::Fill)
                 .width(Length::Fill)
                 .into(),
+            PanelTab::Terminal => self.terminal_view(),
         };
-        container(column![header, body].spacing(6))
+        let part = container(column![header, body].spacing(6))
             .padding([6, 16])
-            .height(PANEL_HEIGHT)
+            .height(self.panel_height)
             .width(Length::Fill)
-            .style(|_| top_bordered(theme::CHROME))
+            .style(|_| top_bordered(theme::colors().panel_bg));
+        Sash::new(part, Edge::Top, self.panel_height, |h| {
+            Message::Resize(Part::Panel, h)
+        })
+        .into()
+    }
+
+    fn terminal_view(&self) -> Element<'_, Message> {
+        let body: Element<'_, Message> = match &self.terminal {
+            Some(term) => {
+                let screen = term_view::view(term, self.terminal_focused);
+                if term.exited() {
+                    column![
+                        screen,
+                        text("The terminal process exited. Press any key to start a new one.")
+                            .size(12)
+                            .color(theme::colors().description_fg)
+                    ]
+                    .into()
+                } else {
+                    screen
+                }
+            }
+            None => text("Starting terminal…")
+                .size(12)
+                .color(theme::colors().description_fg)
+                .into(),
+        };
+        let area = mouse_area(
+            container(body)
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .style(|_| theme::filled(theme::colors().terminal_bg)),
+        )
+        .on_press(Message::TerminalFocus)
+        .on_scroll(|delta| {
+            let lines = match delta {
+                iced::mouse::ScrollDelta::Lines { y, .. } => y * 3.0,
+                iced::mouse::ScrollDelta::Pixels { y, .. } => y / editor::LINE_HEIGHT,
+            };
+            Message::TerminalScroll(lines)
+        })
+        .interaction(iced::mouse::Interaction::Text);
+        iced::widget::sensor(area)
+            .on_show(Message::TerminalArea)
+            .on_resize(Message::TerminalArea)
             .into()
     }
 
@@ -2741,15 +3642,18 @@ impl App {
             } else {
                 "No problems have been detected in the workspace."
             };
-            return text(note).size(12).color(theme::DESCRIPTION_FG).into();
+            return text(note)
+                .size(12)
+                .color(theme::colors().description_fg)
+                .into();
         }
         let root = self.explorer.root();
         let mut rows = column![];
         for (path, d) in list.into_iter().take(500) {
             let (glyph, color) = match d.severity {
-                Severity::Error => (glyph::ERROR, theme::ERROR),
-                Severity::Warning => (glyph::WARNING, theme::WARNING),
-                Severity::Information | Severity::Hint => (glyph::INFO, theme::INFO),
+                Severity::Error => (glyph::ERROR, theme::colors().error),
+                Severity::Warning => (glyph::WARNING, theme::colors().warning),
+                Severity::Information | Severity::Hint => (glyph::INFO, theme::colors().info),
             };
             let place = format!(
                 "{}{}  [Ln {}, Col {}]",
@@ -2764,11 +3668,11 @@ impl App {
                 icon(glyph, 14).color(color),
                 text(d.message.lines().next().unwrap_or_default().to_string())
                     .size(13)
-                    .color(theme::FG)
+                    .color(theme::colors().fg)
                     .wrapping(text::Wrapping::None),
                 text(place)
                     .size(12)
-                    .color(theme::DESCRIPTION_FG)
+                    .color(theme::colors().description_fg)
                     .wrapping(text::Wrapping::None),
             ]
             .spacing(6)
@@ -2782,19 +3686,19 @@ impl App {
                         d.range.start.line,
                         d.range.start.col,
                     ))
-                    .style(|_, status| theme::flat(false, status, theme::FG)),
+                    .style(|_, status| theme::flat(false, status, theme::colors().fg)),
             );
         }
         rows.into()
     }
 
     fn status_bar(&self) -> Element<'_, Message> {
-        let item = |s: String| text(s).size(12).color(theme::FG);
+        let item = |s: String| text(s).size(12).color(theme::colors().status_fg);
         // Branch, like VS Code's status bar; clicking opens Source Control.
         let branch: Element<'_, Message> = match &self.repo {
             Some(repo) => button(
                 row![
-                    icon(glyph::BRANCH, 14).color(theme::FG),
+                    icon(glyph::BRANCH, 14).color(theme::colors().status_fg),
                     item(repo.branch.clone().unwrap_or_else(|| "(detached)".into()))
                 ]
                 .spacing(4)
@@ -2802,16 +3706,16 @@ impl App {
             )
             .padding([0, 4])
             .on_press(Message::Action(Action::ShowSourceControl))
-            .style(|_, status| theme::flat(false, status, theme::FG))
+            .style(|_, status| theme::flat(false, status, theme::colors().status_fg))
             .into(),
             None => Space::new().width(0).into(),
         };
         let (errors, warnings) = problem_counts(&self.diagnostics);
         let problems = button(
             row![
-                icon(glyph::ERROR, 14).color(theme::FG),
+                icon(glyph::ERROR, 14).color(theme::colors().status_fg),
                 item(errors.to_string()),
-                icon(glyph::WARNING, 14).color(theme::FG),
+                icon(glyph::WARNING, 14).color(theme::colors().status_fg),
                 item(warnings.to_string()),
             ]
             .spacing(4)
@@ -2819,7 +3723,7 @@ impl App {
         )
         .padding([0, 4])
         .on_press(Message::ShowPanel(PanelTab::Problems))
-        .style(|_, status| theme::flat(false, status, theme::FG));
+        .style(|_, status| theme::flat(false, status, theme::colors().status_fg));
         let mut right = row![].spacing(18);
         if let Some(tab) = self.workspace.active() {
             let doc = tab.doc();
@@ -2863,7 +3767,7 @@ impl App {
         .padding([2, 10])
         .height(22)
         .width(Length::Fill)
-        .style(|_| top_bordered(theme::CHROME))
+        .style(|_| top_bordered(theme::colors().status_bg))
         .into()
     }
 
@@ -2888,23 +3792,118 @@ impl App {
     }
 }
 
+/// A one-line prompt under the title bar, like VS Code's quick input.
+fn prompt_overlay<'a>(
+    base: impl Into<Element<'a, Message>>,
+    title: &'a str,
+    input: iced::widget::TextInput<'a, Message>,
+) -> Element<'a, Message> {
+    let backdrop =
+        mouse_area(Space::new().width(Length::Fill).height(Length::Fill)).on_press(Message::Escape);
+    let card = container(
+        column![
+            text(title).size(12).color(theme::colors().description_fg),
+            input.padding([4, 8]).size(13).style(input_style)
+        ]
+        .spacing(6),
+    )
+    .padding(8)
+    .width(600)
+    .style(|_| container::Style {
+        background: Some(Background::Color(theme::colors().quick_input_bg)),
+        border: Border {
+            color: theme::colors().widget_border,
+            width: 1.0,
+            radius: 6.0.into(),
+        },
+        ..Default::default()
+    });
+    let overlay = column![
+        Space::new().height(TITLE_HEIGHT + 4.0),
+        container(card).width(Length::Fill).center_x(Length::Fill)
+    ];
+    stack![base.into(), backdrop, overlay].into()
+}
+
+/// settings.json keys: VS Code's theme name, plus where a non-bundled theme
+/// lives so startup needn't scan every extension to find it.
+const THEME_KEY: &str = "workbench.colorTheme";
+const THEME_PATH_KEY: &str = "verdigris.colorThemePath";
+const THEME_KIND_KEY: &str = "verdigris.colorThemeKind";
+
+/// Records `entry` as the color theme in the settings file at `path`.
+fn save_theme_setting(path: &Path, entry: &ThemeEntry) -> Result<(), String> {
+    let mut settings = UserSettings::load(path);
+    settings.set(THEME_KEY, Some(&entry.label));
+    match &entry.source {
+        ThemeSource::File(file) => {
+            settings.set(THEME_PATH_KEY, Some(&file.to_string_lossy()));
+            settings.set(THEME_KIND_KEY, Some(entry.kind.ui_theme()));
+        }
+        ThemeSource::Builtin(_) => {
+            settings.set(THEME_PATH_KEY, None);
+            settings.set(THEME_KIND_KEY, None);
+        }
+    }
+    settings.save().map_err(|e| e.to_string())
+}
+
+/// The theme settings.json asks for; Dark Modern if none (or an unknown one).
+fn saved_theme(settings: &UserSettings) -> ThemeEntry {
+    let Some(label) = settings.get(THEME_KEY) else {
+        return verdigris_extensions::default_theme();
+    };
+    if let Some(path) = settings.get(THEME_PATH_KEY) {
+        return ThemeEntry {
+            label: label.to_string(),
+            kind: settings
+                .get(THEME_KIND_KEY)
+                .and_then(ThemeKind::from_ui_theme)
+                .unwrap_or_default(),
+            source: ThemeSource::File(PathBuf::from(path)),
+            extension: String::new(),
+        };
+    }
+    verdigris_extensions::builtin_themes()
+        .into_iter()
+        .find(|t| t.label == label)
+        .unwrap_or_else(verdigris_extensions::default_theme)
+}
+
+/// VS Code's picker order: dark, light, then high contrast themes.
+fn theme_group(kind: ThemeKind) -> u8 {
+    match kind {
+        ThemeKind::Dark => 0,
+        ThemeKind::Light => 1,
+        ThemeKind::HighContrastDark | ThemeKind::HighContrastLight => 2,
+    }
+}
+
+/// `~/x` as typed in a prompt.
+fn expand_home(path: &str) -> PathBuf {
+    match (path.strip_prefix("~/"), std::env::home_dir()) {
+        (Some(rest), Some(home)) => home.join(rest),
+        _ => PathBuf::from(path),
+    }
+}
+
 /// VS Code input box: dark field, blue border when focused.
 fn input_style(_: &Theme, status: text_input::Status) -> text_input::Style {
     text_input::Style {
-        background: Background::Color(theme::INPUT_BG),
+        background: Background::Color(theme::colors().input_bg),
         border: Border {
             color: if matches!(status, text_input::Status::Focused { .. }) {
-                theme::ACCENT
+                theme::colors().accent
             } else {
-                theme::INPUT_BORDER
+                theme::colors().input_border
             },
             width: 1.0,
             radius: 2.0.into(),
         },
-        icon: theme::FG,
-        placeholder: theme::DESCRIPTION_FG,
-        value: theme::FG,
-        selection: theme::SELECTION,
+        icon: theme::colors().input_fg,
+        placeholder: theme::colors().input_placeholder,
+        value: theme::colors().input_fg,
+        selection: theme::colors().selection,
     }
 }
 
@@ -2916,20 +3915,29 @@ fn menu_dropdown(menu: Menu) -> Element<'static, Message> {
                 text(label).size(13).width(Length::Fill),
                 text(shortcut_label(keys))
                     .size(12)
-                    .color(theme::DESCRIPTION_FG)
+                    .color(theme::colors().description_fg)
             ])
             .width(280)
             .padding([5, 14])
             .on_press(Message::Action(action))
-            .style(|_, s| theme::flat(false, s, theme::FG)),
+            .style(|_, status| button::Style {
+                background: matches!(status, button::Status::Hovered | button::Status::Pressed)
+                    .then(|| Background::Color(theme::colors().menu_selection_bg)),
+                text_color: theme::colors().menu_fg,
+                border: Border {
+                    radius: 4.0.into(),
+                    ..Border::default()
+                },
+                ..Default::default()
+            }),
         );
     }
     container(items)
         .padding(4)
         .style(|_| container::Style {
-            background: Some(Background::Color(theme::MENU_BG)),
+            background: Some(Background::Color(theme::colors().menu_bg)),
             border: Border {
-                color: theme::WIDGET_BORDER,
+                color: theme::colors().widget_border,
                 width: 1.0,
                 radius: 6.0.into(),
             },
@@ -3026,14 +4034,14 @@ fn signature_view(help: &SignatureHelp) -> Element<'static, Message> {
         .map_or((0, 0), |r| (byte(r.start), byte(r.end)));
     let label = &help.label;
     let spans: Vec<iced::widget::text::Span<'static, (), iced::Font>> = vec![
-        span(label[..a].to_string()).color(theme::FG),
+        span(label[..a].to_string()).color(theme::colors().fg),
         span(label[a..b].to_string())
-            .color(theme::LIST_HIGHLIGHT)
+            .color(theme::colors().list_highlight)
             .font(iced::Font {
                 weight: iced::font::Weight::Bold,
                 ..iced::Font::MONOSPACE
             }),
-        span(label[b..].to_string()).color(theme::FG),
+        span(label[b..].to_string()).color(theme::colors().fg),
     ];
     let mut body = column![
         rich_text(spans)
@@ -3046,7 +4054,7 @@ fn signature_view(help: &SignatureHelp) -> Element<'static, Message> {
         body = body.push(
             text(first.to_string())
                 .size(12)
-                .color(theme::DESCRIPTION_FG),
+                .color(theme::colors().description_fg),
         );
     }
     container(body)
@@ -3063,9 +4071,9 @@ const HOVER_MAX_HEIGHT: f32 = 260.0;
 /// editorSuggestWidget / editorHoverWidget look: widget background, thin border.
 fn widget_card(_: &Theme) -> container::Style {
     container::Style {
-        background: Some(Background::Color(theme::WIDGET_BG)),
+        background: Some(Background::Color(theme::colors().widget_bg)),
         border: Border {
-            color: theme::WIDGET_EDGE,
+            color: theme::colors().widget_edge,
             width: 1.0,
             radius: 3.0.into(),
         },
@@ -3086,7 +4094,7 @@ fn completion_view(c: &CompletionPopup) -> (Element<'static, Message>, f32) {
             container(
                 text(item.label.clone())
                     .size(13)
-                    .color(theme::FG)
+                    .color(theme::colors().fg)
                     .wrapping(text::Wrapping::None)
             )
             .clip(true),
@@ -3094,7 +4102,7 @@ fn completion_view(c: &CompletionPopup) -> (Element<'static, Message>, f32) {
             container(
                 text(item.detail.clone().unwrap_or_default())
                     .size(12)
-                    .color(theme::DESCRIPTION_FG)
+                    .color(theme::colors().description_fg)
                     .wrapping(text::Wrapping::None)
             )
             .max_width(220)
@@ -3108,7 +4116,7 @@ fn completion_view(c: &CompletionPopup) -> (Element<'static, Message>, f32) {
                 .height(COMPLETION_ROW_HEIGHT)
                 .padding([2, 6])
                 .on_press(Message::CompletionPick(row))
-                .style(move |_, status| theme::flat(selected, status, theme::FG)),
+                .style(move |_, status| theme::flat(selected, status, theme::colors().fg)),
         );
     }
     let shown = c.shown.len().min(COMPLETION_ROWS) as f32;
@@ -3140,14 +4148,14 @@ fn hover_view(markdown: &str) -> Element<'static, Message> {
         if !code && line.trim() == "---" {
             lines = lines.push(
                 container(Space::new().width(Length::Fill).height(1))
-                    .style(|_| theme::filled(theme::WIDGET_EDGE)),
+                    .style(|_| theme::filled(theme::colors().widget_edge)),
             );
             continue;
         }
         lines = lines.push(if code {
-            editor::mono(line.replace('\t', "    ")).color(theme::FG)
+            editor::mono(line.replace('\t', "    ")).color(theme::colors().fg)
         } else {
-            text(line.to_string()).size(13).color(theme::FG)
+            text(line.to_string()).size(13).color(theme::colors().fg)
         });
     }
     container(scrollable(container(lines).padding([6, 10])))
@@ -3161,6 +4169,29 @@ fn hover_view(markdown: &str) -> Element<'static, Message> {
 enum PanelTab {
     Problems,
     Output,
+    Terminal,
+}
+
+/// The AI chat conversation (ADR-0009).
+#[derive(Debug, Default)]
+struct Chat {
+    messages: Vec<ChatMessage>,
+    input: String,
+    /// The answer streaming in: (request id, stop flag read by the worker).
+    streaming: Option<(u64, std::sync::Arc<std::sync::atomic::AtomicBool>)>,
+    request: u64,
+    /// Who answers ("Claude (claude-opus-5-5)").
+    label: String,
+    notice: Option<String>,
+    /// The active file is left out of the next question.
+    without_file: bool,
+}
+
+/// What the chat worker thread reports.
+#[derive(Debug, Clone)]
+enum ChatStream {
+    Text(String),
+    Done(Result<verdigris_application::Finish, String>),
 }
 
 #[derive(Debug, Clone)]
@@ -3224,7 +4255,9 @@ fn diff_view(diff: &DiffView) -> Element<'_, Message> {
     let side = if diff.staged { "Index" } else { "Working Tree" };
     let header = row![
         icon(glyph::DIFF, 14),
-        text(format!("{name} ({side})")).size(13).color(theme::FG),
+        text(format!("{name} ({side})"))
+            .size(13)
+            .color(theme::colors().fg),
         Space::new().width(Length::Fill),
         icon_button(glyph::CLOSE, false, Message::CloseDiff),
     ]
@@ -3258,22 +4291,22 @@ fn diff_view(diff: &DiffView) -> Element<'_, Message> {
                     first(|l| l.new),
                     without(DiffLineKind::Removed)
                 ))
-                .color(theme::DESCRIPTION_FG),
+                .color(theme::colors().description_fg),
             )
             .padding([4, 0]),
         );
         for line in hunk.iter().take(DIFF_MAX_ROWS - built) {
             let (sign, background) = match line.kind {
                 DiffLineKind::Context => (' ', None),
-                DiffLineKind::Removed => ('-', Some(theme::DIFF_REMOVED)),
-                DiffLineKind::Added => ('+', Some(theme::DIFF_INSERTED)),
+                DiffLineKind::Removed => ('-', Some(theme::colors().diff_removed)),
+                DiffLineKind::Added => ('+', Some(theme::colors().diff_inserted)),
             };
             rows = rows.push(
                 container(row![
                     editor::mono(format!("{} {}  ", number(line.old), number(line.new)))
-                        .color(theme::LINE_NUMBER),
+                        .color(theme::colors().line_number),
                     editor::mono(format!("{sign} {}", line.text.replace('\t', "    ")))
-                        .color(theme::FG),
+                        .color(theme::colors().fg),
                 ])
                 .width(Length::Fill)
                 .style(move |_| container::Style {
@@ -3293,8 +4326,9 @@ fn diff_view(diff: &DiffView) -> Element<'_, Message> {
         (total > built).then(|| format!("{} more lines not shown.", total - built))
     };
     if let Some(note) = note {
-        rows =
-            rows.push(container(text(note).size(12).color(theme::DESCRIPTION_FG)).padding([8, 0]));
+        rows = rows.push(
+            container(text(note).size(12).color(theme::colors().description_fg)).padding([8, 0]),
+        );
     }
     column![
         container(header).padding([4, 16]).width(Length::Fill),
@@ -3306,18 +4340,32 @@ fn diff_view(diff: &DiffView) -> Element<'_, Message> {
 }
 
 fn icon_button(glyph: char, on: bool, message: Message) -> Element<'static, Message> {
-    button(icon(glyph, 16).color(if on { theme::FG } else { theme::DESCRIPTION_FG }))
-        .padding([3, 5])
-        .on_press(message)
-        .style(|_, status| theme::flat(false, status, theme::FG))
-        .into()
+    button(icon(glyph, 16).color(if on {
+        theme::colors().fg
+    } else {
+        theme::colors().description_fg
+    }))
+    .padding([3, 5])
+    .on_press(message)
+    .style(|_, status| theme::flat(false, status, theme::colors().fg))
+    .into()
 }
 
-fn title_button(open: bool, status: button::Status) -> button::Style {
-    let hot = open || matches!(status, button::Status::Hovered | button::Status::Pressed);
-    button::Style {
-        background: hot.then_some(Background::Color(theme::LIST_HOVER)),
-        text_color: theme::FG,
+/// Menu title padding (each side) and the bar's leading space, as laid out in `title_bar`.
+const MENU_PAD: f32 = 8.0;
+
+fn menu_offsets() -> [f32; MENUS.len()] {
+    let mut x = MENU_PAD;
+    MENUS.map(|(_, label)| {
+        let left = x;
+        x += editor::text_width(label, 13.0, iced::Font::DEFAULT) + 2.0 * MENU_PAD;
+        left
+    })
+}
+
+fn title_style(hot: bool) -> container::Style {
+    container::Style {
+        background: hot.then_some(Background::Color(theme::colors().list_hover)),
         border: Border {
             radius: 4.0.into(),
             ..Border::default()
@@ -3329,15 +4377,15 @@ fn title_button(open: bool, status: button::Status) -> button::Style {
 /// iced draws borders on all four sides; these approximate VS Code's single
 /// separators by drawing the chrome with its border color around it.
 fn bottom_bordered(background: iced::Color) -> container::Style {
-    theme::bordered(background, theme::BORDER)
+    theme::bordered(background, theme::colors().border)
 }
 
 fn right_bordered(background: iced::Color) -> container::Style {
-    theme::bordered(background, theme::BORDER)
+    theme::bordered(background, theme::colors().border)
 }
 
 fn top_bordered(background: iced::Color) -> container::Style {
-    theme::bordered(background, theme::BORDER)
+    theme::bordered(background, theme::colors().border)
 }
 
 /// iced 0.14 applies widget operations (like scrolling) without requesting a
@@ -3427,7 +4475,7 @@ fn main() -> iced::Result {
     })
     .font(CODICON_TTF)
     .subscription(App::subscription)
-    .theme(Theme::custom("Verdigris Dark Modern", theme::palette()))
+    .theme(|app: &App| app.iced_theme.clone())
     .window(window)
     .run()
 }
@@ -3549,5 +4597,566 @@ mod tests {
         assert_eq!(language(Some(Path::new("a/b.rs"))), "Rust");
         assert_eq!(language(Some(Path::new("Makefile"))), "Plain Text");
         assert_eq!(language(None), "Plain Text");
+    }
+
+    /// An app on an empty folder; boot's IO (git, file list) is returned as tasks, not run.
+    fn app() -> App {
+        let dir = std::env::temp_dir().join(format!("verdigris-ui-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let config = Config {
+            path: Some(dir),
+            // A plain shell, not the developer's configured login shell.
+            shell: cfg!(unix).then(|| PathBuf::from("/bin/sh")),
+            ..Config::default()
+        };
+        App::boot(config, Instant::now()).0
+    }
+
+    fn press(app: &mut App, key: Key, modifiers: Modifiers, text: Option<&str>) {
+        let _ = app.update(Message::Key(keyboard::Event::KeyPressed {
+            key: key.clone(),
+            modified_key: key,
+            physical_key: keyboard::key::Physical::Unidentified(
+                keyboard::key::NativeCode::Unidentified,
+            ),
+            location: keyboard::Location::Standard,
+            modifiers,
+            text: text.map(Into::into),
+            repeat: false,
+        }));
+    }
+
+    #[test]
+    fn terminal_opens_lazily_takes_keys_and_toggles() {
+        let mut app = app();
+        assert!(
+            app.terminal.is_none(),
+            "no shell until the terminal is shown"
+        );
+        let _ = app.update(Message::Action(Action::ToggleTerminal));
+        assert!(app.panel && app.panel_tab == PanelTab::Terminal);
+        assert!(app.terminal_focused && app.terminal_has_keys());
+        #[cfg(unix)]
+        assert!(app.terminal.is_some());
+        let _ = app.view();
+
+        // The panel's size decides the shell's rows and columns.
+        let _ = app.update(Message::TerminalArea(iced::Size::new(
+            app.char_width * 50.0,
+            editor::LINE_HEIGHT * 7.0,
+        )));
+        assert_eq!(app.terminal_grid, (7, 50));
+        #[cfg(unix)]
+        assert_eq!(app.terminal.as_ref().map(Terminal::size), Some((7, 50)));
+
+        // Typing goes to the shell, not to a new editor tab; Escape too.
+        press(
+            &mut app,
+            Key::Character("x".into()),
+            Modifiers::empty(),
+            Some("x"),
+        );
+        let _ = app.update(Message::Escape);
+        assert!(app.workspace.active().is_none());
+        assert!(app.panel, "Escape is the shell's, the panel stays");
+        // Workbench shortcuts still work from the terminal.
+        press(
+            &mut app,
+            Key::Character("p".into()),
+            Modifiers::COMMAND,
+            None,
+        );
+        assert!(app.palette.is_some());
+        assert!(!app.terminal_has_keys(), "the quick input has the keys");
+        let _ = app.update(Message::Escape);
+        assert!(app.palette.is_none());
+
+        // Output of an earlier, replaced terminal is ignored.
+        let stale = app.terminal_id.wrapping_sub(1);
+        let _ = app.update(Message::TerminalEvent(
+            stale,
+            verdigris_terminal::Event::Exited,
+        ));
+        #[cfg(unix)]
+        assert!(!app.terminal.as_ref().is_some_and(Terminal::exited));
+
+        // A click in the editor takes focus back; Ctrl+` then shows/focuses, then hides.
+        let _ = app.update(Message::EditorPress(
+            iced::Point::ORIGIN,
+            Modifiers::empty(),
+        ));
+        assert!(!app.terminal_has_keys());
+        let _ = app.update(Message::Action(Action::ToggleTerminal));
+        assert!(app.panel && app.terminal_focused);
+        let _ = app.update(Message::Action(Action::ToggleTerminal));
+        assert!(!app.panel && !app.terminal_focused);
+    }
+
+    /// An app whose AI talks to a closed local port with no key in its environment.
+    fn chat_app(config: verdigris_ai::AiConfig) -> App {
+        let mut app = app();
+        app.config.ai = Some((config, HashMap::new()));
+        app
+    }
+
+    fn local_openai() -> verdigris_ai::AiConfig {
+        verdigris_ai::AiConfig {
+            provider: Some("openai".into()),
+            base_url: Some("http://127.0.0.1:9/v1".into()),
+            model: Some("test-model".into()),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn chat_explains_missing_setup_and_keeps_the_question() {
+        let mut app = chat_app(verdigris_ai::AiConfig::default());
+        let _ = app.update(Message::Action(Action::ShowChat));
+        assert!(app.sidebar && app.view == View::Chat);
+        let _ = app.update(Message::ChatInput("why?".into()));
+        let _ = app.update(Message::ChatSend);
+        assert!(
+            app.chat
+                .notice
+                .as_deref()
+                .unwrap_or("")
+                .contains("ANTHROPIC_API_KEY")
+        );
+        assert!(app.chat.messages.is_empty());
+        assert_eq!(app.chat.input, "why?");
+        let _ = app.view();
+    }
+
+    #[test]
+    fn chat_streams_an_answer_and_can_be_stopped() {
+        let mut app = chat_app(local_openai());
+        let _ = app.update(Message::ChatInput("  hello  ".into()));
+        let _ = app.update(Message::ChatSend);
+        let id = app.chat.request;
+        assert!(app.chat.streaming.is_some());
+        assert_eq!(app.chat.input, "");
+        assert_eq!(app.chat.label, "test-model");
+        assert_eq!(app.chat.messages.len(), 2);
+        assert_eq!(app.chat.messages[0].text, "hello");
+        // A second send while streaming does nothing.
+        let _ = app.update(Message::ChatInput("again".into()));
+        let _ = app.update(Message::ChatSend);
+        assert_eq!(app.chat.messages.len(), 2);
+
+        for piece in ["Hel", "lo"] {
+            let _ = app.update(Message::ChatStream(id, ChatStream::Text(piece.into())));
+        }
+        let _ = app.update(Message::ChatStream(
+            id - 1,
+            ChatStream::Text("stale".into()),
+        ));
+        let _ = app.view();
+        let _ = app.update(Message::ChatStream(
+            id,
+            ChatStream::Done(Ok(verdigris_application::Finish::Truncated)),
+        ));
+        assert_eq!(app.chat.messages[1].text, "Hello");
+        assert!(app.chat.streaming.is_none());
+        assert!(app.chat.notice.as_deref().unwrap_or("").contains("cut off"));
+
+        // Stop keeps the partial answer and ignores what the worker still sends.
+        app.chat.input = "next".into();
+        let _ = app.update(Message::ChatSend);
+        let id = app.chat.request;
+        let _ = app.update(Message::ChatStream(id, ChatStream::Text("part".into())));
+        let _ = app.update(Message::ChatStop);
+        let _ = app.update(Message::ChatStream(id, ChatStream::Text("more".into())));
+        assert_eq!(
+            app.chat.messages.last().map(|m| m.text.as_str()),
+            Some("part")
+        );
+        assert_eq!(app.chat.notice.as_deref(), Some("Stopped."));
+
+        let _ = app.update(Message::ChatNew);
+        assert!(app.chat.messages.is_empty() && app.chat.notice.is_none());
+    }
+
+    #[test]
+    fn a_failed_answer_gives_the_question_back() {
+        let mut app = chat_app(local_openai());
+        app.chat.input = "explain".into();
+        let _ = app.update(Message::ChatSend);
+        let id = app.chat.request;
+        let _ = app.update(Message::ChatStream(
+            id,
+            ChatStream::Done(Err("network: connection refused".into())),
+        ));
+        assert!(app.chat.messages.is_empty());
+        assert_eq!(app.chat.input, "explain");
+        assert_eq!(
+            app.chat.notice.as_deref(),
+            Some("network: connection refused")
+        );
+    }
+
+    #[test]
+    fn chat_context_is_the_active_file_unless_turned_off() {
+        let dir = std::env::temp_dir().join(format!("verdigris-ui-chat-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("lib.rs");
+        std::fs::write(&file, "pub fn answer() -> u32 { 42 }\n").unwrap();
+        let mut app = App::boot(
+            Config {
+                path: Some(dir.clone()),
+                ..Config::default()
+            },
+            Instant::now(),
+        )
+        .0;
+        let _ = app.update(Message::OpenFile(file));
+        let _ = app.update(Message::Action(Action::SelectAll));
+        let prompt = app.chat_system_prompt();
+        assert!(prompt.contains("`lib.rs` (Rust)"), "{prompt}");
+        assert!(prompt.contains("pub fn answer() -> u32 { 42 }"));
+        assert!(prompt.contains("<selection>"));
+        let _ = app.update(Message::ChatToggleContext);
+        let prompt = app.chat_system_prompt();
+        assert!(!prompt.contains("answer()"));
+        let _ = app.view();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn extensions_view_handles_results_errors_and_stale_searches() {
+        let mut app = app();
+        app.ext_search_id = 5;
+        app.market.searching = true;
+        let _ = app.update(Message::ExtResults(4, Ok(Vec::new())));
+        assert!(app.market.searching, "an older search's answer is ignored");
+        let _ = app.update(Message::ExtResults(5, Err("open-vsx.org: offline".into())));
+        assert!(!app.market.searching);
+        assert_eq!(app.market.notice.as_deref(), Some("open-vsx.org: offline"));
+        let _ = app.update(Message::ExtInstalled(Err("bad hash".into())));
+        assert_eq!(app.market.notice.as_deref(), Some("bad hash"));
+        assert!(app.market.installing.is_none());
+        let _ = app.update(Message::ExtList(vec![
+            verdigris_extensions::InstalledExtension {
+                dir: "/x/acme.night-1.0.0".into(),
+                name: "Acme".into(),
+                version: "1.0.0".into(),
+                themes: 0,
+            },
+        ]));
+        assert_eq!(app.market.installed.len(), 1);
+        app.view = View::Extensions;
+        app.sidebar = true;
+        let _ = app.view();
+        // Installing from a stale index (no results) does nothing.
+        let _ = app.update(Message::ExtInstall(99));
+        assert!(app.market.installing.is_none());
+        assert!(
+            palette_commands()
+                .iter()
+                .any(|(l, k, a)| l == "View: Extensions"
+                    && *a == Action::ShowExtensions
+                    && k.ends_with("Shift+X"))
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_exited_shell_restarts_on_the_next_key() {
+        let mut app = app();
+        let _ = app.update(Message::Action(Action::ToggleTerminal));
+        let first = app.terminal_id;
+        let _ = app.update(Message::TerminalEvent(
+            first,
+            verdigris_terminal::Event::Exited,
+        ));
+        assert!(app.terminal.as_ref().is_some_and(Terminal::exited));
+        let _ = app.view();
+        press(&mut app, Key::Named(Named::Enter), Modifiers::empty(), None);
+        assert_eq!(app.terminal_id, first + 1);
+        assert!(app.terminal.as_ref().is_some_and(|t| !t.exited()));
+    }
+
+    #[test]
+    fn clicking_menu_titles_opens_switches_and_closes() {
+        let mut app = app();
+        let _ = app.update(Message::OpenMenu(Menu::File));
+        assert_eq!(app.menu, Some(Menu::File));
+        // Another title switches in one click (the backdrop doesn't cover the title bar).
+        let _ = app.update(Message::OpenMenu(Menu::Edit));
+        assert_eq!(app.menu, Some(Menu::Edit));
+        // The open title closes it.
+        let _ = app.update(Message::OpenMenu(Menu::Edit));
+        assert_eq!(app.menu, None);
+    }
+
+    #[test]
+    fn hovering_titles_switches_only_while_a_menu_is_open() {
+        let mut app = app();
+        let _ = app.update(Message::HoverMenu(Menu::Edit));
+        assert_eq!(app.menu, None);
+        assert_eq!(app.menu_hover, Some(Menu::Edit));
+        let _ = app.update(Message::OpenMenu(Menu::File));
+        let _ = app.update(Message::HoverMenu(Menu::View));
+        assert_eq!(app.menu, Some(Menu::View));
+        // Leaving the titles (towards the dropdown) keeps the menu open.
+        let _ = app.update(Message::LeaveMenu);
+        assert_eq!(app.menu_hover, None);
+        assert_eq!(app.menu, Some(Menu::View));
+    }
+
+    #[test]
+    fn menus_close_on_backdrop_escape_and_picked_items() {
+        let mut app = app();
+        let _ = app.update(Message::OpenMenu(Menu::File));
+        let _ = app.update(Message::CloseMenu);
+        assert_eq!(app.menu, None);
+        let _ = app.update(Message::OpenMenu(Menu::View));
+        let _ = app.update(Message::Escape);
+        assert_eq!(app.menu, None);
+        let _ = app.update(Message::OpenMenu(Menu::View));
+        let _ = app.update(Message::Action(Action::TogglePanel));
+        assert_eq!(app.menu, None);
+        assert!(app.panel);
+    }
+
+    #[test]
+    fn dropdowns_open_under_their_titles() {
+        let x = menu_offsets();
+        assert_eq!(x[0], MENU_PAD);
+        for pair in x.windows(2) {
+            // Each title is its text plus padding on both sides.
+            assert!(pair[1] - pair[0] > 2.0 * MENU_PAD, "{x:?}");
+        }
+        // Steps follow the measured labels: the old fixed 52 px step misplaced
+        // every dropdown after a short title like "Go".
+        let go = x[4] - x[3];
+        assert_eq!(
+            go,
+            editor::text_width("Go", 13.0, iced::Font::DEFAULT) + 2.0 * MENU_PAD
+        );
+        assert_ne!(go, x[1] - x[0], "{x:?}");
+    }
+
+    #[test]
+    fn parts_resize_down_to_a_minimum() {
+        let mut app = app();
+        let cases = [
+            (Part::Sidebar, 400.0, 400.0),
+            (Part::Sidebar, 10.0, SIDEBAR_MIN),
+            (Part::Panel, 320.0, 320.0),
+            (Part::Panel, -50.0, PANEL_MIN),
+            (Part::Timeline, 90.0, 90.0),
+            (Part::Timeline, 0.0, TIMELINE_MIN),
+        ];
+        for (part, asked, got) in cases {
+            let _ = app.update(Message::Resize(part, asked));
+            let size = match part {
+                Part::Sidebar => app.sidebar_width,
+                Part::Panel => app.panel_height,
+                Part::Timeline => app.timeline_height,
+            };
+            assert_eq!(size, got, "{part:?} {asked}");
+        }
+    }
+
+    #[test]
+    fn side_bar_position_toggles_and_is_a_palette_command() {
+        let mut app = app();
+        assert!(!app.sidebar_right);
+        let _ = app.update(Message::Action(Action::ToggleSidebarPosition));
+        assert!(app.sidebar_right);
+        let _ = app.update(Message::Action(Action::ToggleSidebarPosition));
+        assert!(!app.sidebar_right);
+        assert!(
+            palette_commands()
+                .iter()
+                .any(|(l, _, a)| l == "View: Toggle Primary Side Bar Position"
+                    && *a == Action::ToggleSidebarPosition)
+        );
+    }
+
+    #[test]
+    fn saved_theme_reads_vs_code_style_settings() {
+        let dir =
+            std::env::temp_dir().join(format!("verdigris-ui-settings-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let settings = |name: &str, json: &str| {
+            let path = dir.join(name);
+            std::fs::write(&path, json).unwrap();
+            UserSettings::load(&path)
+        };
+        let default = verdigris_extensions::default_theme();
+        assert_eq!(saved_theme(&settings("none.json", "{}")), default);
+        assert_eq!(
+            saved_theme(&settings(
+                "unknown.json",
+                r#"{ "workbench.colorTheme": "Nope" }"#
+            )),
+            default
+        );
+        assert_eq!(saved_theme(&settings("broken.json", "{ nope")), default);
+        let light = saved_theme(&settings(
+            "light.json",
+            r#"{ "workbench.colorTheme": "Light Modern" }"#,
+        ));
+        assert_eq!(light.label, "Light Modern");
+        assert_eq!(light.kind, ThemeKind::Light);
+        let file = saved_theme(&settings(
+            "file.json",
+            r#"{ "workbench.colorTheme": "One Dark Pro", "verdigris.colorThemePath": "/x/od.json", "verdigris.colorThemeKind": "vs-dark" }"#,
+        ));
+        assert_eq!(file.label, "One Dark Pro");
+        assert_eq!(file.kind, ThemeKind::Dark);
+        assert_eq!(file.source, ThemeSource::File("/x/od.json".into()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn saving_a_theme_round_trips_through_settings() {
+        let dir = std::env::temp_dir().join(format!("verdigris-ui-save-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("verdigris/settings.json");
+        let one_dark = ThemeEntry {
+            label: "One Dark Pro".into(),
+            kind: ThemeKind::Dark,
+            source: ThemeSource::File("/ext/od.json".into()),
+            extension: "One Dark Pro".into(),
+        };
+        save_theme_setting(&path, &one_dark).unwrap();
+        let back = saved_theme(&UserSettings::load(&path));
+        assert_eq!(
+            (back.label.as_str(), back.kind),
+            ("One Dark Pro", ThemeKind::Dark)
+        );
+        assert_eq!(back.source, one_dark.source);
+        // Back to a bundled theme: the file keys are removed, so no stale path wins.
+        let light = verdigris_extensions::builtin_themes()
+            .into_iter()
+            .find(|t| t.label == "Light Modern")
+            .unwrap();
+        save_theme_setting(&path, &light).unwrap();
+        assert_eq!(saved_theme(&UserSettings::load(&path)), light);
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(!text.contains(THEME_PATH_KEY), "{text}");
+        // A settings file the user broke is left alone and the error is reported.
+        std::fs::write(&path, "{ oops").unwrap();
+        assert!(save_theme_setting(&path, &light).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{ oops");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn theme_picker_previews_restores_and_applies() {
+        let _turn = theme::tests::GLOBAL
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut app = app();
+        let original = app.theme.clone();
+        let _ = app.update(Message::ThemesLoaded(Vec::new()));
+        let picker = app.palette.as_ref().unwrap();
+        let (_, choices) = picker.choices.as_ref().unwrap();
+        // The picker opens on the applied theme.
+        assert_eq!(choices[picker.selected].0, original.label);
+        assert_eq!(choices.len(), verdigris_extensions::builtin_themes().len());
+
+        // Filtering previews the first match; Escape puts the old theme back.
+        let _ = app.update(Message::PaletteInput("light modern".into()));
+        assert_eq!(app.theme.label, "Light Modern");
+        assert_eq!(theme::colors().editor_bg, iced::Color::WHITE);
+        let _ = app.update(Message::Escape);
+        assert!(app.palette.is_none());
+        assert_eq!(app.theme, original);
+        assert_ne!(theme::colors().editor_bg, iced::Color::WHITE);
+
+        // Moving the selection previews; Enter keeps it.
+        let _ = app.update(Message::ThemesLoaded(Vec::new()));
+        let _ = app.update(Message::PaletteInput("dark+".into()));
+        assert_eq!(app.theme.label, "Dark+");
+        let _ = app.update(Message::PaletteSubmit);
+        assert!(app.palette.is_none());
+        assert_eq!(app.theme.label, "Dark+");
+        assert!(app.theme_before_pick.is_none());
+        // Closing later doesn't undo a picked theme.
+        let _ = app.update(Message::ClosePalette);
+        assert_eq!(app.theme.label, "Dark+");
+
+        // Clicking outside the picker also restores.
+        let _ = app.update(Message::ThemesLoaded(Vec::new()));
+        let _ = app.update(Message::PaletteInput("light 2026".into()));
+        assert_eq!(app.theme.label, "Light 2026");
+        let _ = app.update(Message::ClosePalette);
+        assert_eq!(app.theme.label, "Dark+");
+        app.apply_theme(original).unwrap();
+    }
+
+    #[test]
+    fn a_broken_theme_file_is_reported_not_applied() {
+        let _turn = theme::tests::GLOBAL
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut app = app();
+        let before = app.theme.clone();
+        let missing = ThemeEntry {
+            label: "Gone".into(),
+            kind: ThemeKind::Dark,
+            source: ThemeSource::File("/nonexistent/theme.json".into()),
+            extension: "X".into(),
+        };
+        let _ = app.update(Message::ThemesLoaded(vec![missing]));
+        let _ = app.update(Message::PaletteInput("gone".into()));
+        assert_eq!(app.theme, before);
+        assert!(app.message.contains("Gone"), "{}", app.message);
+        let _ = app.update(Message::Escape);
+        assert_eq!(app.theme, before);
+    }
+
+    #[test]
+    fn vsix_prompt_opens_closes_and_reports_errors() {
+        let mut app = app();
+        let _ = app.update(Message::Action(Action::InstallVsix));
+        assert!(app.vsix.is_some());
+        let _ = app.view();
+        let _ = app.update(Message::VsixInput("~/x.vsix".into()));
+        let _ = app.update(Message::Escape);
+        assert!(app.vsix.is_none());
+        let _ = app.update(Message::VsixInstalled(Err("bad.vsix: not a .vsix".into())));
+        assert!(app.message.contains("not a .vsix"));
+        assert!(
+            palette_commands()
+                .iter()
+                .any(|(l, _, a)| l == "File: Install Extension from VSIX"
+                    && *a == Action::InstallVsix)
+        );
+        assert!(
+            palette_commands()
+                .iter()
+                .any(|(l, _, a)| l == "File: Color Theme" && *a == Action::ColorTheme)
+        );
+    }
+
+    #[test]
+    fn home_is_expanded_in_typed_paths() {
+        if let Some(home) = std::env::home_dir() {
+            assert_eq!(expand_home("~/a/b.vsix"), home.join("a/b.vsix"));
+        }
+        assert_eq!(expand_home("/abs/x.vsix"), PathBuf::from("/abs/x.vsix"));
+        assert_eq!(expand_home("~user/x"), PathBuf::from("~user/x"));
+    }
+
+    #[test]
+    fn every_layout_builds() {
+        let mut app = app();
+        let _ = app.view();
+        for message in [
+            Message::Action(Action::ToggleSidebarPosition),
+            Message::Action(Action::TogglePanel),
+            Message::Resize(Part::Sidebar, 500.0),
+            Message::OpenMenu(Menu::Help),
+            Message::HoverMenu(Menu::Go),
+            Message::Action(Action::ToggleSidebar),
+            Message::Action(Action::QuickOpen),
+        ] {
+            let _ = app.update(message);
+            let _ = app.view();
+        }
     }
 }

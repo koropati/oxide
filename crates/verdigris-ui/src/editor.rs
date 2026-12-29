@@ -89,19 +89,26 @@ pub fn key_command(key: &Key, m: Modifiers, text: Option<&str>) -> Option<Comman
 /// Width of one monospace cell, measured with the font the system actually
 /// resolves `Font::MONOSPACE` to (DejaVu Sans Mono, Menlo, Consolas...).
 pub fn measure_char_width() -> f32 {
+    (text_width("0123456789", FONT_SIZE, Font::MONOSPACE) / 10.0).max(1.0)
+}
+
+/// Width of `content` on one line, shaped with the font the system resolves `font` to.
+pub fn text_width(content: &str, size: f32, font: Font) -> f32 {
     use iced::advanced::text::{self as adv, Paragraph as _};
-    let paragraph = iced::advanced::graphics::text::Paragraph::with_text(adv::Text {
-        content: "0123456789",
+    iced::advanced::graphics::text::Paragraph::with_text(adv::Text {
+        content,
         bounds: Size::INFINITE,
-        size: FONT_SIZE.into(),
-        line_height: LineHeight::Absolute(LINE_HEIGHT.into()),
-        font: Font::MONOSPACE,
+        size: size.into(),
+        line_height: LineHeight::default(),
+        font,
         align_x: adv::Alignment::Default,
         align_y: iced::alignment::Vertical::Top,
-        shaping: adv::Shaping::Basic,
+        // As the `text` widget shapes, so measured and drawn widths agree.
+        shaping: adv::Shaping::default(),
         wrapping: Wrapping::None,
-    });
-    (paragraph.min_bounds().width / 10.0).max(1.0)
+    })
+    .min_bounds()
+    .width
 }
 
 /// What the editor draws besides the text. Only read while the widgets are
@@ -272,6 +279,8 @@ pub fn view<'a, M: Clone + 'a>(
         .iter()
         .map(|s| doc.buffer().line_col(s.head).line)
         .collect();
+    // Read once per view: scrolling rebuilds every visible line each frame.
+    let colors = theme::colors();
     let body = column![
         Space::new().height(first as f32 * LINE_HEIGHT),
         // Keyed by line number: when scrolling shifts the rows, each line keeps its
@@ -279,9 +288,9 @@ pub fn view<'a, M: Clone + 'a>(
         keyed_column((first..last).map(|line| {
             let current = cursor_lines.contains(&line);
             let color = if current {
-                theme::LINE_NUMBER_ACTIVE
+                colors.line_number_active
             } else {
-                theme::LINE_NUMBER
+                colors.line_number
             };
             let number: Element<'a, M> = match change_at(changes, line, lines) {
                 None => mono(format!("{:>gutter$}    ", line + 1))
@@ -312,6 +321,7 @@ pub fn view<'a, M: Clone + 'a>(
                     line,
                     spans.map_or(&[], |h| h.line(line)),
                     &squiggles(diagnostics, line, doc.buffer().line_len(line)),
+                    &colors,
                 )
             ])
             .width(Length::Fill)
@@ -319,7 +329,7 @@ pub fn view<'a, M: Clone + 'a>(
                 let mut style = container::Style::default();
                 if current {
                     style.border = Border {
-                        color: theme::LINE_HIGHLIGHT_BORDER,
+                        color: theme::colors().line_highlight_border,
                         width: 2.0,
                         radius: 0.0.into(),
                     };
@@ -358,6 +368,7 @@ fn render_line<'a, M: 'a>(
     line: usize,
     tokens: &[(std::ops::Range<usize>, TokenKind)],
     squiggles: &[(std::ops::Range<usize>, Severity)],
+    colors: &theme::Colors,
 ) -> Element<'a, M> {
     let buffer = doc.buffer();
     let start = buffer.char_at(LineCol { line, col: 0 });
@@ -391,7 +402,7 @@ fn render_line<'a, M: 'a>(
             pieces.push(paragraph(std::mem::take(&mut spans)));
             pieces.push(
                 container(Space::new().width(2).height(LINE_HEIGHT))
-                    .style(|_| filled(theme::CURSOR))
+                    .style(move |_| filled(theme::colors().cursor))
                     .into(),
             );
         }
@@ -405,7 +416,7 @@ fn render_line<'a, M: 'a>(
         let color = tokens
             .iter()
             .find(|(r, _)| r.contains(&cut))
-            .map_or(theme::FG, |(_, k)| theme::token_color(*k));
+            .map_or(colors.editor_fg, |(_, k)| colors.token(*k));
         // LIMIT: tabs drawn as 4 spaces; carets stay right because cuts are char-based.
         let segment = span(
             chars[cut..next]
@@ -421,7 +432,7 @@ fn render_line<'a, M: 'a>(
             .map(|(_, s)| *s)
             .min();
         spans.push(match (selected, squiggle) {
-            (true, _) => segment.background(theme::SELECTION),
+            (true, _) => segment.background(colors.selection),
             (false, Some(severity)) => segment.background(theme::squiggle(severity)),
             (false, None) => segment,
         });

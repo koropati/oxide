@@ -1,6 +1,7 @@
 //! Verdigris use cases. Presentation layers (UI, CLI, tests) drive the editor only
 //! through [`execute`]; they never build transactions themselves.
 
+mod assistant;
 mod files;
 mod language;
 mod line_diff;
@@ -11,6 +12,10 @@ mod workspace;
 
 use std::ops::Range;
 
+pub use assistant::{
+    ChatMessage, CodeContext, Finish, LlmError, LlmProvider, MAX_FILE_CONTEXT,
+    MAX_SELECTION_CONTEXT, Role, excerpt, system_prompt,
+};
 pub use files::{DirEntry, FileError, FileSystem, list_dir, open, save, workspace_files};
 pub use language::{
     CompletionItem, CompletionKind, Completions, Diagnostic, LanguageClient, LanguageEvent,

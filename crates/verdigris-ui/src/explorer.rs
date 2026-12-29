@@ -83,9 +83,10 @@ impl Explorer {
             .file_name()
             .map(|n| n.to_string_lossy().to_uppercase())
             .unwrap_or_default();
+        let c = theme::colors();
         let header = row![
-            icon(glyph::CHEVRON_DOWN, 14).color(theme::FG),
-            text(folder).size(11).color(theme::FG)
+            icon(glyph::CHEVRON_DOWN, 14).color(c.sidebar_fg),
+            text(folder).size(11).color(c.sidebar_fg)
         ]
         .spacing(2)
         .align_y(iced::Alignment::Center);
@@ -101,7 +102,7 @@ impl Explorer {
                     },
                     14,
                 )
-                .color(theme::FG)
+                .color(c.sidebar_fg)
                 .into()
             } else {
                 Space::new().width(14).into()
@@ -120,8 +121,8 @@ impl Explorer {
             });
             let color = match change {
                 Some(kind) => theme::git_color(kind),
-                None if entry.ignored => theme::DESCRIPTION_FG,
-                None => theme::FG,
+                None if entry.ignored => c.description_fg,
+                None => c.sidebar_fg,
             };
             let letter: Element<'a, M> = match change.filter(|_| !entry.is_dir) {
                 Some(kind) => text(kind.letter().to_string()).size(12).color(color).into(),
@@ -155,8 +156,12 @@ impl Explorer {
         }
         if let Some(error) = &self.error {
             list = list.push(
-                container(text(error.clone()).size(12).color(theme::DESCRIPTION_FG))
-                    .padding([4, 12]),
+                container(
+                    text(error.clone())
+                        .size(12)
+                        .color(theme::colors().description_fg),
+                )
+                .padding([4, 12]),
             );
         }
         scrollable(list).height(Length::Fill).into()
