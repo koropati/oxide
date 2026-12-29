@@ -1,6 +1,8 @@
 [workspace]
 resolver = "3"
 members = ["crates/*"]
+# Patched third-party crates (see [patch.crates-io]); not built with our lints.
+exclude = ["vendor"]
 
 [workspace.package]
 version = "0.3.0"
@@ -68,3 +70,8 @@ panic = "deny"
 lto = "thin"
 codegen-units = 1
 strip = true
+
+# iced's CPU renderer with two speed fixes for scrolling text (ADR-0013):
+# cached empty glyphs, and clip masks cleared where they were filled.
+[patch.crates-io]
+iced_tiny_skia = { path = "vendor/iced_tiny_skia" }
