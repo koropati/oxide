@@ -5519,14 +5519,10 @@ impl App {
                     color: Some(theme::mix(c.editor_bg, c.fg, 0.12)),
                 }
             });
-        container(
-            column![mark, hints]
-                .spacing(48)
-                .align_x(Alignment::Center),
-        )
-        .center(Length::Fill)
-        .style(|_| theme::filled(theme::colors().editor_bg))
-        .into()
+        container(column![mark, hints].spacing(48).align_x(Alignment::Center))
+            .center(Length::Fill)
+            .style(|_| theme::filled(theme::colors().editor_bg))
+            .into()
     }
 
     fn panel_view(&self) -> Element<'_, Message> {
