@@ -61,7 +61,7 @@ use verdigris_lsp::LspClient;
 use verdigris_syntax::TreeSitter;
 use verdigris_terminal::Terminal;
 
-use editor::{LINE_HEIGHT, SCROLL_ID};
+use editor::LINE_HEIGHT;
 use explorer::Explorer;
 use palette::{Palette, Target};
 use sash::{Edge, Sash};
@@ -177,6 +177,26 @@ enum View {
     Extensions,
 }
 
+/// An editor group (a split): its tabs (workspace tab ids), the one shown,
+/// and where its editor is scrolled.
+#[derive(Debug, Clone, Default)]
+struct Group {
+    tabs: Vec<u64>,
+    active: Option<u64>,
+    top: f32,
+    height: f32,
+}
+
+/// How the editor groups are laid out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SplitAxis {
+    Right,
+    Down,
+}
+
+/// At most this many editor groups.
+const MAX_GROUPS: usize = 4;
+
 /// How a file's preview shows: instead of its text, or beside it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Preview {
@@ -246,6 +266,10 @@ enum Action {
     FileIconTheme,
     OpenPreview,
     OpenPreviewSide,
+    SplitRight,
+    SplitDown,
+    /// Focus editor group N (0-based), VS Code's Ctrl+1..
+    FocusGroup(u8),
     OpenExternally,
     InstallVsix,
     About,
@@ -296,6 +320,8 @@ fn menu_items(menu: Menu) -> &'static [(&'static str, &'static str, Action)] {
             ),
             ("Toggle Panel", "J", Action::TogglePanel),
             ("Toggle Status Bar", "", Action::ToggleStatusBar),
+            ("Split Editor Right", "\\", Action::SplitRight),
+            ("Split Editor Down", "", Action::SplitDown),
             ("Open Preview", "Shift+V", Action::OpenPreview),
             ("Open Preview to the Side", "", Action::OpenPreviewSide),
             ("Open with System App", "", Action::OpenExternally),
@@ -305,6 +331,8 @@ fn menu_items(menu: Menu) -> &'static [(&'static str, &'static str, Action)] {
             ("Go to File...", "P", Action::QuickOpen),
             ("Go to Definition", "F12", Action::GoToDefinition),
             ("Rename Symbol", "F2", Action::RenameSymbol),
+            ("Focus First Editor Group", "1", Action::FocusGroup(0)),
+            ("Focus Second Editor Group", "2", Action::FocusGroup(1)),
             ("Next Editor", "Ctrl+Tab", Action::NextTab),
             ("Previous Editor", "Ctrl+Shift+Tab", Action::PrevTab),
         ],
@@ -388,6 +416,10 @@ fn shortcut_action(key: &Key, m: Modifiers) -> Option<Action> {
                 ("g", true) => Some(Action::ShowSourceControl),
                 ("x", true) => Some(Action::ShowExtensions),
                 ("v", true) => Some(Action::OpenPreview),
+                ("\\", false) => Some(Action::SplitRight),
+                (n @ ("1" | "2" | "3" | "4"), false) => {
+                    n.parse::<u8>().ok().map(|n| Action::FocusGroup(n - 1))
+                }
                 ("i", true) => Some(Action::FormatDocument),
                 _ => None,
             }
@@ -482,9 +514,9 @@ struct App {
     claude_run: u64,
     /// Files shown as previews (Markdown, SVG): instead of the text, or beside it.
     previews: HashMap<PathBuf, Preview>,
-    /// The active Markdown file parsed for its preview: (path, document version,
-    /// dark theme, items); a dark theme picks `<picture>`'s dark images.
-    markdown: Option<(PathBuf, u64, bool, Vec<iced::widget::markdown::Item>)>,
+    /// Previewed Markdown files parsed: path -> (document version, dark theme,
+    /// items); a dark theme picks `<picture>`'s dark images.
+    markdown: HashMap<PathBuf, (u64, bool, Vec<iced::widget::markdown::Item>)>,
     /// The secondary side bar, opposite the primary one.
     secondary: bool,
     secondary_view: Secondary,
@@ -534,7 +566,15 @@ struct App {
     /// Transient status-bar text (last action's result).
     message: String,
     /// Tab whose unsaved changes the user was warned about; closing it again discards them.
-    pending_discard: Option<usize>,
+    /// The tab (id) whose unsaved changes a second close discards.
+    pending_discard: Option<u64>,
+    /// Editor groups (VS Code's splits); `focused` shows the workspace's active
+    /// tab and owns `top`/`height`, the others keep their own.
+    groups: Vec<Group>,
+    focused: usize,
+    split: SplitAxis,
+    /// Keyboard modifiers now (Alt on the split button splits down).
+    modifiers: Modifiers,
     /// Scroll offset and height of the visible text, for virtualization.
     // LIMIT: one scroll position shared by all tabs (reset on switch); keep one per tab.
     top: f32,
@@ -560,11 +600,11 @@ enum Message {
     Key(keyboard::Event),
     /// Escape, seen even when a text input captured it.
     Escape,
-    Scrolled(Viewport),
+    Scrolled(usize, Viewport),
     /// Left press in the text area (position in its coordinates); see `click_area`.
-    EditorPress(iced::Point, Modifiers),
+    EditorPress(usize, iced::Point, Modifiers),
     EditorDrag(iced::Point),
-    EditorDoubleClick(iced::Point),
+    EditorDoubleClick(usize, iced::Point),
     ReplaceInput(String),
     ReplaceAll,
     SaveAsInput(String),
@@ -636,7 +676,7 @@ enum Message {
     ShowPanel(PanelTab),
     /// Accept the completion at this row of the shown list.
     CompletionPick(usize),
-    EditorHover(iced::Point),
+    EditorHover(usize, iced::Point),
     RenameInput(String),
     RenameSubmit,
     EditorUnhover,
@@ -652,8 +692,14 @@ enum Message {
     OpenFile(PathBuf),
     OpenAt(PathBuf, usize, usize),
     ToggleDir(PathBuf),
-    ActivateTab(usize),
-    CloseTab(usize),
+    /// (group, tab id)
+    ActivateTab(usize, u64),
+    CloseTab(usize, u64),
+    /// The split button: right, or down with Alt held.
+    SplitButton,
+    /// An editor action from a group's tab bar: focus the group, then run it
+    /// (Alt turns Split Right into Split Down, as in VS Code).
+    ActionIn(usize, Action),
     OpenMenu(Menu),
     /// The pointer entered a menu title: switches menus while one is open.
     HoverMenu(Menu),
@@ -746,7 +792,7 @@ impl App {
             claude_session: None,
             claude_run: 0,
             previews: HashMap::new(),
-            markdown: None,
+            markdown: HashMap::new(),
             secondary: false,
             secondary_view: Secondary::Chat,
             secondary_width: SECONDARY_WIDTH,
@@ -768,6 +814,10 @@ impl App {
             output: Vec::new(),
             message: String::new(),
             pending_discard: None,
+            groups: vec![Group::default()],
+            focused: 0,
+            split: SplitAxis::Right,
+            modifiers: Modifiers::empty(),
             top: 0.0,
             height: 1200.0,
             char_width: editor::measure_char_width(),
@@ -1008,6 +1058,7 @@ impl App {
 
     fn update(&mut self, message: Message) -> Task<Message> {
         let task = self.update_inner(message);
+        self.sync_groups();
         let timeline = self.sync_timeline();
         self.sync_markdown();
         let original = self.sync_original();
@@ -1027,13 +1078,20 @@ impl App {
                 println!("{result}");
                 iced::exit()
             }
-            Message::Scrolled(viewport) => {
-                self.hover = None;
-                self.top = viewport.absolute_offset().y;
-                self.height = viewport.bounds().height;
+            Message::Scrolled(group, viewport) => {
+                let (top, height) = (viewport.absolute_offset().y, viewport.bounds().height);
+                if group == self.focused {
+                    self.hover = None;
+                    self.top = top;
+                    self.height = height;
+                } else if let Some(g) = self.groups.get_mut(group) {
+                    g.top = top;
+                    g.height = height;
+                }
                 Task::none()
             }
-            Message::EditorPress(point, modifiers) => {
+            Message::EditorPress(group, point, modifiers) => {
+                self.focus_group(group);
                 self.focus_pane = None;
                 self.completion = None;
                 self.hover = None;
@@ -1090,7 +1148,8 @@ impl App {
                 }
                 Task::none()
             }
-            Message::EditorDoubleClick(point) => {
+            Message::EditorDoubleClick(group, point) => {
+                self.focus_group(group);
                 let Some(tab) = self.workspace.active() else {
                     return Task::none();
                 };
@@ -1577,8 +1636,11 @@ impl App {
                 }
                 self.accept_completion()
             }
-            Message::EditorHover(point) => {
-                self.request_hover(point);
+            Message::EditorHover(group, point) => {
+                // Hovers belong to the focused editor (they're drawn over it).
+                if group == self.focused {
+                    self.request_hover(point);
+                }
                 Task::none()
             }
             Message::RenameInput(text) => {
@@ -1634,7 +1696,23 @@ impl App {
                     None => Task::none(),
                 }
             }
+            Message::Key(keyboard::Event::ModifiersChanged(m)) => {
+                self.modifiers = m;
+                Task::none()
+            }
             Message::Key(_) => Task::none(),
+            Message::SplitButton => self.perform(if self.modifiers.alt() {
+                Action::SplitDown
+            } else {
+                Action::SplitRight
+            }),
+            Message::ActionIn(group, action) => {
+                self.focus_group(group);
+                if action == Action::SplitRight {
+                    return self.update_inner(Message::SplitButton);
+                }
+                self.perform(action)
+            }
             Message::Paste(Some(text)) => self.run(Command::InsertText(text)),
             Message::Paste(None) => Task::none(),
             Message::Action(action) => self.perform(action),
@@ -1652,7 +1730,7 @@ impl App {
                 Task::batch([
                     opened,
                     redraw_after(operation::scroll_to(
-                        SCROLL_ID,
+                        editor::scroll_id(self.focused),
                         AbsoluteOffset {
                             x: None,
                             y: Some(y),
@@ -1664,12 +1742,18 @@ impl App {
                 self.explorer.toggle(&dir);
                 Task::none()
             }
-            Message::ActivateTab(i) => {
+            Message::ActivateTab(group, id) => {
                 self.diff = None;
-                self.workspace.activate(i);
+                self.focus_group(group);
+                if let Some(i) = self.workspace.index_of(id) {
+                    self.workspace.activate(i);
+                }
+                if let Some(g) = self.groups.get_mut(group) {
+                    g.active = Some(id);
+                }
                 self.reset_scroll()
             }
-            Message::CloseTab(i) => self.close_tab(i),
+            Message::CloseTab(group, id) => self.close_tab(group, id),
             Message::OpenMenu(menu) => {
                 self.menu = if self.menu == Some(menu) {
                     None
@@ -1773,13 +1857,36 @@ impl App {
             }
             Action::Save => self.save(),
             Action::SaveAs => self.open_save_as(),
-            Action::CloseTab => match self.workspace.active_index() {
-                Some(i) => self.close_tab(i),
+            Action::CloseTab => match self.workspace.active().map(|t| t.id()) {
+                Some(id) => self.close_tab(self.focused, id),
                 None => Task::none(),
             },
             Action::NextTab | Action::PrevTab => {
-                self.workspace.cycle(action == Action::NextTab);
-                self.reset_scroll()
+                // Within the focused group, as VS Code cycles.
+                let g = &self.groups[self.focused];
+                let Some(pos) = g.active.and_then(|a| g.tabs.iter().position(|t| *t == a)) else {
+                    return Task::none();
+                };
+                let n = g.tabs.len();
+                let next = if action == Action::NextTab {
+                    (pos + 1) % n
+                } else {
+                    (pos + n - 1) % n
+                };
+                let id = g.tabs[next];
+                self.update_inner(Message::ActivateTab(self.focused, id))
+            }
+            Action::SplitRight => self.split_editor(SplitAxis::Right),
+            Action::SplitDown => self.split_editor(SplitAxis::Down),
+            Action::FocusGroup(n) => {
+                let n = usize::from(n);
+                if n < self.groups.len() {
+                    self.focus_group(n);
+                } else if n == self.groups.len() {
+                    // VS Code: focusing the next group past the last one splits.
+                    return self.split_editor(self.split);
+                }
+                Task::none()
             }
             Action::Undo => self.run(Command::Undo),
             Action::Redo => self.run(Command::Redo),
@@ -3222,15 +3329,16 @@ impl App {
         let dark = !self.theme.kind.is_light();
         if self
             .markdown
-            .as_ref()
-            .is_some_and(|(p, v, d, _)| p == path && *v == version && *d == dark)
+            .get(path)
+            .is_some_and(|(v, d, _)| *v == version && *d == dark)
         {
             return;
         }
         let text = tab.doc().buffer().to_string();
         let items =
             iced::widget::markdown::parse(&preview::html_to_markdown(&text, dark)).collect();
-        self.markdown = Some((path.to_path_buf(), version, dark, items));
+        self.markdown
+            .insert(path.to_path_buf(), (version, dark, items));
     }
 
     fn run(&mut self, cmd: Command) -> Task<Message> {
@@ -3253,33 +3361,163 @@ impl App {
         self.scroll_to_cursor()
     }
 
-    fn close_tab(&mut self, index: usize) -> Task<Message> {
-        let discard = self.pending_discard == Some(index);
-        let title = self
-            .workspace
-            .tabs()
-            .get(index)
-            .map(|t| t.title())
-            .unwrap_or_default();
-        match self.workspace.close(index, discard) {
-            Close::Closed => {
-                self.pending_discard = None;
-                self.message.clear();
-                // Versions restart when a file is reopened, so a closed file's
-                // cached colors could match a different text later: drop them.
-                let tabs = self.workspace.tabs();
-                self.highlights
-                    .borrow_mut()
-                    .retain(|path, _| tabs.iter().any(|t| t.path() == Some(path.as_path())));
-                self.reset_scroll()
+    /// Closes tab `id` in `group`. The document closes only when no other
+    /// group shows it; an emptied group closes too (unless it's the last).
+    fn close_tab(&mut self, group: usize, id: u64) -> Task<Message> {
+        let Some(g) = self.groups.get(group) else {
+            return Task::none();
+        };
+        let Some(pos) = g.tabs.iter().position(|t| *t == id) else {
+            return Task::none();
+        };
+        let elsewhere = self
+            .groups
+            .iter()
+            .enumerate()
+            .any(|(i, g)| i != group && g.tabs.contains(&id));
+        if !elsewhere && let Some(index) = self.workspace.index_of(id) {
+            let discard = self.pending_discard == Some(id);
+            let title = self.workspace.tabs()[index].title();
+            match self.workspace.close(index, discard) {
+                Close::Closed => {
+                    self.pending_discard = None;
+                    self.message.clear();
+                    // Versions restart when a file is reopened, so a closed file's
+                    // cached colors could match a different text later: drop them.
+                    let tabs = self.workspace.tabs();
+                    self.highlights
+                        .borrow_mut()
+                        .retain(|path, _| tabs.iter().any(|t| t.path() == Some(path.as_path())));
+                }
+                Close::Unsaved => {
+                    self.pending_discard = Some(id);
+                    self.log(format!(
+                        "{title} has unsaved changes: save it, or close it again to discard them"
+                    ));
+                    return Task::none();
+                }
             }
-            Close::Unsaved => {
-                self.pending_discard = Some(index);
-                self.log(format!(
-                    "{title} has unsaved changes: save it, or close it again to discard them"
-                ));
-                Task::none()
+        }
+        let g = &mut self.groups[group];
+        g.tabs.remove(pos);
+        if g.active == Some(id) {
+            // VS Code shows the tab to the left (or the new first one).
+            g.active = g.tabs.get(pos.saturating_sub(1)).copied();
+        }
+        if g.tabs.is_empty() && self.groups.len() > 1 {
+            self.close_group(group);
+        } else if group == self.focused {
+            self.show_group_tab();
+        }
+        self.reset_scroll()
+    }
+
+    /// Makes the workspace's active tab the focused group's.
+    fn show_group_tab(&mut self) {
+        if let Some(i) = self.groups[self.focused]
+            .active
+            .and_then(|id| self.workspace.index_of(id))
+        {
+            self.workspace.activate(i);
+        }
+    }
+
+    fn close_group(&mut self, group: usize) {
+        self.groups.remove(group);
+        if self.groups.is_empty() {
+            self.groups.push(Group::default());
+        }
+        let focus = if group < self.focused || self.focused >= self.groups.len() {
+            self.focused.saturating_sub(1)
+        } else {
+            self.focused
+        };
+        self.focused = focus.min(self.groups.len() - 1);
+        self.top = self.groups[self.focused].top;
+        self.height = self.groups[self.focused].height;
+        self.show_group_tab();
+    }
+
+    /// Focuses editor group `group`: its tab becomes the active one, and its
+    /// scroll the one `top`/`height` track.
+    fn focus_group(&mut self, group: usize) {
+        if group == self.focused || group >= self.groups.len() {
+            return;
+        }
+        let old = &mut self.groups[self.focused];
+        old.top = self.top;
+        old.height = self.height;
+        self.focused = group;
+        self.top = self.groups[group].top;
+        self.height = self.groups[group].height;
+        self.completion = None;
+        self.hover = None;
+        self.signature = None;
+        self.rename = None;
+        self.show_group_tab();
+    }
+
+    /// Opens the focused tab again in a new group beside (or under) it.
+    fn split_editor(&mut self, axis: SplitAxis) -> Task<Message> {
+        if self.groups.len() >= MAX_GROUPS {
+            self.log(format!("At most {MAX_GROUPS} editor groups."));
+            return Task::none();
+        }
+        let Some(id) = self.workspace.active().map(|t| t.id()) else {
+            return Task::none();
+        };
+        // LIMIT: one direction for all groups (VS Code nests rows and columns);
+        // the first split decides it.
+        if self.groups.len() == 1 {
+            self.split = axis;
+        }
+        let old = &mut self.groups[self.focused];
+        old.top = self.top;
+        old.height = self.height;
+        let new = Group {
+            tabs: vec![id],
+            active: Some(id),
+            top: self.top,
+            height: self.height,
+        };
+        self.groups.insert(self.focused + 1, new);
+        self.focused += 1;
+        // The new editor opens where the old one was scrolled to.
+        redraw_after(operation::scroll_to(
+            editor::scroll_id(self.focused),
+            AbsoluteOffset {
+                x: None,
+                y: Some(self.top),
+            },
+        ))
+    }
+
+    /// Keeps groups in step with the open tabs: closed tabs leave every group,
+    /// tabs opened elsewhere (Quick Open, rename) join the focused one, and
+    /// the focused group shows the workspace's active tab.
+    fn sync_groups(&mut self) {
+        let open: Vec<u64> = self.workspace.tabs().iter().map(|t| t.id()).collect();
+        for g in &mut self.groups {
+            g.tabs.retain(|id| open.contains(id));
+            if g.active.is_some_and(|a| !g.tabs.contains(&a)) {
+                g.active = g.tabs.last().copied();
             }
+        }
+        let shown: Vec<u64> = self.groups.iter().flat_map(|g| g.tabs.clone()).collect();
+        let focused = &mut self.groups[self.focused];
+        for id in open.iter().filter(|id| !shown.contains(id)) {
+            focused.tabs.push(*id);
+        }
+        if let Some(id) = self.workspace.active().map(|t| t.id()) {
+            if !focused.tabs.contains(&id) {
+                focused.tabs.push(id);
+            }
+            focused.active = Some(id);
+        }
+        while self.groups.len() > 1
+            && let Some(empty) = self.groups.iter().position(|g| g.tabs.is_empty())
+        {
+            self.close_group(empty);
         }
     }
 
@@ -3403,7 +3641,7 @@ impl App {
     fn reset_scroll(&mut self) -> Task<Message> {
         self.top = 0.0;
         redraw_after(operation::scroll_to(
-            SCROLL_ID,
+            editor::scroll_id(self.focused),
             AbsoluteOffset {
                 x: None,
                 y: Some(0.0),
@@ -3422,7 +3660,7 @@ impl App {
         let line = doc.buffer().line_col(last.head).line;
         match editor::scroll_target(line, self.top, self.height) {
             Some(y) => redraw_after(operation::scroll_to(
-                SCROLL_ID,
+                editor::scroll_id(self.focused),
                 AbsoluteOffset {
                     x: None,
                     y: Some(y),
@@ -3472,7 +3710,7 @@ impl App {
             return Task::none();
         }
         redraw_after(operation::scroll_by(
-            SCROLL_ID,
+            editor::scroll_id(self.focused),
             AbsoluteOffset {
                 x: 0.0,
                 y: LINE_HEIGHT,
@@ -3485,11 +3723,7 @@ impl App {
         if self.sidebar {
             parts.push(self.sidebar_view());
         }
-        parts.push(
-            column![self.tab_bar(), self.breadcrumbs(), self.editor_area()]
-                .width(Length::Fill)
-                .into(),
-        );
+        parts.push(container(self.editor_groups()).width(Length::Fill).into());
         if self.secondary {
             parts.push(self.secondary_view());
         }
@@ -4132,10 +4366,65 @@ impl App {
         .into()
     }
 
-    fn tab_bar(&self) -> Element<'_, Message> {
+    /// The tab shown in `group` (the workspace's active one for the focused group).
+    fn group_tab(&self, group: usize) -> Option<&verdigris_application::Tab> {
+        if group == self.focused {
+            return self.workspace.active();
+        }
+        let id = self.groups.get(group)?.active?;
+        self.workspace.tabs().get(self.workspace.index_of(id)?)
+    }
+
+    /// The editor groups side by side (or stacked), split by 1px lines.
+    fn editor_groups(&self) -> Element<'_, Message> {
+        let one = |g: usize| -> Element<'_, Message> {
+            column![self.tab_bar(g), self.breadcrumbs(g), self.editor_area(g)]
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .into()
+        };
+        if self.groups.len() == 1 {
+            return one(0);
+        }
+        let mut parts: Vec<Element<'_, Message>> = Vec::new();
+        for g in 0..self.groups.len() {
+            if g > 0 {
+                let line = match self.split {
+                    SplitAxis::Right => Space::new().width(1).height(Length::Fill),
+                    SplitAxis::Down => Space::new().width(Length::Fill).height(1),
+                };
+                parts.push(
+                    container(line)
+                        .style(|_| theme::filled(theme::colors().border))
+                        .into(),
+                );
+            }
+            parts.push(one(g));
+        }
+        match self.split {
+            SplitAxis::Right => row(parts).into(),
+            SplitAxis::Down => column(parts).into(),
+        }
+    }
+
+    fn tab_bar(&self, group: usize) -> Element<'_, Message> {
         let mut tabs = row![];
-        for (i, tab) in self.workspace.tabs().iter().enumerate() {
-            let active = self.workspace.active_index() == Some(i);
+        let shown = self.group_tab(group).map(|t| t.id());
+        let ids = self
+            .groups
+            .get(group)
+            .map_or(&[][..], |g| g.tabs.as_slice());
+        for &id in ids {
+            let Some(tab) = self
+                .workspace
+                .index_of(id)
+                .map(|i| &self.workspace.tabs()[i])
+            else {
+                continue;
+            };
+            let active = shown == Some(id);
+            // Only the focused group's active tab gets the accent line, as in VS Code.
+            let marked = active && group == self.focused;
             // VS Code shows a dot instead of the close button on unsaved tabs.
             let close_glyph = if tab.is_dirty() {
                 glyph::DIRTY
@@ -4148,7 +4437,7 @@ impl App {
                 theme::colors().tab_inactive_fg
             }))
             .padding([1, 2])
-            .on_press(Message::CloseTab(i))
+            .on_press(Message::CloseTab(group, id))
             .style(|_, status| theme::flat(false, status, theme::colors().fg));
             let file_icon = self
                 .file_icons()
@@ -4168,7 +4457,7 @@ impl App {
             // tab.activeBorderTop: a 1px accent line over the active tab only (iced
             // borders wrap all four sides, so it is drawn as its own strip).
             let top = container(Space::new().width(Length::Fill).height(1)).style(move |_| {
-                if active {
+                if marked {
                     theme::filled(theme::colors().tab_active_border_top)
                 } else {
                     container::Style::default()
@@ -4182,11 +4471,15 @@ impl App {
                     theme::colors().tab_inactive_bg
                 })
             });
-            tabs = tabs.push(mouse_area(cell).on_press(Message::ActivateTab(i)));
+            tabs = tabs.push(mouse_area(cell).on_press(Message::ActivateTab(group, id)));
         }
         // VS Code's editor actions at the tab bar's right end.
         let mut actions = row![].spacing(2).padding([0, 6]).align_y(Alignment::Center);
-        if let Some(path) = self.workspace.active().and_then(|t| t.path()) {
+        let preview_action = |action: Action| {
+            // The group's buttons act on its tab: focus the group first.
+            Message::ActionIn(group, action)
+        };
+        if let Some(path) = self.group_tab(group).and_then(|t| t.path()) {
             let open = self.previews.get(path).copied();
             match preview::kind(path) {
                 Some(preview::Kind::Markdown | preview::Kind::Svg) => {
@@ -4194,7 +4487,7 @@ impl App {
                         icon_button(
                             glyph::OPEN_PREVIEW,
                             open == Some(Preview::Side),
-                            Message::Action(Action::OpenPreviewSide),
+                            preview_action(Action::OpenPreviewSide),
                         ),
                         "Open Preview to the Side".into(),
                     ));
@@ -4202,19 +4495,32 @@ impl App {
                         icon_button(
                             glyph::PREVIEW,
                             open == Some(Preview::Only),
-                            Message::Action(Action::OpenPreview),
+                            preview_action(Action::OpenPreview),
                         ),
                         format!("Toggle Preview ({})", shortcut_label("Shift+V")),
                     ));
                 }
                 Some(preview::Kind::Html) => {
                     actions = actions.push(tip_button(
-                        icon_button(glyph::GLOBE, true, Message::Action(Action::OpenExternally)),
+                        icon_button(glyph::GLOBE, true, preview_action(Action::OpenExternally)),
                         "Open in Browser".into(),
                     ));
                 }
                 _ => {}
             }
+        }
+        if self.group_tab(group).is_some() {
+            actions = actions.push(tip_button(
+                button(icon(glyph::SPLIT, 16).color(theme::colors().fg))
+                    .padding([3, 5])
+                    .on_press(Message::ActionIn(group, Action::SplitRight))
+                    .style(|_, status| theme::flat(false, status, theme::colors().fg))
+                    .into(),
+                format!(
+                    "Split Editor Right ({})\n[Alt] Split Editor Down",
+                    shortcut_label("\\")
+                ),
+            ));
         }
         container(
             row![
@@ -4233,8 +4539,8 @@ impl App {
     }
 
     /// Path of the active file under the workspace root, VS Code's breadcrumbs.
-    fn breadcrumbs(&self) -> Element<'_, Message> {
-        let Some(path) = self.workspace.active().and_then(|t| t.path()) else {
+    fn breadcrumbs(&self, group: usize) -> Element<'_, Message> {
+        let Some(path) = self.group_tab(group).and_then(|t| t.path()) else {
             return Space::new().height(0).into();
         };
         let rel = path.strip_prefix(self.explorer.root()).unwrap_or(path);
@@ -4301,11 +4607,12 @@ impl App {
         changes
     }
 
-    fn editor_area(&self) -> Element<'_, Message> {
-        if let Some(diff) = &self.diff {
+    fn editor_area(&self, group: usize) -> Element<'_, Message> {
+        let focused = group == self.focused;
+        if focused && let Some(diff) = &self.diff {
             return diff_view(diff);
         }
-        match self.workspace.active() {
+        match self.group_tab(group) {
             Some(tab) if tab.is_viewer() => match tab.path() {
                 Some(path) if preview::kind(path) == Some(preview::Kind::Image) => {
                     preview::image_view(path, None)
@@ -4314,14 +4621,20 @@ impl App {
                 None => self.empty_editor(),
             },
             Some(tab) => {
-                let editor = self.editor_view(tab);
-                let popups = self.popups(tab);
+                let editor = self.editor_view(group, tab);
+                // Completion and hover cards follow the cursor of the focused editor.
+                let popups = if focused {
+                    self.popups(tab)
+                } else {
+                    Vec::new()
+                };
                 let editor = if popups.is_empty() {
                     editor
                 } else {
                     stack(std::iter::once(editor).chain(popups)).into()
                 };
-                match (self.active_preview(), self.preview_of(tab)) {
+                let mode = tab.path().and_then(|p| self.previews.get(p)).copied();
+                match (mode, self.preview_of(tab)) {
                     (Some(Preview::Only), Some(rendered)) => rendered,
                     (Some(Preview::Side), Some(rendered)) => row![
                         container(editor).width(Length::FillPortion(1)),
@@ -4345,14 +4658,12 @@ impl App {
         let path = tab.path()?;
         match preview::kind(path)? {
             preview::Kind::Markdown => {
-                let (cached, _, _, items) = self.markdown.as_ref()?;
-                (cached == path).then(|| {
-                    preview::markdown_view(
-                        items,
-                        path.parent().unwrap_or(Path::new("")),
-                        &self.iced_theme,
-                    )
-                })
+                let (_, _, items) = self.markdown.get(path)?;
+                Some(preview::markdown_view(
+                    items,
+                    path.parent().unwrap_or(Path::new("")),
+                    &self.iced_theme,
+                ))
             }
             preview::Kind::Svg => {
                 let text = tab.doc().buffer().to_string();
@@ -4405,7 +4716,18 @@ impl App {
         layers
     }
 
-    fn editor_view<'a>(&'a self, tab: &'a verdigris_application::Tab) -> Element<'a, Message> {
+    fn editor_view<'a>(
+        &'a self,
+        group: usize,
+        tab: &'a verdigris_application::Tab,
+    ) -> Element<'a, Message> {
+        let (top, height) = if group == self.focused {
+            (self.top, self.height)
+        } else {
+            self.groups
+                .get(group)
+                .map_or((0.0, self.height), |g| (g.top, g.height.max(self.height)))
+        };
         editor::view(
             tab.doc(),
             editor::Marks {
@@ -4417,14 +4739,15 @@ impl App {
                     .map_or(&[], Vec::as_slice),
             },
             self.char_width,
-            self.top,
-            self.height,
+            top,
+            height,
             editor::Events {
-                scroll: Message::Scrolled,
-                press: Message::EditorPress,
-                drag: Message::EditorDrag,
-                double: Message::EditorDoubleClick,
-                hover: Message::EditorHover,
+                id: editor::scroll_id(group),
+                scroll: Box::new(move |v| Message::Scrolled(group, v)),
+                press: Box::new(move |p, m| Message::EditorPress(group, p, m)),
+                drag: Box::new(Message::EditorDrag),
+                double: Box::new(move |p| Message::EditorDoubleClick(group, p)),
+                hover: Box::new(move |p| Message::EditorHover(group, p)),
                 unhover: Message::EditorUnhover,
             },
         )
@@ -5799,6 +6122,7 @@ mod tests {
 
         // A click in the editor takes focus back; Ctrl+` then shows/focuses, then hides.
         let _ = app.update(Message::EditorPress(
+            0,
             iced::Point::ORIGIN,
             Modifiers::empty(),
         ));
@@ -6113,7 +6437,11 @@ mod tests {
         );
         let _ = app.update(Message::ClaudeInput("  fix it  ".into()));
         let _ = app.update(Message::ClaudeSend);
-        assert!(app.claude_session.is_some() && app.claude.busy);
+        assert!(
+            app.claude_session.is_some() && app.claude.busy,
+            "{:?}",
+            app.claude.notice
+        );
         assert_eq!(app.claude.input, "");
         let run = app.claude_run;
         // A second prompt waits for the turn to end.
@@ -6289,6 +6617,130 @@ mod tests {
         app.workspace.active().unwrap().doc().buffer().to_string()
     }
 
+    /// An app with `files` (name, text) open, the last one active.
+    fn split_app(tag: &str, files: &[(&str, &str)]) -> (PathBuf, App, Vec<u64>) {
+        let (dir, mut app) = preview_dir(tag);
+        let mut ids = Vec::new();
+        for (name, text) in files {
+            let path = dir.join(name);
+            std::fs::write(&path, text).unwrap();
+            let _ = app.update(Message::OpenFile(path));
+            ids.push(app.workspace.active().unwrap().id());
+        }
+        (dir, app, ids)
+    }
+
+    #[test]
+    fn split_editor_right_shares_the_document() {
+        let (dir, mut app, ids) = split_app("split", &[("a.rs", "a"), ("b.rs", "b")]);
+        assert_eq!(
+            shortcut_action(&Key::Character("\\".into()), Modifiers::COMMAND),
+            Some(Action::SplitRight)
+        );
+        assert_eq!(app.groups[0].tabs, ids);
+        let _ = app.update(Message::Action(Action::SplitRight));
+        assert_eq!(
+            (app.groups.len(), app.focused, app.split),
+            (2, 1, SplitAxis::Right)
+        );
+        assert_eq!(
+            app.groups[1].tabs,
+            [ids[1]],
+            "the new group shows the focused tab"
+        );
+        let _ = app.view();
+
+        // Both groups show b.rs: typing in one is seen in the other (one document).
+        let _ = app.update(Message::Action(Action::SelectAll));
+        let _ = app.update(Message::Paste(Some("shared".into())));
+        let _ = app.update(Message::ActivateTab(0, ids[1]));
+        assert_eq!((app.focused, text_of(&app).as_str()), (0, "shared"));
+
+        // Switching tabs in group 0 leaves group 1 showing b.rs.
+        let _ = app.update(Message::ActivateTab(0, ids[0]));
+        assert_eq!(app.workspace.active().unwrap().id(), ids[0]);
+        assert_eq!(app.group_tab(1).map(|t| t.id()), Some(ids[1]));
+
+        // A file opened now goes to the focused group only.
+        let c = dir.join("c.rs");
+        std::fs::write(&c, "c").unwrap();
+        let _ = app.update(Message::OpenFile(c));
+        let c_id = app.workspace.active().unwrap().id();
+        assert!(app.groups[0].tabs.contains(&c_id) && !app.groups[1].tabs.contains(&c_id));
+
+        // Closing b.rs in group 1 keeps the document (group 0 still has it) and
+        // closes the emptied group.
+        let _ = app.update(Message::CloseTab(1, ids[1]));
+        assert_eq!((app.groups.len(), app.focused), (1, 0));
+        assert!(app.workspace.index_of(ids[1]).is_some());
+        assert_eq!(app.groups[0].tabs.len(), 3);
+        let _ = app.view();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn closing_the_last_copy_asks_about_unsaved_changes() {
+        let (dir, mut app, ids) = split_app("split-dirty", &[("a.rs", "a")]);
+        let _ = app.update(Message::Paste(Some("x".into())));
+        let _ = app.update(Message::Action(Action::SplitRight));
+        // The other group still shows it: closing here needs no question.
+        let _ = app.update(Message::CloseTab(1, ids[0]));
+        assert_eq!(app.groups.len(), 1);
+        assert!(app.pending_discard.is_none());
+        // The last copy: asked once, discarded on the second close.
+        let _ = app.update(Message::CloseTab(0, ids[0]));
+        assert_eq!(app.pending_discard, Some(ids[0]));
+        assert!(app.workspace.index_of(ids[0]).is_some());
+        let _ = app.update(Message::CloseTab(0, ids[0]));
+        assert!(app.workspace.tabs().is_empty() && app.groups[0].tabs.is_empty());
+        let _ = app.view();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn split_down_focus_cycle_and_limits() {
+        let (dir, mut app, ids) = split_app("split-more", &[("a.rs", "a"), ("b.rs", "b")]);
+        // Alt on the split button splits down, as in VS Code.
+        let _ = app.update(Message::Key(keyboard::Event::ModifiersChanged(
+            Modifiers::ALT,
+        )));
+        let _ = app.update(Message::ActionIn(0, Action::SplitRight));
+        assert_eq!((app.groups.len(), app.split), (2, SplitAxis::Down));
+        let _ = app.update(Message::Key(keyboard::Event::ModifiersChanged(
+            Modifiers::empty(),
+        )));
+        let _ = app.view();
+
+        // Ctrl+1 / Ctrl+2 move between groups; scrolls are kept per group.
+        assert_eq!(
+            shortcut_action(&Key::Character("1".into()), Modifiers::COMMAND),
+            Some(Action::FocusGroup(0))
+        );
+        app.top = 120.0;
+        let _ = app.update(Message::Action(Action::FocusGroup(0)));
+        assert_eq!(app.focused, 0);
+        assert_eq!(app.groups[1].top, 120.0);
+        let viewport_group = app.groups[0].tabs.clone();
+        assert_eq!(viewport_group, ids);
+        let _ = app.update(Message::Action(Action::FocusGroup(1)));
+        assert_eq!((app.focused, app.top), (1, 120.0));
+
+        // Ctrl+Tab cycles the focused group's tabs only (group 1 has one).
+        let _ = app.update(Message::Action(Action::FocusGroup(0)));
+        let before = app.workspace.active().unwrap().id();
+        let _ = app.update(Message::Action(Action::NextTab));
+        assert_ne!(app.workspace.active().unwrap().id(), before);
+        assert_eq!(app.focused, 0);
+
+        for _ in 0..5 {
+            let _ = app.update(Message::Action(Action::SplitRight));
+        }
+        assert_eq!(app.groups.len(), MAX_GROUPS);
+        assert!(app.message.contains("At most"));
+        let _ = app.view();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn markdown_previews_beside_or_instead_of_the_text() {
         let (dir, mut app) = preview_dir("md");
@@ -6306,18 +6758,14 @@ mod tests {
 
         let _ = app.update(Message::Action(Action::OpenPreviewSide));
         assert_eq!(app.active_preview(), Some(Preview::Side));
-        let (_, version, _, items) = app.markdown.clone().unwrap();
+        let (version, _, items) = app.markdown[&md].clone();
         assert!(!items.is_empty());
         let _ = app.view();
         // Typing beside the preview edits the text and re-renders it.
         let _ = app.update(Message::Action(Action::SelectAll));
         let _ = app.update(Message::Paste(Some("## New".into())));
         assert_eq!(text_of(&app), "## New");
-        assert!(
-            app.markdown
-                .as_ref()
-                .is_some_and(|(_, v, _, _)| *v != version)
-        );
+        assert_ne!(app.markdown[&md].0, version);
 
         // Preview instead of the text: edits are refused.
         let _ = app.update(Message::Action(Action::OpenPreview));

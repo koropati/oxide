@@ -9,6 +9,8 @@ use crate::files::{FileError, FileSystem, open, save};
 /// One open editor: a document, where it lives, and what was last saved.
 #[derive(Debug, Clone)]
 pub struct Tab {
+    /// Stable while the tab is open (indexes shift as tabs close).
+    id: u64,
     path: Option<PathBuf>,
     doc: Document,
     saved_version: u64,
@@ -17,6 +19,10 @@ pub struct Tab {
 }
 
 impl Tab {
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+
     pub fn path(&self) -> Option<&Path> {
         self.path.as_deref()
     }
@@ -58,6 +64,7 @@ pub enum Close {
 pub struct Workspace {
     tabs: Vec<Tab>,
     active: Option<usize>,
+    next_id: u64,
 }
 
 impl Workspace {
@@ -77,6 +84,11 @@ impl Workspace {
         self.tabs.get_mut(self.active?)
     }
 
+    /// Where the tab with `id` is now, if still open.
+    pub fn index_of(&self, id: u64) -> Option<usize> {
+        self.tabs.iter().position(|t| t.id == id)
+    }
+
     /// Open `path` in a new tab, or focus it if it is already open.
     // LIMIT: compares paths as given, so `a/../b.rs` and `b.rs` open twice; normalise
     // through the FileSystem port when symlinked or relative workspaces show up.
@@ -91,6 +103,7 @@ impl Workspace {
         }
         let doc = open(fs, path)?;
         self.push(Tab {
+            id: 0,
             path: Some(path.to_path_buf()),
             doc,
             saved_version: 0,
@@ -110,6 +123,7 @@ impl Workspace {
             return;
         }
         self.push(Tab {
+            id: 0,
             path: Some(path.to_path_buf()),
             doc: Document::new(""),
             saved_version: 0,
@@ -119,6 +133,7 @@ impl Workspace {
 
     pub fn new_untitled(&mut self) {
         self.push(Tab {
+            id: 0,
             path: None,
             doc: Document::new(""),
             saved_version: 0,
@@ -126,7 +141,9 @@ impl Workspace {
         });
     }
 
-    fn push(&mut self, tab: Tab) {
+    fn push(&mut self, mut tab: Tab) {
+        self.next_id += 1;
+        tab.id = self.next_id;
         self.tabs.push(tab);
         self.active = Some(self.tabs.len() - 1);
     }
@@ -244,6 +261,30 @@ mod tests {
 
     fn titles(w: &Workspace) -> Vec<String> {
         w.tabs().iter().map(Tab::title).collect()
+    }
+
+    #[test]
+    fn tab_ids_stay_put_when_others_close() {
+        let fs = fs_with(&[("a.rs", "a"), ("b.rs", "b"), ("c.rs", "c")]);
+        let mut w = Workspace::default();
+        for f in ["a.rs", "b.rs", "c.rs"] {
+            w.open(&fs, Path::new(f)).unwrap();
+        }
+        let ids: Vec<u64> = w.tabs().iter().map(Tab::id).collect();
+        assert_eq!(ids.len(), 3);
+        assert!(ids.windows(2).all(|p| p[0] != p[1]), "unique");
+        assert_eq!(w.close(0, false), Close::Closed);
+        assert_eq!(
+            w.index_of(ids[2]),
+            Some(1),
+            "c moved down, its id didn't change"
+        );
+        assert_eq!(w.index_of(ids[0]), None);
+        w.new_untitled();
+        assert!(
+            !ids.contains(&w.active().unwrap().id()),
+            "ids are never reused"
+        );
     }
 
     #[test]
