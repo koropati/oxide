@@ -3,6 +3,8 @@
 //! (OpenAI, OpenRouter, Ollama, LM Studio, vLLM...), both streamed over SSE.
 //! Blocking HTTP (ureq) on the caller's thread; the UI runs it on a worker.
 
+pub mod claude_code;
+
 use std::io::{BufRead, BufReader, Read};
 use std::time::Duration;
 

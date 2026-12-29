@@ -51,6 +51,40 @@ pub fn segments(text: &str) -> Vec<Segment<'_>> {
     out
 }
 
+/// An answer as prose and bordered code blocks. No fill under the code:
+/// backgrounds under scrolled content repaint every frame on the CPU renderer.
+pub fn markdown<'a, M: 'a>(answer: &str) -> Element<'a, M> {
+    let c = theme::colors();
+    let mut body = column![].spacing(6);
+    for segment in segments(answer) {
+        body = body.push(match segment {
+            Segment::Text(t) => Element::from(
+                text(t.trim_matches('\n').to_string())
+                    .size(13)
+                    .color(c.sidebar_fg),
+            ),
+            Segment::Code { code, .. } => container(
+                editor::mono(code.to_string())
+                    .size(12)
+                    .color(c.editor_fg)
+                    .wrapping(text::Wrapping::WordOrGlyph),
+            )
+            .padding(8)
+            .width(Length::Fill)
+            .style(move |_| container::Style {
+                border: Border {
+                    color: theme::colors().widget_edge,
+                    width: 1.0,
+                    radius: 4.0.into(),
+                },
+                ..Default::default()
+            })
+            .into(),
+        });
+    }
+    body.into()
+}
+
 pub struct ChatState<'a> {
     pub messages: &'a [ChatMessage],
     pub input: &'a str,
@@ -103,34 +137,7 @@ pub fn view<'a, M: Clone + 'a>(state: ChatState<'a>, on: ChatEvents<M>) -> Eleme
         if message.text.is_empty() && state.streaming && last {
             body = body.push(text("Thinking…").size(13).color(c.description_fg));
         }
-        for segment in segments(&message.text) {
-            body = body.push(match segment {
-                Segment::Text(t) => Element::from(
-                    text(t.trim_matches('\n').to_string())
-                        .size(13)
-                        .color(c.sidebar_fg),
-                ),
-                Segment::Code { code, .. } => container(
-                    // No fill: backgrounds under scrolled content repaint every frame on
-                    // the CPU renderer; a border marks the block instead.
-                    editor::mono(code.to_string())
-                        .size(12)
-                        .color(c.editor_fg)
-                        .wrapping(text::Wrapping::WordOrGlyph),
-                )
-                .padding(8)
-                .width(Length::Fill)
-                .style(move |_| container::Style {
-                    border: Border {
-                        color: theme::colors().widget_edge,
-                        width: 1.0,
-                        radius: 4.0.into(),
-                    },
-                    ..Default::default()
-                })
-                .into(),
-            });
-        }
+        body = body.push(markdown(&message.text));
         list = list.push(body);
     }
     if let Some(notice) = state.notice {

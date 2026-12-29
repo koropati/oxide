@@ -305,6 +305,14 @@ pub mod glyph {
     pub const TRASH: char = '\u{ea81}';
     pub const VERIFIED: char = '\u{ebe9}';
     pub const LAYOUT: char = '\u{ebeb}';
+    pub const HISTORY: char = '\u{ea82}';
+    pub const TERMINAL: char = '\u{ea85}';
+    pub const SHIELD: char = '\u{eb53}';
+    pub const EDIT: char = '\u{ea73}';
+    pub const LIST: char = '\u{eb17}';
+    pub const CIRCLE: char = '\u{ea71}';
+    pub const ARROW_UP: char = '\u{eaa1}';
+    pub const CLAUDE: char = '\u{ec82}';
     pub const SIDEBAR_LEFT_OFF: char = '\u{ec02}';
     pub const SIDEBAR_RIGHT: char = '\u{ebf4}';
     pub const SIDEBAR_RIGHT_OFF: char = '\u{ec00}';
