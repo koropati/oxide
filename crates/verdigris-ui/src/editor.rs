@@ -18,7 +18,10 @@ use crate::theme::{self, filled};
 
 pub const LINE_HEIGHT: f32 = 19.0;
 pub const FONT_SIZE: f32 = 14.0;
-pub const SCROLL_ID: &str = "editor";
+/// The scrollable of editor group `group`; each split keeps its own scroll.
+pub fn scroll_id(group: usize) -> String {
+    format!("editor-{group}")
+}
 
 /// Editing keys only; workbench shortcuts (save, tabs, panels) are matched first
 /// by `shortcut_action` in main.
@@ -237,13 +240,15 @@ pub fn scroll_target(line: usize, top: f32, height: f32) -> Option<f32> {
 }
 
 /// What the text area reports, as messages (see `ClickArea` for the mouse ones).
-pub struct Events<M> {
-    pub scroll: fn(Viewport) -> M,
-    pub press: fn(Point, KeyModifiers) -> M,
-    pub drag: fn(Point) -> M,
-    pub double: fn(Point) -> M,
+pub struct Events<'a, M> {
+    /// The scrollable's id (see `scroll_id`).
+    pub id: String,
+    pub scroll: Box<dyn Fn(Viewport) -> M + 'a>,
+    pub press: Box<dyn Fn(Point, KeyModifiers) -> M + 'a>,
+    pub drag: Box<dyn Fn(Point) -> M + 'a>,
+    pub double: Box<dyn Fn(Point) -> M + 'a>,
     /// The pointer rested on a point, then moved on.
-    pub hover: fn(Point) -> M,
+    pub hover: Box<dyn Fn(Point) -> M + 'a>,
     pub unhover: M,
 }
 
@@ -255,7 +260,7 @@ pub fn view<'a, M: Clone + 'a>(
     char_width: f32,
     top: f32,
     height: f32,
-    events: Events<M>,
+    events: Events<'a, M>,
 ) -> Element<'a, M> {
     let Marks {
         spans,
@@ -263,6 +268,7 @@ pub fn view<'a, M: Clone + 'a>(
         diagnostics,
     } = marks;
     let Events {
+        id: scroll_id,
         scroll: on_scroll,
         press: on_press,
         drag: on_drag,
@@ -344,7 +350,7 @@ pub fn view<'a, M: Clone + 'a>(
     let body = ClickArea::new(body, on_press, on_drag, on_double).on_hover(on_hover, on_unhover);
     container(
         scrollable(body)
-            .id(SCROLL_ID)
+            .id(scroll_id)
             .on_scroll(on_scroll)
             .height(Length::Fill)
             .width(Length::Fill),
