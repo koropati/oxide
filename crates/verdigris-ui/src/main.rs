@@ -31,8 +31,8 @@ use iced::keyboard::{self, Key, Modifiers, key::Named};
 use iced::widget::operation::{self, AbsoluteOffset};
 use iced::widget::scrollable::Viewport;
 use iced::widget::{
-    Space, button, column, container, mouse_area, rich_text, row, scrollable, span, stack, text,
-    text_input,
+    Space, button, column, container, image, mouse_area, rich_text, row, scrollable, span, stack,
+    text, text_input,
 };
 use iced::{
     Alignment, Background, Border, Element, Length, Settings, Size, Subscription, Task, Theme,
@@ -84,8 +84,9 @@ const SECONDARY_WIDTH: f32 = 340.0;
 /// window buttons, dragging and edge resizing. macOS keeps its native buttons
 /// over a transparent title bar instead.
 const CUSTOM_TITLE_BAR: bool = !cfg!(target_os = "macos");
-/// Room for macOS' traffic lights at the title bar's left.
-const TRAFFIC_LIGHTS: f32 = if cfg!(target_os = "macos") { 72.0 } else { 0.0 };
+/// Where the first menu title starts: after VS Code's 35 px app icon, or after
+/// macOS' traffic lights.
+const TITLE_LEAD: f32 = if CUSTOM_TITLE_BAR { 35.0 } else { 80.0 };
 /// Grab width of the window edges (and twice that at the corners) for resizing.
 const RESIZE_EDGE: f32 = 4.0;
 const SECONDARY_MIN: f32 = 220.0;
@@ -584,6 +585,8 @@ struct App {
     split: SplitAxis,
     /// Keyboard modifiers now (Alt on the split button splits down).
     modifiers: Modifiers,
+    /// The app icon at the title bar's left; one handle, so it is uploaded once.
+    logo: image::Handle,
     /// Maximized from our title bar (its button shows Restore; edges don't resize).
     maximized: bool,
     /// Scroll offset and height of the visible text, for virtualization.
@@ -839,6 +842,7 @@ impl App {
             split: SplitAxis::Right,
             modifiers: Modifiers::empty(),
             maximized: false,
+            logo: image::Handle::from_rgba(64, 64, ICON_RGBA),
             top: 0.0,
             height: 1200.0,
             char_width: editor::measure_char_width(),
@@ -3848,7 +3852,15 @@ impl App {
 
     /// Menus left, command center in the middle, layout toggles right.
     fn title_bar(&self) -> Element<'_, Message> {
-        let mut menus = row![Space::new().width(MENU_PAD + TRAFFIC_LIGHTS)];
+        let lead: Element<'_, Message> = if CUSTOM_TITLE_BAR {
+            container(image(self.logo.clone()).width(16).height(16))
+                .center_x(TITLE_LEAD)
+                .center_y(TITLE_HEIGHT)
+                .into()
+        } else {
+            Space::new().width(TITLE_LEAD).into()
+        };
+        let mut menus = row![lead];
         for (menu, label) in MENUS {
             let open = self.menu == Some(menu);
             let hot = open || self.menu_hover == Some(menu);
@@ -5923,11 +5935,11 @@ fn icon_button(glyph: char, on: bool, message: Message) -> Element<'static, Mess
     .into()
 }
 
-/// Menu title padding (each side) and the bar's leading space, as laid out in `title_bar`.
+/// Menu title padding (each side), as laid out in `title_bar`.
 const MENU_PAD: f32 = 8.0;
 
 fn menu_offsets() -> [f32; MENUS.len()] {
-    let mut x = MENU_PAD;
+    let mut x = TITLE_LEAD;
     MENUS.map(|(_, label)| {
         let left = x;
         x += editor::text_width(label, 13.0, iced::Font::DEFAULT) + 2.0 * MENU_PAD;
@@ -7105,7 +7117,7 @@ mod tests {
     #[test]
     fn dropdowns_open_under_their_titles() {
         let x = menu_offsets();
-        assert_eq!(x[0], MENU_PAD);
+        assert_eq!(x[0], TITLE_LEAD);
         for pair in x.windows(2) {
             // Each title is its text plus padding on both sides.
             assert!(pair[1] - pair[0] > 2.0 * MENU_PAD, "{x:?}");
