@@ -14,8 +14,8 @@ use std::thread;
 
 use serde_json::{Value, json};
 use verdigris_application::{
-    CompletionItem, CompletionKind, Completions, Diagnostic, LanguageClient, LanguageEvent,
-    LineCol, Location, Severity, SignatureHelp, TextEdit,
+    CompletionItem, CompletionKind, Completions, Diagnostic, DocumentSymbol, LanguageClient,
+    LanguageEvent, LineCol, Location, Severity, SignatureHelp, TextEdit,
 };
 
 pub use protocol::{Encoding, path_to_uri, uri_to_path};
@@ -37,7 +37,7 @@ type Server = (
     &'static [&'static str],
     &'static str,
 );
-const SERVERS: [Server; 7] = [
+const SERVERS: [Server; 10] = [
     (&["rs"], "rust", "rust-analyzer", &[], "VERDIGRIS_LSP_RUST"),
     (
         &["py", "pyi"],
@@ -81,6 +81,16 @@ const SERVERS: [Server; 7] = [
         &["start"],
         "VERDIGRIS_LSP_BASH",
     ),
+    // One clangd serves C and C++ (servers are keyed by name).
+    (&["c", "h"], "c", "clangd", &[], "VERDIGRIS_LSP_C"),
+    (
+        &["cpp", "cc", "cxx", "hpp", "hh", "hxx"],
+        "cpp",
+        "clangd",
+        &[],
+        "VERDIGRIS_LSP_C",
+    ),
+    (&["go"], "go", "gopls", &[], "VERDIGRIS_LSP_GO"),
 ];
 
 fn server_entry(path: &Path) -> Option<&'static Server> {
@@ -107,6 +117,9 @@ fn language_id(path: &Path) -> &'static str {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Pending {
     Definition,
+    References,
+    /// Outline of this document.
+    Symbols(PathBuf),
     Completion(PathBuf),
     Hover,
     Signature,
@@ -213,6 +226,8 @@ impl LspClient {
                         "synchronization": {"didSave": true},
                         "publishDiagnostics": {},
                         "definition": {"linkSupport": true},
+                        "references": {},
+                        "documentSymbol": {"hierarchicalDocumentSymbolSupport": true},
                         // Plain insert texts: no snippet placeholders to walk through yet.
                         "completion": {"completionItem": {"snippetSupport": false}},
                         "hover": {"contentFormat": ["markdown", "plaintext"]},
@@ -345,6 +360,18 @@ impl LanguageClient for LspClient {
 
     fn definition(&mut self, path: &Path, pos: LineCol) -> u64 {
         self.request("textDocument/definition", path, pos, Pending::Definition)
+    }
+
+    fn references(&mut self, path: &Path, pos: LineCol) -> u64 {
+        let mut params = self.position_params(path, pos);
+        params["context"] = json!({"includeDeclaration": true});
+        self.send_request("textDocument/references", params, Pending::References)
+    }
+
+    fn document_symbols(&mut self, path: &Path) -> u64 {
+        let params = json!({"textDocument": {"uri": path_to_uri(path)}});
+        let kind = Pending::Symbols(path.to_path_buf());
+        self.send_request("textDocument/documentSymbol", params, kind)
     }
 
     fn completion(&mut self, path: &Path, pos: LineCol) -> u64 {
@@ -485,6 +512,14 @@ impl Reader {
         let result = &m["result"];
         let event = match kind {
             Pending::Definition => LanguageEvent::Definition(id, self.locations(result)),
+            Pending::References => {
+                let mut found = self.locations(result);
+                found.sort_by(|a, b| {
+                    (&a.path, a.pos.line, a.pos.col).cmp(&(&b.path, b.pos.line, b.pos.col))
+                });
+                LanguageEvent::References(id, found)
+            }
+            Pending::Symbols(path) => LanguageEvent::Symbols(id, self.symbols(&path, result)),
             Pending::Completion(path) => {
                 LanguageEvent::Completion(id, self.completions(&path, result))
             }
@@ -636,34 +671,121 @@ impl Reader {
         })
     }
 
-    /// `Location`, `Location[]` or `LocationLink[]`; null means none.
+    /// `Location`, `Location[]` or `LocationLink[]`; null means none. Each
+    /// file is read once, however many locations it holds (references).
     fn locations(&self, result: &Value) -> Vec<Location> {
         let items = match result {
-            Value::Array(a) => a.clone(),
+            Value::Array(a) => a.iter().collect(),
             Value::Null => Vec::new(),
-            single => vec![single.clone()],
+            single => vec![single],
         };
         let encoding = self.shared.encoding();
-        items
-            .iter()
-            .filter_map(|l| {
-                let uri = l["uri"].as_str().or(l["targetUri"].as_str())?;
-                let path = uri_to_path(uri)?;
-                let range = if l.get("targetSelectionRange").is_some() {
-                    &l["targetSelectionRange"]
-                } else {
-                    &l["range"]
-                };
-                let pos = self.shared.with_text(&path, |text| {
-                    point(&protocol::lines(text), encoding, &range["start"])
-                })?;
-                Some(Location { path, pos })
-            })
-            .collect()
+        // Grouped by file in first-seen order; within a file, in answer order.
+        let mut files: Vec<(PathBuf, Vec<&Value>)> = Vec::new();
+        for l in items {
+            let Some(path) = l["uri"]
+                .as_str()
+                .or(l["targetUri"].as_str())
+                .and_then(uri_to_path)
+            else {
+                continue;
+            };
+            let start = if l.get("targetSelectionRange").is_some() {
+                &l["targetSelectionRange"]["start"]
+            } else {
+                &l["range"]["start"]
+            };
+            match files.iter_mut().find(|(p, _)| *p == path) {
+                Some((_, starts)) => starts.push(start),
+                None => files.push((path, vec![start])),
+            }
+        }
+        let mut out = Vec::new();
+        for (path, starts) in files {
+            let points: Vec<LineCol> = self.shared.with_text(&path, |text| {
+                let lines = protocol::lines(text);
+                starts
+                    .iter()
+                    .filter_map(|s| point(&lines, encoding, s))
+                    .collect()
+            });
+            out.extend(points.into_iter().map(|pos| Location {
+                path: path.clone(),
+                pos,
+            }));
+        }
+        out
+    }
+
+    /// `DocumentSymbol[]` (a tree, flattened depth first) or the older flat
+    /// `SymbolInformation[]` (sorted by position).
+    fn symbols(&self, path: &Path, result: &Value) -> Vec<DocumentSymbol> {
+        fn walk(
+            v: &Value,
+            depth: usize,
+            lines: &[&str],
+            encoding: Encoding,
+            out: &mut Vec<DocumentSymbol>,
+        ) {
+            let range = if v.get("selectionRange").is_some() {
+                &v["selectionRange"]
+            } else if v.get("location").is_some() {
+                &v["location"]["range"]
+            } else {
+                &v["range"]
+            };
+            if let (Some(name), Some(pos)) =
+                (v["name"].as_str(), point(lines, encoding, &range["start"]))
+            {
+                out.push(DocumentSymbol {
+                    name: name.to_string(),
+                    detail: v["detail"]
+                        .as_str()
+                        .filter(|d| !d.is_empty())
+                        .map(Into::into),
+                    kind: symbol_kind(v["kind"].as_u64()),
+                    pos,
+                    depth,
+                });
+            }
+            for child in v["children"].as_array().into_iter().flatten() {
+                walk(child, depth + 1, lines, encoding, out);
+            }
+        }
+        let encoding = self.shared.encoding();
+        let items = result.as_array().map_or(&[][..], Vec::as_slice);
+        let mut out = self.shared.with_text(path, |text| {
+            let lines = protocol::lines(text);
+            let mut out = Vec::new();
+            for item in items {
+                walk(item, 0, &lines, encoding, &mut out);
+            }
+            out
+        });
+        if items.iter().any(|i| i.get("location").is_some()) {
+            out.sort_by_key(|s| (s.pos.line, s.pos.col));
+        }
+        out
     }
 }
 
 const CONTENT_MODIFIED: i64 = -32801;
+
+/// LSP's SymbolKind, coarsened to the icons completions use.
+fn symbol_kind(kind: Option<u64>) -> CompletionKind {
+    use CompletionKind as K;
+    match kind {
+        Some(2..=4) => K::Module,
+        Some(5 | 23 | 26) => K::Type,
+        Some(6 | 9 | 12) => K::Function,
+        Some(7 | 8 | 20) => K::Field,
+        Some(10 | 22) => K::Enum,
+        Some(11) => K::Interface,
+        Some(13) => K::Variable,
+        Some(14) => K::Constant,
+        _ => K::Other,
+    }
+}
 
 fn completion_kind(kind: Option<u64>) -> CompletionKind {
     use CompletionKind as K;
@@ -830,6 +952,85 @@ mod tests {
     }
 
     #[test]
+    fn references_and_symbols() {
+        let (mut r, events, _) = reader();
+        for (id, kind) in [
+            (1, Pending::References),
+            (2, Pending::Symbols("/p/a.rs".into())),
+            (3, Pending::Symbols("/p/a.rs".into())),
+        ] {
+            r.shared
+                .pending
+                .lock()
+                .unwrap()
+                .insert(id, (kind, Value::Null, 1));
+        }
+        let mut texts = r.shared.texts.lock().unwrap();
+        texts.insert(
+            "/p/a.rs".into(),
+            "struct S;\nimpl S {\n    fn go() {}\n}\n".into(),
+        );
+        texts.insert("/p/b.rs".into(), "use a::S;\n".into());
+        drop(texts);
+        let at = |line, character| json!({"start": {"line": line, "character": character}, "end": {"line": line, "character": character + 1}});
+        r.handle(json!({"jsonrpc": "2.0", "id": 1, "result": [
+            {"uri": "file:///p/b.rs", "range": at(0, 7)},
+            {"uri": "file:///p/a.rs", "range": at(1, 5)},
+            {"uri": "file:///p/a.rs", "range": at(0, 7)},
+        ]}));
+        let loc = |p: &str, line, col| Location {
+            path: p.into(),
+            pos: LineCol { line, col },
+        };
+        assert_eq!(
+            events.recv().unwrap(),
+            LanguageEvent::References(
+                1,
+                vec![
+                    loc("/p/a.rs", 0, 7),
+                    loc("/p/a.rs", 1, 5),
+                    loc("/p/b.rs", 0, 7)
+                ]
+            )
+        );
+        // A tree of DocumentSymbol, flattened with depths.
+        r.handle(json!({"jsonrpc": "2.0", "id": 2, "result": [
+            {"name": "S", "kind": 23, "range": at(0, 0), "selectionRange": at(0, 7)},
+            {"name": "impl S", "kind": 19, "range": at(1, 0), "selectionRange": at(1, 5), "children": [
+                {"name": "go", "detail": "fn()", "kind": 12, "range": at(2, 4), "selectionRange": at(2, 7)},
+            ]},
+        ]}));
+        let LanguageEvent::Symbols(2, symbols) = events.recv().unwrap() else {
+            unreachable!()
+        };
+        let summary: Vec<_> = symbols
+            .iter()
+            .map(|s| (s.name.as_str(), s.depth, s.pos.line, s.kind))
+            .collect();
+        assert_eq!(
+            summary,
+            [
+                ("S", 0, 0, CompletionKind::Type),
+                ("impl S", 0, 1, CompletionKind::Other),
+                ("go", 1, 2, CompletionKind::Function)
+            ]
+        );
+        assert_eq!(symbols[2].detail.as_deref(), Some("fn()"));
+        // Flat SymbolInformation comes back in document order.
+        r.handle(json!({"jsonrpc": "2.0", "id": 3, "result": [
+            {"name": "go", "kind": 12, "location": {"uri": "file:///p/a.rs", "range": at(2, 7)}},
+            {"name": "S", "kind": 23, "location": {"uri": "file:///p/a.rs", "range": at(0, 7)}},
+        ]}));
+        let LanguageEvent::Symbols(3, symbols) = events.recv().unwrap() else {
+            unreachable!()
+        };
+        assert_eq!(
+            symbols.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(),
+            ["S", "go"]
+        );
+    }
+
+    #[test]
     fn definition_answers_and_server_requests() {
         let (mut r, events, replies) = reader();
         r.shared
@@ -879,6 +1080,57 @@ mod tests {
             "capabilities": {"positionEncoding": "utf-32"}}}));
         assert_eq!(r.shared.encoding(), Encoding::Utf32);
         assert!(ready_rx.try_recv().is_ok());
+    }
+
+    /// References and the outline against a real clangd, when
+    /// VERDIGRIS_TEST_CLANGD names one (it needs no project setup).
+    #[test]
+    fn clangd_references_and_symbols() {
+        let Ok(program) = std::env::var("VERDIGRIS_TEST_CLANGD") else {
+            return;
+        };
+        let dir = std::env::temp_dir().join(format!("verdigris-clangd-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = std::fs::canonicalize(&dir).unwrap().join("a.c");
+        let text =
+            "int target(void) { return 1; }\nint main(void) { return target() + target(); }\n";
+        std::fs::write(&file, text).unwrap();
+        let (tx, rx) = mpsc::channel();
+        let spec = ServerSpec {
+            name: "clangd",
+            program,
+            args: &[],
+        };
+        let mut client = LspClient::start(&spec, &dir, move |e| {
+            let _ = tx.send(e);
+        })
+        .unwrap();
+        client.did_open(&file, 1, text.into());
+        let refs = client.references(&file, LineCol { line: 0, col: 5 });
+        let symbols = client.document_symbols(&file);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        let (mut found, mut outline) = (None, None);
+        while (found.is_none() || outline.is_none()) && std::time::Instant::now() < deadline {
+            match rx.recv_timeout(std::time::Duration::from_secs(1)) {
+                Ok(LanguageEvent::References(i, locs)) if i == refs => found = Some(locs),
+                Ok(LanguageEvent::Symbols(i, s)) if i == symbols => outline = Some(s),
+                Ok(LanguageEvent::Exited(why)) => panic!("{why}"),
+                _ => {}
+            }
+        }
+        let lines: Vec<(usize, usize)> = found
+            .unwrap()
+            .iter()
+            .map(|l| (l.pos.line, l.pos.col))
+            .collect();
+        assert_eq!(
+            lines,
+            [(0, 4), (1, 24), (1, 35)],
+            "the declaration and two calls"
+        );
+        let names: Vec<String> = outline.unwrap().into_iter().map(|s| s.name).collect();
+        assert_eq!(names, ["target", "main"]);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// Against a real rust-analyzer when VERDIGRIS_TEST_RUST_ANALYZER names one.
@@ -1139,6 +1391,9 @@ mod tests {
         let rust = server_for(Path::new("src/main.rs")).unwrap();
         assert_eq!(rust.name, "rust-analyzer");
         assert_eq!(language_id(Path::new("a.TSX")), "typescriptreact");
+        assert_eq!(server_for(Path::new("a.h")).unwrap().name, "clangd");
+        assert_eq!(language_id(Path::new("a.hpp")), "cpp");
+        assert_eq!(server_for(Path::new("main.go")).unwrap().name, "gopls");
         assert!(server_for(Path::new("notes.txt")).is_none());
     }
 }

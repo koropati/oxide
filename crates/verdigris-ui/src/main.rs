@@ -334,6 +334,8 @@ enum Action {
     CopyLineDown,
     AddNextOccurrence,
     SelectAllOccurrences,
+    GoToSymbol,
+    FindReferences,
 }
 
 /// (label, keys, action); keys are shown after the platform's primary modifier
@@ -407,7 +409,9 @@ fn menu_items(menu: Menu) -> &'static [(&'static str, &'static str, Action)] {
         Menu::Go => &[
             ("Go to File...", "P", Action::QuickOpen),
             ("Go to Line/Column...", "Ctrl+G", Action::GoToLine),
+            ("Go to Symbol in Editor...", "Shift+O", Action::GoToSymbol),
             ("Go to Definition", "F12", Action::GoToDefinition),
+            ("Go to References", "Shift+F12", Action::FindReferences),
             ("Rename Symbol", "F2", Action::RenameSymbol),
             ("Focus First Editor Group", "1", Action::FocusGroup(0)),
             ("Focus Second Editor Group", "2", Action::FocusGroup(1)),
@@ -421,7 +425,11 @@ fn menu_items(menu: Menu) -> &'static [(&'static str, &'static str, Action)] {
 fn shortcut_label(keys: &str) -> String {
     match keys {
         "" => String::new(),
-        k if k.starts_with("Ctrl") || k.contains("Alt") || k.starts_with('F') && k.len() <= 3 => {
+        k if k.starts_with("Ctrl")
+            || k.contains("Alt")
+            || k.starts_with('F') && k.len() <= 3
+            || k.starts_with("Shift+F") && k.len() > "Shift+F".len() =>
+        {
             k.to_string()
         }
         k => format!("{PRIMARY}{k}"),
@@ -468,6 +476,7 @@ fn shortcut_action(key: &Key, m: Modifiers) -> Option<Action> {
         Key::Character(c) if m.control() && !m.shift() && c.as_str() == "`" => {
             Some(Action::ToggleTerminal)
         }
+        Key::Named(Named::F12) if m.shift() => Some(Action::FindReferences),
         Key::Named(Named::F12) => Some(Action::GoToDefinition),
         Key::Named(Named::F3) => Some(if m.shift() {
             Action::FindPrev
@@ -524,6 +533,7 @@ fn shortcut_action(key: &Key, m: Modifiers) -> Option<Action> {
                 ("k", true) => Some(Action::DeleteLine),
                 ("d", false) => Some(Action::AddNextOccurrence),
                 ("l", true) => Some(Action::SelectAllOccurrences),
+                ("o", true) => Some(Action::GoToSymbol),
                 _ => None,
             }
         }
@@ -614,6 +624,9 @@ struct App {
     diagnostics: std::collections::HashMap<PathBuf, Vec<Diagnostic>>,
     /// The Go to Definition request still wanted (newer ones replace it).
     definition_request: Option<u64>,
+    /// Pending Find All References and Go to Symbol requests.
+    references_request: Option<u64>,
+    symbols_request: Option<u64>,
     panel_tab: PanelTab,
     /// The panel's terminal and Claude Code's, each started when first shown.
     panel_term: TermPane,
@@ -927,6 +940,8 @@ impl App {
             lsp_synced: Default::default(),
             diagnostics: Default::default(),
             definition_request: None,
+            references_request: None,
+            symbols_request: None,
             panel_tab: PanelTab::Problems,
             panel_term: TermPane {
                 grid: (24, 80),
@@ -1067,7 +1082,12 @@ impl App {
                 }
                 self.load_icon_theme(entry, false)
             }
-            Some(QuickPick::Layout | QuickPick::ClaudeHistory(_) | QuickPick::ClaudeModel)
+            Some(
+                QuickPick::Layout
+                | QuickPick::ClaudeHistory(_)
+                | QuickPick::ClaudeModel
+                | QuickPick::References(_),
+            )
             | None => Task::none(),
         }
     }
@@ -1093,7 +1113,12 @@ impl App {
                 self.icon_loading = None;
                 self.icon_theme = before;
             }
-            Some(QuickPick::Layout | QuickPick::ClaudeHistory(_) | QuickPick::ClaudeModel)
+            Some(
+                QuickPick::Layout
+                | QuickPick::ClaudeHistory(_)
+                | QuickPick::ClaudeModel
+                | QuickPick::References(_),
+            )
             | None => {}
         }
         was_open
@@ -2102,6 +2127,15 @@ impl App {
                     palette.query = query;
                     palette.selected = 0;
                 }
+                // Typing `@` in Quick Open asks for the outline, as Ctrl+Shift+O does.
+                if self
+                    .palette
+                    .as_ref()
+                    .is_some_and(|p| p.is_symbols() && p.symbols.is_none())
+                    && self.symbols_request.is_none()
+                {
+                    self.request_symbols();
+                }
                 self.preview_theme()
             }
             Message::PaletteSubmit => {
@@ -2333,6 +2367,20 @@ impl App {
             Action::CommandPalette => self.open_palette(">"),
             Action::GoToDefinition => {
                 self.go_to_definition();
+                Task::none()
+            }
+            Action::GoToSymbol => {
+                let task = self.open_palette("@");
+                self.request_symbols();
+                task
+            }
+            Action::FindReferences => {
+                match self.active_client() {
+                    Some((client, path, pos)) => {
+                        self.references_request = Some(client.references(&path, pos));
+                    }
+                    None => self.log("No language server for this file".into()),
+                }
                 Task::none()
             }
             Action::FormatDocument => {
@@ -3006,6 +3054,22 @@ impl App {
                     None => self.log(format!("{server}: no definition found")),
                 }
             }
+            LanguageEvent::References(id, found) => {
+                if self.references_request != Some(id) {
+                    return Task::none();
+                }
+                self.references_request = None;
+                return self.show_references(server, found);
+            }
+            LanguageEvent::Symbols(id, symbols) => {
+                if self.symbols_request != Some(id) {
+                    return Task::none();
+                }
+                self.symbols_request = None;
+                if let Some(palette) = self.palette.as_mut().filter(|p| p.is_symbols()) {
+                    palette.symbols = Some(symbols);
+                }
+            }
             LanguageEvent::Completion(id, list) => {
                 if let Some(c) = &mut self.completion
                     && c.request == id
@@ -3393,6 +3457,66 @@ impl App {
         self.log(self.message.clone());
     }
 
+    /// Ask the active file's server for its outline; without one, `@` shows
+    /// "No symbols" instead of loading forever.
+    fn request_symbols(&mut self) {
+        let request = self
+            .active_client()
+            .map(|(client, path, _)| client.document_symbols(&path));
+        self.symbols_request = request;
+        if request.is_none()
+            && let Some(palette) = &mut self.palette
+        {
+            palette.symbols = Some(Vec::new());
+        }
+    }
+
+    /// One reference jumps there; more open a list of their lines, VS Code's
+    /// references peek as a quick pick.
+    // LIMIT: a quick pick, not VS Code's peek view or References side bar.
+    fn show_references(
+        &mut self,
+        server: &str,
+        found: Vec<verdigris_application::Location>,
+    ) -> Task<Message> {
+        if found.len() <= 1 {
+            return match found.into_iter().next() {
+                Some(l) => self.update_inner(Message::OpenAt(l.path, l.pos.line, l.pos.col)),
+                None => {
+                    self.log(format!("{server}: no references found"));
+                    Task::none()
+                }
+            };
+        }
+        let root = self.root();
+        // Each file read once: open documents from memory, others from disk.
+        let mut texts: HashMap<PathBuf, Vec<String>> = HashMap::new();
+        let choices = found
+            .iter()
+            .map(|l| {
+                let lines = texts.entry(l.path.clone()).or_insert_with(|| {
+                    let open = self
+                        .workspace
+                        .tabs()
+                        .iter()
+                        .find(|t| t.path() == Some(&l.path));
+                    let text = match open {
+                        Some(tab) => tab.doc().buffer().to_string(),
+                        None => std::fs::read_to_string(&l.path).unwrap_or_default(),
+                    };
+                    text.lines().map(str::to_string).collect()
+                });
+                let code = lines.get(l.pos.line).map_or("", |s| s.trim()).to_string();
+                let file = l.path.strip_prefix(&root).unwrap_or(&l.path);
+                (code, format!("{}:{}", file.display(), l.pos.line + 1))
+            })
+            .collect();
+        self.close_palette();
+        self.quick_pick = Some(QuickPick::References(found));
+        self.palette = Some(Palette::pick("References", choices, 0));
+        operation::focus(palette::INPUT_ID)
+    }
+
     fn go_to_definition(&mut self) {
         let Some(tab) = self.workspace.active() else {
             return;
@@ -3540,6 +3664,15 @@ impl App {
                 self.claude.session_id = Some(chosen.id.clone());
                 self.claude.title = Some(chosen.title.clone());
                 operation::focus(claude_view::INPUT_ID)
+            }
+            Target::Choice(i) if matches!(self.quick_pick, Some(QuickPick::References(_))) => {
+                let Some(QuickPick::References(found)) = self.quick_pick.take() else {
+                    return Task::none();
+                };
+                match found.into_iter().nth(i) {
+                    Some(l) => self.update_inner(Message::OpenAt(l.path, l.pos.line, l.pos.col)),
+                    None => Task::none(),
+                }
             }
             Target::Choice(i) if matches!(self.quick_pick, Some(QuickPick::Layout)) => {
                 self.quick_pick = None;
@@ -6015,6 +6148,8 @@ enum QuickPick {
     Layout,
     ClaudeHistory(Vec<verdigris_ai::claude_code::SessionSummary>),
     ClaudeModel,
+    /// Find All References' results, in the order shown.
+    References(Vec<verdigris_application::Location>),
 }
 
 /// Claude Code's model aliases (label, `--model`); `None` keeps the account's default.
@@ -7643,6 +7778,86 @@ mod tests {
         let single = boot(dir.join("sub/b.rs"));
         assert_eq!(single.workspace.tabs().len(), 1);
         assert!(single.session_file.is_none());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn references_list_or_jump_and_symbols_fill_the_outline() {
+        use verdigris_application::{CompletionKind, DocumentSymbol, Location};
+        let (dir, mut app, _) = split_app(
+            "refs",
+            &[
+                ("b.rs", "use a::S;\n"),
+                ("a.rs", "struct S;\nfn f(s: S) {}\n"),
+            ],
+        );
+        let loc = |name: &str, line, col| Location {
+            path: dir.join(name),
+            pos: LineCol { line, col },
+        };
+        assert_eq!(
+            shortcut_action(&Key::Named(Named::F12), Modifiers::SHIFT),
+            Some(Action::FindReferences)
+        );
+        assert_eq!(shortcut_label("Shift+F12"), "Shift+F12");
+
+        // Several: a quick pick of their lines; picking one opens it there.
+        app.references_request = Some(5);
+        let found = vec![loc("a.rs", 0, 7), loc("a.rs", 1, 8), loc("b.rs", 0, 7)];
+        let _ = app.update(Message::Lsp("rust", LanguageEvent::References(5, found)));
+        let palette = app.palette.as_ref().expect("a list of references");
+        let items = palette.items::<Action>(&dir, &[]);
+        let rows: Vec<(&str, &str)> = items
+            .iter()
+            .map(|i| (i.label.as_str(), i.detail.as_str()))
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                ("struct S;", "a.rs:1"),
+                ("fn f(s: S) {}", "a.rs:2"),
+                ("use a::S;", "b.rs:1")
+            ]
+        );
+        let _ = app.view();
+        let _ = app.update(Message::PalettePick(Target::Choice(2)));
+        let tab = app.workspace.active().unwrap();
+        assert_eq!((tab.title(), selection_of(&app)), ("b.rs".into(), 7..7));
+        // One jumps straight there; none says so. Stale answers are ignored.
+        app.references_request = Some(6);
+        let _ = app.update(Message::Lsp(
+            "rust",
+            LanguageEvent::References(6, vec![loc("a.rs", 1, 3)]),
+        ));
+        assert_eq!(
+            (app.workspace.active().unwrap().title(), selection_of(&app)),
+            ("a.rs".into(), 13..13)
+        );
+        app.references_request = Some(7);
+        let _ = app.update(Message::Lsp("rust", LanguageEvent::References(7, vec![])));
+        assert!(app.message.contains("no references"), "{}", app.message);
+        let _ = app.update(Message::Lsp(
+            "rust",
+            LanguageEvent::References(7, vec![loc("b.rs", 0, 0)]),
+        ));
+        assert_eq!(app.workspace.active().unwrap().title(), "a.rs");
+
+        // Go to Symbol: the outline fills the `@` list; filtering and picking moves there.
+        let _ = app.update(Message::Action(Action::GoToSymbol));
+        assert!(app.palette.as_ref().is_some_and(Palette::is_symbols));
+        app.symbols_request = Some(9);
+        let symbol = |name: &str, line| DocumentSymbol {
+            name: name.into(),
+            detail: None,
+            kind: CompletionKind::Function,
+            pos: LineCol { line, col: 3 },
+            depth: 0,
+        };
+        let outline = vec![symbol("S", 0), symbol("f", 1)];
+        let _ = app.update(Message::Lsp("rust", LanguageEvent::Symbols(9, outline)));
+        let _ = app.update(Message::PaletteInput("@f".into()));
+        let _ = app.update(Message::PaletteSubmit);
+        assert_eq!(selection_of(&app), 13..13, "line 2, column 4");
         let _ = std::fs::remove_dir_all(dir);
     }
 

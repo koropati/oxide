@@ -51,7 +51,7 @@ Legenda: ✅ selesai · ⏳ berikutnya · ☐ belum
   - **auto-close** bracket dan tanda kutip;
   - **Ctrl+D / Ctrl+Shift+L;**
   - menu Selection
-- ☐ Find lanjutan: regex, preserve case, cari di dalam seleksi, riwayat pencarian; Go to Symbol (Ctrl+Shift+O, LSP documentSymbol)
+- ☐ Find lanjutan: regex, preserve case, cari di dalam seleksi, riwayat pencarian
 - ☐ Split lanjutan: grid campuran (kanan dan bawah sekaligus), drag tab antar group, ukuran group bisa di-drag, kursor terpisah per group
 - ✅ Pulihkan sesi per folder seperti VS Code: file yang terbuka beserta kursornya, scroll file aktif, folder Explorer yang terbuka, layout (side bar, panel, secondary side bar, status bar, ukuran); disimpan saat jendela ditutup di `sessions.json` (30 folder terakhir)
 - ☐ Sesi lanjutan: split group dan scroll semua tab, hot exit (perubahan yang belum disimpan ikut dipulihkan), ukuran jendela
@@ -81,7 +81,8 @@ Legenda: ✅ selesai · ⏳ berikutnya · ☐ belum
 - ✅ Diagnostics: garis bawah berwarna per severity, panel Problems (klik untuk lompat), jumlah error/warning di status bar; Go to Definition (F12)
 - ✅ Completion (saat mengetik, `.`/`::`, Ctrl+Space; filter fuzzy lokal; ikon dan warna simbol VS Code) dan hover (mouse diam 400 ms, signature + dokumentasi)
 - ✅ Format Document (Shift+Alt+F / Ctrl+Shift+I), Rename Symbol (F2, lintas file sebagai tab belum disimpan, satu langkah undo per file), signature help saat mengetik argumen
-- ☐ Sinkronisasi inkremental; find references, code action, inlay hint, snippet
+- ✅ Go to Symbol in Editor (Ctrl+Shift+O, `@` di Quick Open, outline bertingkat) dan Go to References (Shift+F12, satu hasil langsung lompat, lebih dari satu sebagai quick pick berisi baris kodenya); clangd (C/C++) dan gopls (Go) terdaftar sebagai server
+- ☐ Sinkronisasi inkremental; peek view / panel References, Go to Symbol in Workspace (Ctrl+T), code action, inlay hint, snippet
 - ☐ `verdigris-dap`: launch/attach, breakpoint, step, stack/variables, debug console
 - ☐ Konfigurasi server dari `settings.json` / `launch.json` gaya VS Code
 
