@@ -11,6 +11,7 @@
 //!   (full repaint) or types one char (small repaint); prints frame times, then exits
 
 mod chat_view;
+mod claude_view;
 mod click_area;
 mod editor;
 mod explorer;
@@ -107,6 +108,8 @@ struct Config {
     shell: Option<PathBuf>,
     /// The Claude Code CLI instead of `claude` on PATH (tests): `Some(None)` = not installed.
     claude: Option<Option<PathBuf>>,
+    /// Home folder holding ~/.claude (tests); `None` is the user's.
+    claude_home: Option<PathBuf>,
     /// AI settings instead of settings.json and the environment (tests).
     ai: Option<(verdigris_ai::AiConfig, HashMap<String, String>)>,
 }
@@ -457,6 +460,11 @@ struct App {
     focus_pane: Option<Pane>,
     /// Claude Code wasn't found on PATH when last opened.
     claude_missing: bool,
+    /// The Claude Code panel, its CLI process, and that process' number (events
+    /// of an earlier process are dropped).
+    claude: claude_view::Panel,
+    claude_session: Option<verdigris_ai::claude_code::Session>,
+    claude_run: u64,
     /// The secondary side bar, opposite the primary one.
     secondary: bool,
     secondary_view: Secondary,
@@ -555,6 +563,20 @@ enum Message {
     TerminalScroll(Pane, f32),
     TerminalPaste(Pane, Option<String>),
     ShowSecondary(Secondary),
+    ClaudeInput(String),
+    ClaudeSend,
+    ClaudeStop,
+    ClaudeNew,
+    ClaudeHistory,
+    ClaudeHistoryLoaded(Vec<verdigris_ai::claude_code::SessionSummary>),
+    ClaudeMode,
+    ClaudeModel,
+    ClaudeToggleFile,
+    ClaudeToggleTerminal,
+    ClaudeToggleTool(String),
+    /// (request id, allow, always)
+    ClaudeAnswer(String, bool, bool),
+    ClaudeEvent(u64, verdigris_ai::claude_code::Event),
     ChatInput(String),
     ChatSend,
     ChatStop,
@@ -697,6 +719,9 @@ impl App {
             },
             focus_pane: None,
             claude_missing: false,
+            claude: claude_view::Panel::default(),
+            claude_session: None,
+            claude_run: 0,
             secondary: false,
             secondary_view: Secondary::Chat,
             secondary_width: SECONDARY_WIDTH,
@@ -799,7 +824,8 @@ impl App {
                 }
                 self.load_icon_theme(entry, false)
             }
-            Some(QuickPick::Layout) | None => Task::none(),
+            Some(QuickPick::Layout | QuickPick::ClaudeHistory(_) | QuickPick::ClaudeModel)
+            | None => Task::none(),
         }
     }
 
@@ -824,7 +850,8 @@ impl App {
                 self.icon_loading = None;
                 self.icon_theme = before;
             }
-            Some(QuickPick::Layout) | None => {}
+            Some(QuickPick::Layout | QuickPick::ClaudeHistory(_) | QuickPick::ClaudeModel)
+            | None => {}
         }
         was_open
     }
@@ -1231,6 +1258,111 @@ impl App {
                     && let Err(e) = term.paste(&text)
                 {
                     self.log(e.to_string());
+                }
+                Task::none()
+            }
+            Message::ClaudeInput(text) => {
+                self.claude.input = text;
+                Task::none()
+            }
+            Message::ClaudeSend => self.send_to_claude(),
+            Message::ClaudeStop => {
+                if let Some(session) = &mut self.claude_session
+                    && let Err(e) = session.interrupt()
+                {
+                    self.claude.notice = Some(format!("Couldn't stop Claude Code: {e}"));
+                }
+                Task::none()
+            }
+            Message::ClaudeNew => {
+                self.end_claude_process();
+                self.claude.clear();
+                operation::focus(claude_view::INPUT_ID)
+            }
+            Message::ClaudeHistory => {
+                let (home, root) = (self.claude_home(), self.root());
+                Task::perform(
+                    async move {
+                        home.map(|h| verdigris_ai::claude_code::list_sessions(&h, &root))
+                            .unwrap_or_default()
+                    },
+                    Message::ClaudeHistoryLoaded,
+                )
+            }
+            Message::ClaudeHistoryLoaded(sessions) => self.open_claude_history(sessions),
+            Message::ClaudeMode => {
+                self.claude.mode = self.claude.mode.next();
+                if let Some(session) = &mut self.claude_session
+                    && let Err(e) = session.set_mode(self.claude.mode)
+                {
+                    self.claude.notice = Some(e.to_string());
+                }
+                Task::none()
+            }
+            Message::ClaudeModel => {
+                let choices = CLAUDE_MODELS
+                    .iter()
+                    .map(|(label, alias)| (label.to_string(), alias.unwrap_or("").to_string()))
+                    .collect();
+                let selected = CLAUDE_MODELS
+                    .iter()
+                    .position(|(_, alias)| alias.map(str::to_string) == self.claude.model_choice)
+                    .unwrap_or(0);
+                self.close_palette();
+                self.quick_pick = Some(QuickPick::ClaudeModel);
+                self.palette = Some(Palette::pick(
+                    "Select a model for Claude Code",
+                    choices,
+                    selected,
+                ));
+                operation::focus(palette::INPUT_ID)
+            }
+            Message::ClaudeToggleFile => {
+                self.claude.without_file = !self.claude.without_file;
+                Task::none()
+            }
+            Message::ClaudeToggleTerminal => {
+                self.claude.terminal = !self.claude.terminal;
+                if self.claude.terminal {
+                    self.focus_pane = Some(Pane::Claude);
+                    self.ensure_terminal(Pane::Claude)
+                } else {
+                    if self.focus_pane == Some(Pane::Claude) {
+                        self.focus_pane = None;
+                    }
+                    operation::focus(claude_view::INPUT_ID)
+                }
+            }
+            Message::ClaudeToggleTool(id) => {
+                if !self.claude.expanded.remove(&id) {
+                    self.claude.expanded.insert(id);
+                }
+                Task::none()
+            }
+            Message::ClaudeAnswer(id, allow, always) => {
+                let Some(i) = self.claude.pending.iter().position(|p| p.request_id == id) else {
+                    return Task::none();
+                };
+                let ask = self.claude.pending.remove(i);
+                if let Some(session) = &mut self.claude_session {
+                    let sent = if allow {
+                        session.allow(&ask, always)
+                    } else {
+                        session.deny(&ask)
+                    };
+                    if let Err(e) = sent {
+                        self.claude.notice = Some(e.to_string());
+                    }
+                }
+                Task::none()
+            }
+            Message::ClaudeEvent(run, event) => {
+                if run == self.claude_run {
+                    if matches!(event, verdigris_ai::claude_code::Event::Exited(_)) {
+                        self.claude_session = None;
+                    }
+                    let root = self.root();
+                    self.claude.apply(event, &root);
                 }
                 Task::none()
             }
@@ -1657,12 +1789,19 @@ impl App {
             Action::ShowClaudeCode => {
                 self.secondary = true;
                 self.secondary_view = Secondary::Claude;
-                self.focus_pane = Some(Pane::Claude);
-                self.ensure_terminal(Pane::Claude)
+                self.claude_missing = self.claude_program().is_none();
+                if self.claude.terminal {
+                    self.focus_pane = Some(Pane::Claude);
+                    return self.ensure_terminal(Pane::Claude);
+                }
+                operation::focus(claude_view::INPUT_ID)
             }
             Action::ToggleSecondarySidebar => {
                 self.secondary = !self.secondary;
-                if self.secondary && self.secondary_view == Secondary::Claude {
+                if self.secondary
+                    && self.secondary_view == Secondary::Claude
+                    && self.claude.terminal
+                {
                     return self.ensure_terminal(Pane::Claude);
                 }
                 if !self.secondary && self.focus_pane == Some(Pane::Claude) {
@@ -2002,7 +2141,11 @@ impl App {
         }
         match self.focus_pane? {
             Pane::Panel if self.panel && self.panel_tab == PanelTab::Terminal => Some(Pane::Panel),
-            Pane::Claude if self.secondary && self.secondary_view == Secondary::Claude => {
+            Pane::Claude
+                if self.secondary
+                    && self.secondary_view == Secondary::Claude
+                    && self.claude.terminal =>
+            {
                 Some(Pane::Claude)
             }
             _ => None,
@@ -2112,6 +2255,130 @@ impl App {
             self.log(e.to_string());
         }
         Task::none()
+    }
+
+    fn claude_home(&self) -> Option<PathBuf> {
+        self.config.claude_home.clone().or_else(std::env::home_dir)
+    }
+
+    /// Stops the CLI; its late events are dropped. The session id stays, so
+    /// the next message resumes it.
+    fn end_claude_process(&mut self) {
+        self.claude_session = None;
+        self.claude_run += 1;
+        self.claude.busy = false;
+        self.claude.pending.clear();
+    }
+
+    /// The editor context sent with a prompt, as the VS Code extension sends
+    /// it (`<ide_opened_file>`, `<ide_selection>`), and the file's short name.
+    fn claude_context(&self) -> (Vec<String>, Option<String>) {
+        if self.claude.without_file {
+            return (Vec::new(), None);
+        }
+        let Some(tab) = self.workspace.active() else {
+            return (Vec::new(), None);
+        };
+        let Some(path) = tab.path() else {
+            return (Vec::new(), None);
+        };
+        let mut blocks = vec![format!(
+            "<ide_opened_file>The user opened the file {} in the IDE. This may or may not be \
+             related to the current task.</ide_opened_file>",
+            path.display()
+        )];
+        let doc = tab.doc();
+        if let Some(sel) = doc.selections().as_slice().iter().find(|s| !s.is_empty())
+            && let Ok(selected) = doc.buffer().slice(sel.start()..sel.end())
+        {
+            let (a, b) = (
+                doc.buffer().line_col(sel.start()).line + 1,
+                doc.buffer().line_col(sel.end()).line + 1,
+            );
+            blocks.push(format!(
+                "<ide_selection>The user selected the lines {a} to {b} from {}:\n{selected}\n\n\
+                 This may or may not be related to the current task.</ide_selection>",
+                path.display()
+            ));
+        }
+        (blocks, self.active_file_name())
+    }
+
+    /// Sends the typed prompt, starting the CLI (resuming the session) if needed.
+    fn send_to_claude(&mut self) -> Task<Message> {
+        let prompt = self.claude.input.trim().to_string();
+        if prompt.is_empty() || self.claude.busy {
+            return Task::none();
+        }
+        let Some(program) = self.claude_program() else {
+            self.claude_missing = true;
+            return Task::none();
+        };
+        let mut task = Task::none();
+        if self.claude_session.is_none() {
+            self.claude_run += 1;
+            let run = self.claude_run;
+            let (tx, rx) = iced::futures::channel::mpsc::unbounded();
+            let options = verdigris_ai::claude_code::Options {
+                model: self.claude.model_choice.clone(),
+                mode: self.claude.mode,
+                resume: self.claude.session_id.clone(),
+            };
+            match verdigris_ai::claude_code::Session::start(
+                &program,
+                &self.root(),
+                &options,
+                move |e| tx.unbounded_send(e).is_ok(),
+            ) {
+                Ok(session) => {
+                    self.claude_session = Some(session);
+                    task = Task::run(rx, move |e| Message::ClaudeEvent(run, e));
+                }
+                Err(e) => {
+                    self.claude.notice = Some(format!("Couldn't start Claude Code: {e}"));
+                    return Task::none();
+                }
+            }
+        }
+        let (context, file) = self.claude_context();
+        let sent = self
+            .claude_session
+            .as_mut()
+            .map(|s| s.send(&context, &prompt));
+        match sent {
+            Some(Ok(())) => {
+                self.claude.input.clear();
+                self.claude.sent(prompt, file);
+            }
+            Some(Err(e)) => {
+                self.end_claude_process();
+                self.claude.notice = Some(format!("Claude Code didn't take the message: {e}"));
+            }
+            None => {}
+        }
+        task
+    }
+
+    fn open_claude_history(
+        &mut self,
+        sessions: Vec<verdigris_ai::claude_code::SessionSummary>,
+    ) -> Task<Message> {
+        if sessions.is_empty() {
+            self.claude.notice = Some("No earlier Claude Code sessions in this folder.".into());
+            return Task::none();
+        }
+        let now = std::time::SystemTime::now();
+        let choices = sessions
+            .iter()
+            .map(|s| {
+                let ago = now.duration_since(s.modified).map_or(0, |d| d.as_secs());
+                (s.title.clone(), relative_age(ago))
+            })
+            .collect();
+        self.close_palette();
+        self.quick_pick = Some(QuickPick::ClaudeHistory(sessions));
+        self.palette = Some(Palette::pick("Resume a Claude Code session", choices, 0));
+        operation::focus(palette::INPUT_ID)
     }
 
     /// Customize Layout: toggles shown as a quick pick that stays open, like VS Code's.
@@ -2737,6 +3004,40 @@ impl App {
         match target {
             Target::Action(action) => self.perform(action),
             Target::File(path) => self.open(&path),
+            Target::Choice(i) if matches!(self.quick_pick, Some(QuickPick::ClaudeModel)) => {
+                self.quick_pick = None;
+                let Some((_, alias)) = CLAUDE_MODELS.get(i) else {
+                    return Task::none();
+                };
+                let choice = alias.map(str::to_string);
+                if choice != self.claude.model_choice {
+                    self.claude.model_choice = choice;
+                    // The next message restarts the CLI on this model, resuming the session.
+                    self.end_claude_process();
+                }
+                operation::focus(claude_view::INPUT_ID)
+            }
+            Target::Choice(i) if matches!(self.quick_pick, Some(QuickPick::ClaudeHistory(_))) => {
+                let Some(QuickPick::ClaudeHistory(sessions)) = self.quick_pick.take() else {
+                    return Task::none();
+                };
+                let Some(chosen) = sessions.get(i) else {
+                    return Task::none();
+                };
+                self.end_claude_process();
+                self.claude.clear();
+                let root = self.root();
+                if let Some(home) = self.claude_home() {
+                    for event in
+                        verdigris_ai::claude_code::load_transcript(&home, &root, &chosen.id)
+                    {
+                        self.claude.apply(event, &root);
+                    }
+                }
+                self.claude.session_id = Some(chosen.id.clone());
+                self.claude.title = Some(chosen.title.clone());
+                operation::focus(claude_view::INPUT_ID)
+            }
             Target::Choice(i) if matches!(self.quick_pick, Some(QuickPick::Layout)) => {
                 self.quick_pick = None;
                 let toggle = match i {
@@ -4095,7 +4396,31 @@ impl App {
             )
             .padding([4, 12])
             .into(),
-            Secondary::Claude => self.terminal_view(Pane::Claude),
+            Secondary::Claude => {
+                let terminal = self
+                    .claude
+                    .terminal
+                    .then(|| self.terminal_view(Pane::Claude));
+                claude_view::view(
+                    &self.claude,
+                    self.active_file_name()
+                        .filter(|_| self.workspace.active().is_some()),
+                    terminal,
+                    claude_view::Events {
+                        input: Message::ClaudeInput,
+                        send: Message::ClaudeSend,
+                        stop: Message::ClaudeStop,
+                        new_session: Message::ClaudeNew,
+                        history: Message::ClaudeHistory,
+                        mode: Message::ClaudeMode,
+                        model: Message::ClaudeModel,
+                        toggle_file: Message::ClaudeToggleFile,
+                        toggle_terminal: Message::ClaudeToggleTerminal,
+                        toggle_tool: Message::ClaudeToggleTool,
+                        answer: Message::ClaudeAnswer,
+                    },
+                )
+            }
         };
         let part = container(column![header, body])
             .width(self.secondary_width)
@@ -4393,6 +4718,27 @@ enum QuickPick {
     ColorTheme(ThemeEntry),
     IconTheme(Option<(IconThemeEntry, Arc<IconTheme>)>),
     Layout,
+    ClaudeHistory(Vec<verdigris_ai::claude_code::SessionSummary>),
+    ClaudeModel,
+}
+
+/// Claude Code's model aliases (label, `--model`); `None` keeps the account's default.
+const CLAUDE_MODELS: [(&str, Option<&str>); 5] = [
+    ("Default (your Claude Code setting)", None),
+    ("Opus", Some("opus")),
+    ("Sonnet", Some("sonnet")),
+    ("Haiku", Some("haiku")),
+    ("Fable", Some("fable")),
+];
+
+/// "just now", "5 min ago", "3 h ago", "2 days ago".
+fn relative_age(secs: u64) -> String {
+    match secs {
+        0..60 => "just now".into(),
+        60..3600 => format!("{} min ago", secs / 60),
+        3600..86_400 => format!("{} h ago", secs / 3600),
+        _ => format!("{} days ago", secs / 86_400),
+    }
 }
 
 /// VS Code's picker order: dark, light, then high contrast themes.
@@ -5487,6 +5833,11 @@ mod tests {
         app.config.claude = Some(Some(PathBuf::from("/bin/sh")));
         let _ = app.update(Message::ShowSecondary(Secondary::Claude));
         assert!(!app.claude_missing);
+        assert!(
+            app.claude_term.term.is_none(),
+            "the panel opens on the chat, not the CLI"
+        );
+        let _ = app.update(Message::ClaudeToggleTerminal);
         assert!(app.claude_term.term.is_some() && app.panel_term.term.is_none());
         assert_eq!(app.focused_pane(), Some(Pane::Claude));
         let _ = app.view();
@@ -5507,6 +5858,195 @@ mod tests {
         // Hiding the side bar takes the keys away from it.
         let _ = app.update(Message::Action(Action::ToggleSecondarySidebar));
         assert_eq!(app.focused_pane(), None);
+    }
+
+    #[test]
+    fn the_claude_panel_explains_a_missing_cli() {
+        let mut app = app();
+        app.config.claude = Some(None);
+        let _ = app.update(Message::Action(Action::ShowClaudeCode));
+        assert!(app.claude_missing);
+        let _ = app.update(Message::ClaudeInput("hi".into()));
+        let _ = app.update(Message::ClaudeSend);
+        assert!(app.claude_session.is_none() && app.claude.items.is_empty());
+        let _ = app.view();
+    }
+
+    /// `cat` stands in for the CLI: it takes our JSON lines and prints them
+    /// back (which parse to nothing), so writes succeed and nothing is billed.
+    #[cfg(unix)]
+    fn claude_app() -> App {
+        let mut app = app();
+        app.config.claude = Some(Some(PathBuf::from("/bin/cat")));
+        let _ = app.update(Message::Action(Action::ShowClaudeCode));
+        app
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_claude_panel_sends_answers_and_stops() {
+        use verdigris_ai::claude_code::{Event as E, Mode, PermissionRequest};
+        let mut app = claude_app();
+        assert!(
+            app.claude_session.is_none(),
+            "no process before the first message"
+        );
+        let _ = app.update(Message::ClaudeInput("  fix it  ".into()));
+        let _ = app.update(Message::ClaudeSend);
+        assert!(app.claude_session.is_some() && app.claude.busy);
+        assert_eq!(app.claude.input, "");
+        let run = app.claude_run;
+        // A second prompt waits for the turn to end.
+        let _ = app.update(Message::ClaudeInput("more".into()));
+        let _ = app.update(Message::ClaudeSend);
+        assert_eq!(app.claude.items.len(), 1);
+
+        let ask = PermissionRequest {
+            request_id: "r1".into(),
+            tool: "Write".into(),
+            input: serde_json::json!({ "file_path": "/x" }),
+            tool_use_id: Some("t1".into()),
+            description: "x".into(),
+            suggestions: serde_json::json!([{ "type": "setMode", "mode": "acceptEdits" }]),
+        };
+        let _ = app.update(Message::ClaudeEvent(run, E::Permission(ask)));
+        assert_eq!(app.claude.pending.len(), 1);
+        let _ = app.view();
+        let _ = app.update(Message::ClaudeAnswer("r1".into(), true, true));
+        assert!(app.claude.pending.is_empty());
+        let _ = app.update(Message::ClaudeEvent(run - 1, E::Text("stale".into())));
+        let _ = app.update(Message::ClaudeEvent(
+            run,
+            E::Done {
+                is_error: false,
+                text: "ok".into(),
+                cost_usd: 0.01,
+                duration_ms: 900,
+            },
+        ));
+        assert!(!app.claude.busy);
+        assert!(
+            !app.claude
+                .items
+                .iter()
+                .any(|i| *i == claude_view::Item::Text("stale".into()))
+        );
+
+        let _ = app.update(Message::ClaudeMode);
+        assert_eq!(app.claude.mode, Mode::AcceptEdits);
+        let _ = app.update(Message::ClaudeStop);
+        let _ = app.update(Message::ClaudeNew);
+        assert!(app.claude_session.is_none() && app.claude.items.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn picking_a_model_restarts_on_the_next_message() {
+        let mut app = claude_app();
+        app.claude.input = "hi".into();
+        let _ = app.update(Message::ClaudeSend);
+        app.claude.session_id = Some("s1".into());
+        let _ = app.update(Message::ClaudeEvent(
+            app.claude_run,
+            verdigris_ai::claude_code::Event::Done {
+                is_error: false,
+                text: String::new(),
+                cost_usd: 0.0,
+                duration_ms: 1,
+            },
+        ));
+        let _ = app.update(Message::ClaudeModel);
+        app.palette.as_mut().unwrap().selected = 2;
+        let _ = app.update(Message::PaletteSubmit);
+        assert_eq!(app.claude.model_choice.as_deref(), Some("sonnet"));
+        assert_eq!(app.claude.model_label(), "Sonnet");
+        assert!(
+            app.claude_session.is_none(),
+            "restarts with --resume on the next message"
+        );
+        assert_eq!(app.claude.session_id.as_deref(), Some("s1"));
+    }
+
+    #[test]
+    fn claude_history_resumes_a_saved_session() {
+        let home = std::env::temp_dir().join(format!("verdigris-ui-cchome-{}", std::process::id()));
+        let mut app = app();
+        app.config.claude_home = Some(home.clone());
+        let dir = verdigris_ai::claude_code::sessions_dir(&home, &app.root());
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("abc.jsonl"),
+            [
+                r#"{"type":"user","message":{"role":"user","content":"Explain main"}}"#,
+                r#"{"type":"assistant","message":{"content":[{"type":"text","text":"It starts the app."}]}}"#,
+                r#"{"type":"ai-title","aiTitle":"Explain main"}"#,
+            ]
+            .join("\n"),
+        )
+        .unwrap();
+        let sessions = verdigris_ai::claude_code::list_sessions(&home, &app.root());
+        let _ = app.update(Message::ClaudeHistoryLoaded(sessions));
+        let choices = app
+            .palette
+            .as_ref()
+            .unwrap()
+            .choices
+            .as_ref()
+            .unwrap()
+            .1
+            .clone();
+        assert_eq!(choices[0].0, "Explain main");
+        assert_eq!(choices[0].1, "just now");
+        let _ = app.update(Message::PaletteSubmit);
+        assert_eq!(app.claude.session_id.as_deref(), Some("abc"));
+        assert_eq!(app.claude.title.as_deref(), Some("Explain main"));
+        assert_eq!(app.claude.items.len(), 2);
+        let _ = app.update(Message::ClaudeHistoryLoaded(Vec::new()));
+        assert!(
+            app.claude
+                .notice
+                .as_deref()
+                .unwrap_or("")
+                .contains("No earlier")
+        );
+        assert_eq!(relative_age(7200), "2 h ago");
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn claude_gets_the_open_file_and_selection_like_vs_code() {
+        let dir = std::env::temp_dir().join(format!("verdigris-ui-ccctx-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("lib.rs");
+        std::fs::write(&file, "a\nb\nc\n").unwrap();
+        let mut app = App::boot(
+            Config {
+                path: Some(dir.clone()),
+                ..Config::default()
+            },
+            Instant::now(),
+        )
+        .0;
+        assert_eq!(
+            app.claude_context(),
+            (Vec::new(), None),
+            "no file, no context"
+        );
+        let _ = app.update(Message::OpenFile(file.clone()));
+        let (blocks, name) = app.claude_context();
+        assert_eq!(name.as_deref(), Some("lib.rs"));
+        assert_eq!(blocks.len(), 1);
+        assert!(blocks[0].starts_with("<ide_opened_file>The user opened the file "));
+        let _ = app.update(Message::Action(Action::SelectAll));
+        let (blocks, _) = app.claude_context();
+        assert!(
+            blocks[1].contains("selected the lines 1 to 4"),
+            "{}",
+            blocks[1]
+        );
+        let _ = app.update(Message::ClaudeToggleFile);
+        assert_eq!(app.claude_context(), (Vec::new(), None));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

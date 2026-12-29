@@ -21,5 +21,8 @@ verdigris-lsp.workspace = true
 verdigris-syntax.workspace = true
 verdigris-terminal.workspace = true
 
+[dev-dependencies]
+serde_json.workspace = true
+
 [lints]
 workspace = true
