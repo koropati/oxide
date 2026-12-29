@@ -1,0 +1,243 @@
+//! Reopening a folder as it was left, as VS Code does: open files with their
+//! cursor and scroll, open Explorer folders, and the layout. One
+//! `sessions.json` next to settings.json holds the most recent folders.
+
+use std::path::{Path, PathBuf};
+
+use serde_json::{Map, Value, json};
+use verdigris_application::FileSystem as _;
+use verdigris_fs::LocalFs;
+
+/// Folders remembered; the least recently closed are dropped.
+const MAX_FOLDERS: usize = 30;
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct OpenFile {
+    pub path: PathBuf,
+    /// 0-based cursor line and column.
+    pub line: usize,
+    pub col: usize,
+    /// Editor scroll offset, in pixels.
+    pub top: f32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Layout {
+    pub sidebar: bool,
+    pub sidebar_right: bool,
+    pub sidebar_width: f32,
+    pub panel: bool,
+    pub panel_height: f32,
+    pub secondary: bool,
+    pub secondary_width: f32,
+    pub status_bar: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Session {
+    pub files: Vec<OpenFile>,
+    /// Index into `files`.
+    pub active: Option<usize>,
+    /// Open Explorer folders besides the root.
+    pub expanded: Vec<PathBuf>,
+    pub layout: Layout,
+}
+
+// LIMIT: paths are stored as UTF-8 strings; non-UTF-8 paths come back mangled
+// (and fail to open, which restoring skips).
+fn path(p: &Path) -> Value {
+    Value::from(p.to_string_lossy())
+}
+
+impl Session {
+    fn to_json(&self) -> Value {
+        let l = &self.layout;
+        json!({
+            "files": self.files.iter().map(|f| json!({
+                "path": path(&f.path),
+                "line": f.line,
+                "col": f.col,
+                "top": f.top,
+            })).collect::<Vec<_>>(),
+            "active": self.active,
+            "expanded": self.expanded.iter().map(|p| path(p)).collect::<Vec<_>>(),
+            "layout": {
+                "sidebar": l.sidebar,
+                "sidebarRight": l.sidebar_right,
+                "sidebarWidth": l.sidebar_width,
+                "panel": l.panel,
+                "panelHeight": l.panel_height,
+                "secondary": l.secondary,
+                "secondaryWidth": l.secondary_width,
+                "statusBar": l.status_bar,
+            },
+        })
+    }
+
+    /// Missing or mistyped entries fall back to `layout`'s values or are skipped,
+    /// so a session written by another version still restores what it can.
+    fn from_json(v: &Value, layout: Layout) -> Self {
+        let num = |v: &Value, k: &str| v.get(k).and_then(Value::as_u64).map(|n| n as usize);
+        let files = v
+            .get("files")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|f| {
+                Some(OpenFile {
+                    path: f.get("path")?.as_str()?.into(),
+                    line: num(f, "line").unwrap_or(0),
+                    col: num(f, "col").unwrap_or(0),
+                    top: f.get("top").and_then(Value::as_f64).unwrap_or(0.0) as f32,
+                })
+            })
+            .collect();
+        let expanded = v
+            .get("expanded")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|p| Some(p.as_str()?.into()))
+            .collect();
+        let l = v.get("layout").cloned().unwrap_or_default();
+        let flag = |k: &str, d: bool| l.get(k).and_then(Value::as_bool).unwrap_or(d);
+        let size = |k: &str, d: f32| l.get(k).and_then(Value::as_f64).map_or(d, |n| n as f32);
+        Self {
+            files,
+            active: num(v, "active"),
+            expanded,
+            layout: Layout {
+                sidebar: flag("sidebar", layout.sidebar),
+                sidebar_right: flag("sidebarRight", layout.sidebar_right),
+                sidebar_width: size("sidebarWidth", layout.sidebar_width),
+                panel: flag("panel", layout.panel),
+                panel_height: size("panelHeight", layout.panel_height),
+                secondary: flag("secondary", layout.secondary),
+                secondary_width: size("secondaryWidth", layout.secondary_width),
+                status_bar: flag("statusBar", layout.status_bar),
+            },
+        }
+    }
+}
+
+fn read_all(file: &Path) -> Map<String, Value> {
+    LocalFs
+        .read(file)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+        .and_then(|v| v.get("folders")?.as_object().cloned())
+        .unwrap_or_default()
+}
+
+/// The session saved for `root`, with `layout` filling in what it lacks.
+pub fn load(file: &Path, root: &Path, layout: Layout) -> Option<Session> {
+    let all = read_all(file);
+    let saved = all.get(root.to_string_lossy().as_ref())?;
+    Some(Session::from_json(saved, layout))
+}
+
+/// Remember `session` for `root`, keeping the `MAX_FOLDERS` most recent folders.
+pub fn save(file: &Path, root: &Path, session: &Session, now: u64) -> std::io::Result<()> {
+    let mut all = read_all(file);
+    let mut entry = session.to_json();
+    if let Some(obj) = entry.as_object_mut() {
+        obj.insert("saved".into(), now.into());
+    }
+    all.insert(root.to_string_lossy().into_owned(), entry);
+    if all.len() > MAX_FOLDERS {
+        let mut by_age: Vec<(u64, String)> = all
+            .iter()
+            .map(|(k, v)| {
+                (
+                    v.get("saved").and_then(Value::as_u64).unwrap_or(0),
+                    k.clone(),
+                )
+            })
+            .collect();
+        by_age.sort();
+        for (_, key) in by_age.iter().take(all.len() - MAX_FOLDERS) {
+            all.remove(key);
+        }
+    }
+    let text = serde_json::to_string_pretty(&json!({ "version": 1, "folders": all }))
+        .map_err(std::io::Error::other)?;
+    if let Some(dir) = file.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    LocalFs.write_atomic(file, text.as_bytes())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const LAYOUT: Layout = Layout {
+        sidebar: true,
+        sidebar_right: false,
+        sidebar_width: 260.0,
+        panel: false,
+        panel_height: 240.0,
+        secondary: false,
+        secondary_width: 340.0,
+        status_bar: true,
+    };
+
+    fn sample() -> Session {
+        Session {
+            files: vec![OpenFile {
+                path: "/w/src/main.rs".into(),
+                line: 12,
+                col: 4,
+                top: 95.0,
+            }],
+            active: Some(0),
+            expanded: vec!["/w/src".into()],
+            layout: Layout {
+                panel: true,
+                sidebar_width: 300.0,
+                ..LAYOUT
+            },
+        }
+    }
+
+    #[test]
+    fn round_trips_per_folder_and_keeps_the_most_recent() {
+        let dir = std::env::temp_dir().join(format!("verdigris-session-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let file = dir.join("sessions.json");
+        assert_eq!(load(&file, Path::new("/w"), LAYOUT), None, "no file yet");
+        save(&file, Path::new("/w"), &sample(), 1).unwrap();
+        assert_eq!(load(&file, Path::new("/w"), LAYOUT), Some(sample()));
+        assert_eq!(load(&file, Path::new("/other"), LAYOUT), None);
+        for i in 0..MAX_FOLDERS as u64 {
+            save(&file, Path::new(&format!("/f{i}")), &sample(), 2 + i).unwrap();
+        }
+        assert_eq!(read_all(&file).len(), MAX_FOLDERS);
+        assert_eq!(
+            load(&file, Path::new("/w"), LAYOUT),
+            None,
+            "the oldest went"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn partial_or_odd_entries_restore_what_they_can() {
+        let v = json!({
+            "files": [{"path": "/a.rs", "line": 3}, {"line": 1}, 7],
+            "active": "x",
+            "layout": {"panel": true, "sidebarWidth": "wide"},
+        });
+        let s = Session::from_json(&v, LAYOUT);
+        assert_eq!(s.files.len(), 1);
+        assert_eq!((s.files[0].line, s.files[0].col), (3, 0));
+        assert_eq!(s.active, None);
+        assert_eq!(
+            s.layout,
+            Layout {
+                panel: true,
+                ..LAYOUT
+            }
+        );
+    }
+}

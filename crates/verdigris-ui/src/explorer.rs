@@ -14,7 +14,6 @@ const INDENT: f32 = 8.0;
 
 /// Expanded folders keep their listing; collapsing forgets it, so reopening
 /// a folder shows changes made on disk meanwhile.
-// LIMIT: no file watcher; an expanded folder only refreshes when re-expanded.
 // Lists on the UI thread, fine for normal folders (one level at a time).
 /// The active file icon theme, and whether the color theme is light.
 #[derive(Clone, Copy)]
@@ -94,6 +93,41 @@ impl Explorer {
             }
             Err(e) => self.error = Some(e.to_string()),
         }
+    }
+
+    /// Is `path` a row of an open folder?
+    #[cfg(test)]
+    pub fn lists(&self, path: &Path) -> bool {
+        self.expanded.values().flatten().any(|e| e.path == path)
+    }
+
+    /// Folders shown open, the root included: what the file watcher watches.
+    pub fn expanded_dirs(&self) -> impl Iterator<Item = &Path> {
+        self.expanded.keys().map(PathBuf::as_path)
+    }
+
+    /// Paths changed on disk: list their open parent folders again, and close
+    /// open folders that are gone.
+    pub fn refresh(&mut self, changed: &[PathBuf]) {
+        let dirs: std::collections::HashSet<&Path> = changed
+            .iter()
+            .filter_map(|p| p.parent())
+            .filter(|d| self.expanded.contains_key(*d))
+            .collect();
+        let dirs: Vec<PathBuf> = dirs.into_iter().map(Path::to_path_buf).collect();
+        for dir in dirs {
+            match list_dir(&LocalFs, &dir) {
+                Ok(entries) => {
+                    self.expanded.insert(dir, entries);
+                }
+                Err(e) if dir == self.root => self.error = Some(e.to_string()),
+                Err(_) => {
+                    self.expanded.remove(&dir);
+                }
+            }
+        }
+        let root = self.root.clone();
+        self.expanded.retain(|dir, _| *dir == root || dir.is_dir());
     }
 
     fn rows(&self) -> Vec<Row<'_>> {

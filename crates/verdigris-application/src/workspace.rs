@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
-use verdigris_domain::Document;
+use verdigris_domain::{Document, Edit, Transaction};
 
 use crate::files::{FileError, FileSystem, open, save};
 
@@ -58,6 +58,41 @@ pub enum Close {
     Closed,
     /// Not closed: it has unsaved changes. Ask, then close again with `discard`.
     Unsaved,
+}
+
+/// What [`Workspace::reload`] did with a file that changed on disk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Reload {
+    /// Not open in a text tab, or the disk already has the tab's text.
+    Unchanged,
+    /// The tab now has the file's text, as one undo step.
+    Reloaded,
+    /// The tab has unsaved changes, so it was left alone.
+    Conflict,
+    /// The file is gone or can't be read as text any more.
+    Missing,
+}
+
+/// The one edit that turns `old` into `new`: everything between their common
+/// start and end, so cursors outside the change stay put.
+fn minimal_edit(old: &str, new: &str) -> Edit {
+    let same = |a: &(char, char)| a.0 == a.1;
+    let prefix: usize = old
+        .chars()
+        .zip(new.chars())
+        .take_while(same)
+        .map(|(c, _)| c.len_utf8())
+        .sum();
+    let suffix: usize = old[prefix..]
+        .chars()
+        .rev()
+        .zip(new[prefix..].chars().rev())
+        .take_while(same)
+        .map(|(c, _)| c.len_utf8())
+        .sum();
+    let start = old[..prefix].chars().count();
+    let removed = old[prefix..old.len() - suffix].chars().count();
+    Edit::replace(start..start + removed, &new[prefix..new.len() - suffix])
 }
 
 #[derive(Debug, Default)]
@@ -203,6 +238,36 @@ impl Workspace {
         Ok(())
     }
 
+    /// `path` changed on disk: bring its tab up to date, unless the tab has
+    /// unsaved changes (VS Code asks on save then; here the tab keeps its text).
+    // LIMIT: keeps the tab's line ending and BOM setting from when it was opened.
+    pub fn reload(&mut self, fs: &impl FileSystem, path: &Path) -> Reload {
+        let Some(tab) = self
+            .tabs
+            .iter_mut()
+            .find(|t| t.path.as_deref() == Some(path) && !t.viewer)
+        else {
+            return Reload::Unchanged;
+        };
+        let Ok(disk) = open(fs, path) else {
+            return Reload::Missing;
+        };
+        let (old, new) = (tab.doc.buffer().to_string(), disk.buffer().to_string());
+        if old == new {
+            return Reload::Unchanged;
+        }
+        if tab.is_dirty() {
+            return Reload::Conflict;
+        }
+        let applied =
+            Transaction::new(vec![minimal_edit(&old, &new)]).and_then(|tx| tab.doc.apply(tx));
+        if applied.is_err() {
+            return Reload::Unchanged;
+        }
+        tab.saved_version = tab.doc.version();
+        Reload::Reloaded
+    }
+
     /// Save the active tab. `Ok(None)` when there is nothing to save to
     /// (no tab, or an untitled one).
     // LIMIT: no "Save As" yet, so untitled tabs cannot be saved; needs a file dialog.
@@ -261,6 +326,59 @@ mod tests {
 
     fn titles(w: &Workspace) -> Vec<String> {
         w.tabs().iter().map(Tab::title).collect()
+    }
+
+    #[test]
+    fn reload_follows_the_disk_unless_the_tab_has_unsaved_changes() {
+        let fs = fs_with(&[("a.rs", "fn a() {}\nfn b() {}\n"), ("b.rs", "b")]);
+        let mut w = Workspace::default();
+        w.open(&fs, Path::new("a.rs")).unwrap();
+        let doc = |w: &Workspace| w.tabs()[0].doc().buffer().to_string();
+        execute(w.active_mut().unwrap().doc_mut(), Command::SetCursor(15)).unwrap();
+        assert_eq!(
+            w.reload(&fs, Path::new("a.rs")),
+            Reload::Unchanged,
+            "same text"
+        );
+
+        fs.write_atomic(Path::new("a.rs"), b"fn a() { 1 }\nfn b() {}\n")
+            .unwrap();
+        assert_eq!(w.reload(&fs, Path::new("a.rs")), Reload::Reloaded);
+        assert_eq!(doc(&w), "fn a() { 1 }\nfn b() {}\n");
+        let tab = &w.tabs()[0];
+        assert!(!tab.is_dirty());
+        assert_eq!(
+            tab.doc().selections().as_slice()[0].head,
+            18, // 15 + the 3 chars of " 1 " inserted before it
+            "the cursor after the change moved with its text"
+        );
+        execute(w.active_mut().unwrap().doc_mut(), Command::Undo).unwrap();
+        assert_eq!(
+            doc(&w),
+            "fn a() {}\nfn b() {}\n",
+            "a reload is one undo step"
+        );
+
+        // Unsaved changes win; a vanished file leaves the tab as it is.
+        fs.write_atomic(Path::new("a.rs"), b"other").unwrap();
+        assert_eq!(w.reload(&fs, Path::new("a.rs")), Reload::Conflict);
+        fs.0.borrow_mut().remove(Path::new("a.rs"));
+        assert_eq!(w.reload(&fs, Path::new("a.rs")), Reload::Missing);
+        assert_eq!(
+            w.reload(&fs, Path::new("b.rs")),
+            Reload::Unchanged,
+            "not open"
+        );
+    }
+
+    #[test]
+    fn minimal_edit_keeps_common_ends() {
+        let e = minimal_edit("añb xyz", "añb Xyz");
+        assert_eq!((e.range, e.text.as_str()), (4..5, "X"));
+        let e = minimal_edit("aaa", "aaaa");
+        assert_eq!((e.range, e.text.as_str()), (3..3, "a"));
+        let e = minimal_edit("abc", "");
+        assert_eq!((e.range, e.text.as_str()), (0..3, ""));
     }
 
     #[test]

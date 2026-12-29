@@ -19,6 +19,7 @@ mod ext_view;
 mod palette;
 mod preview;
 mod sash;
+mod session;
 mod term_view;
 mod theme;
 
@@ -42,7 +43,7 @@ use verdigris_application::FileSystem as _;
 use verdigris_application::VersionControl as _;
 use verdigris_application::{ChatMessage, Role};
 use verdigris_application::{
-    Close, Command, FindOptions, Highlighted, LineChange, LineCol, LineEnding, MAX_FILES,
+    Close, Command, FindOptions, Highlighted, LineChange, LineCol, LineEnding, MAX_FILES, Reload,
     SearchHit, Workspace, copy_text, cut, execute, find_in_document, highlight_window, quick_diff,
     replace_in_document, replace_in_file, search, workspace_files,
 };
@@ -55,7 +56,7 @@ use verdigris_application::{
 use verdigris_extensions::{
     IconTheme, IconThemeEntry, Settings as UserSettings, ThemeEntry, ThemeKind, ThemeSource,
 };
-use verdigris_fs::LocalFs;
+use verdigris_fs::{DirWatcher, LocalFs};
 use verdigris_git::GitCli;
 use verdigris_lsp::LspClient;
 use verdigris_syntax::TreeSitter;
@@ -117,6 +118,8 @@ struct Config {
     bench_type: bool,
     /// The user's settings.json; `None` (tests) reads and writes no settings.
     settings: Option<PathBuf>,
+    /// sessions.json beside it; `None` (tests) restores and saves no session.
+    sessions: Option<PathBuf>,
     /// Shell for the terminal; `None` is the user's login shell.
     shell: Option<PathBuf>,
     /// The Claude Code CLI instead of `claude` on PATH (tests): `Some(None)` = not installed.
@@ -129,8 +132,13 @@ struct Config {
 
 impl Config {
     fn parse() -> Result<Self, String> {
+        let settings = verdigris_extensions::settings_path();
         let mut config = Self {
-            settings: verdigris_extensions::settings_path(),
+            sessions: settings
+                .as_deref()
+                .and_then(Path::parent)
+                .map(|d| d.join("sessions.json")),
+            settings,
             ..Self::default()
         };
         let mut args = std::env::args_os().skip(1);
@@ -685,6 +693,13 @@ struct App {
     /// Maximized from our title bar (its button shows Restore; edges don't resize).
     maximized: bool,
     find: Option<FindWidget>,
+    /// Watches the open folders, open files' folders and `.git` (ADR-0012).
+    watcher: Option<DirWatcher>,
+    /// The folders last asked of `watcher` (some may have failed to watch).
+    watch_wanted: std::collections::HashSet<PathBuf>,
+    /// Where this folder's session is saved on close: set when a folder (not a
+    /// single file) was opened and sessions are on.
+    session_file: Option<PathBuf>,
     /// Scroll offset and height of the visible text, for virtualization.
     // LIMIT: one scroll position shared by all tabs (reset on switch); keep one per tab.
     top: f32,
@@ -807,6 +822,8 @@ enum Message {
     CloseTab(usize, u64),
     /// The split button: right, or down with Alt held.
     SplitButton,
+    /// Paths the file watcher saw change, one debounced batch.
+    FilesChanged(Vec<PathBuf>),
     FindInput(String),
     FindReplaceInput(String),
     FindToggle(FindToggle),
@@ -822,6 +839,8 @@ enum Message {
     WindowMinimize,
     WindowToggleMaximize,
     WindowClose,
+    /// The window manager asks to close (Alt+F4, its close button).
+    CloseRequested(window::Id),
     WindowResize(window::Direction),
     /// The window changed size: maximized (by us or the window manager) or not.
     WindowResized(window::Id),
@@ -949,6 +968,9 @@ impl App {
             modifiers: Modifiers::empty(),
             maximized: false,
             find: None,
+            watcher: None,
+            watch_wanted: Default::default(),
+            session_file: None,
             logo: image::Handle::from_rgba(64, 64, ICON_RGBA),
             top: 0.0,
             height: 1200.0,
@@ -962,6 +984,13 @@ impl App {
             shot_requested: false,
             bench: Vec::new(),
         };
+        let mut restore = Task::none();
+        if file.is_none()
+            && let Some(sessions) = app.config.sessions.clone()
+        {
+            restore = app.restore_session(&sessions);
+            app.session_file = Some(sessions);
+        }
         if let Some(file) = file {
             // LIMIT: opens on the UI thread before the first frame; move to a Task with a loading state.
             // Same path as Explorer clicks, so images and binaries open view-only here too.
@@ -978,6 +1007,12 @@ impl App {
             }
         }
         let git = app.refresh_git();
+        let (tx, rx) = iced::futures::channel::mpsc::unbounded();
+        match DirWatcher::new(move |batch| tx.unbounded_send(batch).is_ok()) {
+            Ok(watcher) => app.watcher = Some(watcher),
+            Err(e) => app.log(format!("file watcher: {e}")),
+        }
+        let watch = Task::run(rx, Message::FilesChanged);
         // The icon theme's JSON can be large (Material: 450 KB, ~15 ms): loaded after
         // the first frame, its icons appear a moment later.
         let icons = match app.config.settings.as_deref().map(UserSettings::load) {
@@ -987,7 +1022,7 @@ impl App {
             },
             None => Task::none(),
         };
-        (app, Task::batch([git, icons]))
+        (app, Task::batch([git, icons, watch, restore]))
     }
 
     /// Loads and applies a theme (colors are read on the next redraw).
@@ -1192,6 +1227,7 @@ impl App {
         let task = self.update_inner(message);
         self.sync_groups();
         self.sync_find();
+        self.sync_watch();
         let timeline = self.sync_timeline();
         self.sync_markdown();
         let original = self.sync_original();
@@ -1865,10 +1901,18 @@ impl App {
                 self.maximized = maximized;
                 Task::none()
             }
-            Message::WindowClose => window::latest().and_then(window::close),
+            Message::WindowClose => {
+                self.save_session();
+                window::latest().and_then(window::close)
+            }
+            Message::CloseRequested(id) => {
+                self.save_session();
+                window::close(id)
+            }
             Message::WindowResize(direction) => {
                 window::latest().and_then(move |id| window::drag_resize(id, direction))
             }
+            Message::FilesChanged(paths) => self.on_files_changed(&paths),
             Message::FindInput(query) => {
                 if let Some(find) = &mut self.find {
                     find.query = query;
@@ -3963,6 +4007,183 @@ impl App {
         self.scroll_to_cursor()
     }
 
+    fn layout(&self) -> session::Layout {
+        session::Layout {
+            sidebar: self.sidebar,
+            sidebar_right: self.sidebar_right,
+            sidebar_width: self.sidebar_width,
+            panel: self.panel,
+            panel_height: self.panel_height,
+            secondary: self.secondary,
+            secondary_width: self.secondary_width,
+            status_bar: self.status_bar,
+        }
+    }
+
+    /// Reopen the files, cursors, Explorer folders and layout this folder was
+    /// left with. Files that are gone are skipped.
+    // LIMIT: files reopen on the UI thread before the first frame, all into one
+    // editor group; only the active file's scroll comes back.
+    fn restore_session(&mut self, sessions: &Path) -> Task<Message> {
+        let Some(saved) = session::load(sessions, &self.root(), self.layout()) else {
+            return Task::none();
+        };
+        let l = saved.layout;
+        (self.sidebar, self.sidebar_right, self.sidebar_width) =
+            (l.sidebar, l.sidebar_right, l.sidebar_width);
+        (self.panel, self.panel_height) = (l.panel, l.panel_height);
+        (self.secondary, self.secondary_width) = (l.secondary, l.secondary_width);
+        self.status_bar = l.status_bar;
+        let mut expanded = saved.expanded;
+        expanded.sort_by_key(|p| p.components().count()); // parents first
+        for dir in expanded.iter().filter(|d| d.is_dir()) {
+            self.explorer.toggle(dir);
+        }
+        let mut active = None;
+        for (i, f) in saved.files.iter().enumerate() {
+            if !f.path.is_file() {
+                continue;
+            }
+            let _ = self.open(&f.path);
+            if let Some(tab) = self.workspace.active_mut() {
+                let pos = tab.doc().buffer().char_at(LineCol {
+                    line: f.line,
+                    col: f.col,
+                });
+                let _ = execute(tab.doc_mut(), Command::SetCursor(pos));
+                if saved.active == Some(i) {
+                    active = Some((tab.id(), f.top));
+                }
+            }
+        }
+        let Some((id, top)) = active else {
+            return Task::none();
+        };
+        if let Some(index) = self.workspace.index_of(id) {
+            self.workspace.activate(index);
+        }
+        self.top = top;
+        redraw_after(operation::scroll_to(
+            editor::scroll_id(0),
+            AbsoluteOffset {
+                x: None,
+                y: Some(top),
+            },
+        ))
+    }
+
+    /// Remember this folder's files, cursors and layout for next time.
+    fn save_session(&mut self) {
+        let Some(file) = self.session_file.clone() else {
+            return;
+        };
+        let active = self.workspace.active().map(|t| t.id());
+        let mut files = Vec::new();
+        let mut active_index = None;
+        for tab in self.workspace.tabs() {
+            let Some(path) = tab.path() else { continue };
+            let doc = tab.doc();
+            let head = doc.selections().as_slice().last().map_or(0, |s| s.head);
+            let at = doc.buffer().line_col(head);
+            if Some(tab.id()) == active {
+                active_index = Some(files.len());
+            }
+            files.push(session::OpenFile {
+                path: path.to_path_buf(),
+                line: at.line,
+                col: at.col,
+                top: if Some(tab.id()) == active {
+                    self.top
+                } else {
+                    0.0
+                },
+            });
+        }
+        let root = self.root();
+        let mut expanded: Vec<PathBuf> = self
+            .explorer
+            .expanded_dirs()
+            .filter(|d| *d != root)
+            .map(Path::to_path_buf)
+            .collect();
+        expanded.sort();
+        let saved = session::Session {
+            files,
+            active: active_index,
+            expanded,
+            layout: self.layout(),
+        };
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        if let Err(e) = session::save(&file, &root, &saved, now) {
+            self.log(format!("couldn't save the session: {e}"));
+        }
+    }
+
+    /// Watch what is on screen: open Explorer folders, the folders of open
+    /// files, and `.git` (HEAD, index) for branch and staging changes.
+    // LIMIT: `.git` of the workspace root only, not of a repository above it.
+    fn sync_watch(&mut self) {
+        let Some(watcher) = &mut self.watcher else {
+            return;
+        };
+        let mut dirs: std::collections::HashSet<PathBuf> = self
+            .explorer
+            .expanded_dirs()
+            .map(Path::to_path_buf)
+            .collect();
+        let open = self
+            .workspace
+            .tabs()
+            .iter()
+            .filter_map(|t| t.path()?.parent());
+        dirs.extend(open.map(Path::to_path_buf));
+        if self.repo.is_some() {
+            dirs.insert(self.explorer.root().join(".git"));
+        }
+        if dirs != self.watch_wanted {
+            watcher.watch_dirs(dirs.clone());
+            self.watch_wanted = dirs;
+        }
+    }
+
+    /// Files changed on disk: open tabs follow them (unless they have unsaved
+    /// changes), and the Explorer, Quick Open's file list and git status refresh.
+    fn on_files_changed(&mut self, paths: &[PathBuf]) -> Task<Message> {
+        let git_dir = self.explorer.root().join(".git");
+        // Lock files come and go with every git command, ours included.
+        let paths: Vec<PathBuf> = paths
+            .iter()
+            .filter(|p| !(p.starts_with(&git_dir) && p.extension().is_some_and(|e| e == "lock")))
+            .cloned()
+            .collect();
+        if paths.is_empty() {
+            return Task::none();
+        }
+        let files: Vec<&PathBuf> = paths.iter().filter(|p| !p.starts_with(&git_dir)).collect();
+        for path in &files {
+            let name = path
+                .file_name()
+                .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+            match self.workspace.reload(&LocalFs, path) {
+                Reload::Unchanged | Reload::Reloaded => {}
+                Reload::Conflict => self.log(format!(
+                    "{name} changed on disk; your unsaved changes are kept"
+                )),
+                Reload::Missing => self.log(format!("{name} was deleted or can't be read")),
+            }
+        }
+        self.explorer.refresh(&paths);
+        // A file appeared or went away: Quick Open lists the workspace again.
+        if let Some(known) = &self.files
+            && files.iter().any(|p| p.is_file() != known.contains(p))
+        {
+            self.files = None;
+        }
+        self.refresh_git()
+    }
+
     /// Ctrl+F / Ctrl+H: open the find widget, seeded with a one-line selection.
     fn open_find(&mut self, replace: bool) -> Task<Message> {
         let seed = self.workspace.active().and_then(|tab| {
@@ -5645,7 +5866,11 @@ impl App {
         let wants_frames = (self.config.measure && !self.first_frame_seen)
             || (self.config.screenshot.is_some() && !self.shot_requested)
             || (self.config.bench_frames > 0);
-        let mut subs = vec![keys, escape];
+        let mut subs = vec![
+            keys,
+            escape,
+            window::close_requests().map(Message::CloseRequested),
+        ];
         if CUSTOM_TITLE_BAR {
             subs.push(window::resize_events().map(|(id, _)| Message::WindowResized(id)));
         }
@@ -6542,6 +6767,8 @@ fn main() -> iced::Result {
             fullsize_content_view: true,
         },
         decorations: !CUSTOM_TITLE_BAR,
+        // Closing goes through `Message::CloseRequested`, which saves the session first.
+        exit_on_close_request: false,
         ..Default::default()
     };
     iced::application(
@@ -7296,6 +7523,115 @@ mod tests {
     fn selection_of(app: &App) -> std::ops::Range<usize> {
         let doc = app.workspace.active().unwrap().doc();
         doc.selections().as_slice().last().unwrap().range()
+    }
+
+    #[test]
+    fn files_changed_on_disk_reload_refresh_and_get_watched() {
+        let (dir, mut app, _) = split_app("watch", &[("a.rs", "one")]);
+        let path = dir.join("a.rs");
+        assert!(app.watcher.is_some());
+        assert!(
+            app.watch_wanted.contains(&dir),
+            "the root and a.rs's folder"
+        );
+
+        // A clean tab follows the disk.
+        std::fs::write(&path, "two").unwrap();
+        let _ = app.update(Message::FilesChanged(vec![path.clone()]));
+        assert_eq!(text_of(&app), "two");
+        assert!(!app.workspace.active().unwrap().is_dirty());
+
+        // Unsaved changes are kept, and the user is told.
+        let _ = app.update(Message::Paste(Some("!".into())));
+        std::fs::write(&path, "three").unwrap();
+        let _ = app.update(Message::FilesChanged(vec![path.clone()]));
+        assert_eq!(text_of(&app), "two!");
+        assert!(app.message.contains("changed on disk"), "{}", app.message);
+
+        // New files show in the Explorer and reset Quick Open's list.
+        app.files = Some(vec![path.clone()]);
+        let new = dir.join("b.rs");
+        std::fs::write(&new, "").unwrap();
+        let _ = app.update(Message::FilesChanged(vec![new.clone()]));
+        assert!(app.explorer.lists(&new));
+        assert!(app.files.is_none());
+        // A folder opened in the Explorer gets watched.
+        std::fs::create_dir(dir.join("sub")).unwrap();
+        let _ = app.update(Message::FilesChanged(vec![dir.join("sub")]));
+        app.explorer.toggle(&dir.join("sub"));
+        let _ = app.update(Message::Redraw);
+        assert!(app.watch_wanted.contains(&dir.join("sub")));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn the_watcher_reports_a_saved_file_end_to_end() {
+        let dir = std::env::temp_dir().join(format!("verdigris-ui-e2e-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut watcher = DirWatcher::new(move |batch| tx.send(batch).is_ok()).unwrap();
+        watcher.watch_dirs([dir.clone()].into());
+        let path = dir.join("x.rs");
+        // Saved the way editors save: a temporary file renamed over the target.
+        LocalFs.write_atomic(&path, b"saved").unwrap();
+        let batch = rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+        assert!(batch.contains(&path), "{batch:?}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_folder_reopens_with_its_files_cursors_and_layout() {
+        let dir = std::env::temp_dir().join(format!("verdigris-ui-session-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        std::fs::write(dir.join("a.rs"), "a").unwrap();
+        std::fs::write(dir.join("sub/b.rs"), "one\ntwo\nthree").unwrap();
+        let sessions = dir.join("state/sessions.json");
+        let boot = |path: PathBuf| {
+            App::boot(
+                Config {
+                    path: Some(path),
+                    sessions: Some(sessions.clone()),
+                    ..Config::default()
+                },
+                Instant::now(),
+            )
+            .0
+        };
+        let mut app = boot(dir.clone());
+        assert!(app.workspace.tabs().is_empty(), "nothing saved yet");
+        let _ = app.update(Message::OpenFile(dir.join("a.rs")));
+        app.explorer.toggle(&dir.join("sub"));
+        let _ = app.update(Message::OpenFile(dir.join("sub/b.rs")));
+        let _ = app.update(Message::PalettePick(Target::Line(3, 2)));
+        let _ = app.update(Message::Action(Action::TogglePanel));
+        let _ = app.update(Message::WindowClose);
+        assert!(sessions.is_file());
+
+        let app = boot(dir.clone());
+        let titles: Vec<String> = app.workspace.tabs().iter().map(|t| t.title()).collect();
+        assert_eq!(titles, ["a.rs", "b.rs"]);
+        let tab = app.workspace.active().unwrap();
+        assert_eq!(tab.title(), "b.rs", "the active file comes back active");
+        assert_eq!(
+            tab.doc().selections().as_slice()[0].head,
+            9,
+            "line 3, column 2"
+        );
+        assert!(app.panel);
+        assert!(
+            app.explorer.lists(&dir.join("sub/b.rs")),
+            "sub is open again"
+        );
+
+        // A deleted file is skipped; opening a single file neither restores nor saves.
+        std::fs::remove_file(dir.join("a.rs")).unwrap();
+        assert_eq!(boot(dir.clone()).workspace.tabs().len(), 1);
+        let single = boot(dir.join("sub/b.rs"));
+        assert_eq!(single.workspace.tabs().len(), 1);
+        assert!(single.session_file.is_none());
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
