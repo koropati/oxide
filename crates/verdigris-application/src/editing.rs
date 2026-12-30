@@ -228,6 +228,39 @@ pub(crate) fn tab(doc: &mut Document, unit: &str) -> Result<()> {
     doc.apply_grouped(Transaction::new(edits)?, UndoGroup::Typing)
 }
 
+/// After typing a closing bracket that is the first thing on its line: the
+/// line takes its opener's indentation, as VS Code's decrease-indent rule.
+pub(crate) fn outdent_closer(doc: &mut Document, typed: &str) -> Result<()> {
+    if !matches!(typed, "}" | "]" | ")") {
+        return Ok(());
+    }
+    let b = doc.buffer();
+    let mut edits = Vec::new();
+    for s in doc.selections().iter() {
+        let Some(at) = s.head.checked_sub(1) else {
+            continue;
+        };
+        let start = line_start(b, b.line_col(at).line);
+        let before = b.slice(start..at)?;
+        if before.is_empty() || !before.chars().all(|c| c == ' ' || c == '\t') {
+            continue;
+        }
+        let Some((open, close)) = b.matching_bracket(s.head).filter(|&(_, c)| c == at) else {
+            continue;
+        };
+        debug_assert_eq!(close, at);
+        let opener_line = b.line_text(b.line_col(open).line);
+        let indent: String = opener_line.chars().take(indent_of(&opener_line)).collect();
+        if indent != before {
+            edits.push(Edit::replace(start..at, indent));
+        }
+    }
+    if edits.is_empty() {
+        return Ok(());
+    }
+    doc.apply_grouped(Transaction::new(edits)?, UndoGroup::Typing)
+}
+
 /// Enter in the editor, as VS Code's indentation rules: the new line keeps
 /// the current one's indentation, one `unit` deeper after an opening bracket
 /// or a trailing `:`; between a bracket pair (`{|}`) the closer moves to its
@@ -880,6 +913,39 @@ mod tests {
 
     fn heads(d: &Document) -> Vec<usize> {
         d.selections().iter().map(|s| s.head).collect()
+    }
+
+    #[test]
+    fn a_typed_closer_takes_its_openers_indentation() {
+        let typed = |text: &str, at: usize, c: &str| {
+            let mut d = doc(text, &[(at, at)]);
+            execute(&mut d, Command::TypePlain(c.into())).unwrap();
+            super::tests::text(&d)
+        };
+        assert_eq!(
+            typed("fn a() {\n    x;\n    ", 20, "}"),
+            "fn a() {\n    x;\n}"
+        );
+        assert_eq!(
+            typed("  f(\n      ", 11, ")"),
+            "  f(\n  )",
+            "deeper opener lines too"
+        );
+        assert_eq!(
+            typed("{\n  x }", 7, "}"),
+            "{\n  x }}",
+            "not first on its line: left alone"
+        );
+        assert_eq!(
+            typed("x\n    ", 6, "}"),
+            "x\n    }",
+            "no opener: left alone"
+        );
+        // One undo takes back the closer and the outdent together.
+        let mut d = doc("{\n    ", &[(6, 6)]);
+        execute(&mut d, Command::TypePlain("}".into())).unwrap();
+        d.undo().unwrap();
+        assert_eq!(text(&d), "{\n    ");
     }
 
     #[test]

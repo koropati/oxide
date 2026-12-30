@@ -42,6 +42,7 @@ Brand assets and guidelines: [docs/brand](docs/brand/README.md).
   - line commands: move, copy, delete, comment, indent/outdent (Ctrl+] / Ctrl+[), insert line
     below/above (Ctrl+Enter / Ctrl+Shift+Enter), sort, join, upper/lower/title case;
   - Enter keeps the indentation, indents after `{`, `(`, `[` and `:`, and opens `{}` onto its own lines;
+    a closing bracket typed first on a line goes back to its opener's indentation;
   - brackets: auto-closing, pair colorization, matching, Go to Bracket (Ctrl+Shift+\\);
   - highlighted occurrences of the word or selection under the cursor;
   - Find/Replace with regular expressions (Alt+C / Alt+W / Alt+R, `$1` in replacements), Go to
