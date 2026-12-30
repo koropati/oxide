@@ -415,6 +415,9 @@ enum Action {
     AddCursorAbove,
     AddCursorBelow,
     CursorsAtLineEnds,
+    IndentLines,
+    OutdentLines,
+    TriggerParameterHints,
     InsertLineBelow,
     InsertLineAbove,
     UpperCase,
@@ -500,7 +503,8 @@ fn adds_cursor(m: Modifiers) -> bool {
     }
 }
 
-const PALETTE_ONLY: [(&str, Action); 41] = [
+const PALETTE_ONLY: [(&str, Action); 42] = [
+    ("Trigger Parameter Hints", Action::TriggerParameterHints),
     (
         "Preferences: Open Keyboard Shortcuts (JSON)",
         Action::OpenKeybindingsJson,
@@ -621,6 +625,8 @@ fn menu_items(menu: Menu) -> &'static [(&'static str, &'static str, Action)] {
             ("Replace", "H", Action::Replace),
             ("Toggle Line Comment", "/", Action::ToggleComment),
             ("Delete Line", "Shift+K", Action::DeleteLine),
+            ("Indent Line", "]", Action::IndentLines),
+            ("Outdent Line", "[", Action::OutdentLines),
             ("Format Document", "Shift+Alt+F", Action::FormatDocument),
         ],
         Menu::Selection => &[
@@ -859,6 +865,8 @@ fn shortcut_action(key: &Key, m: Modifiers) -> Option<Action> {
                 // Shift may turn [ and ] into { and }.
                 ("[" | "{", true) => Some(Action::Fold),
                 ("]" | "}", true) => Some(Action::Unfold),
+                ("]", false) => Some(Action::IndentLines),
+                ("[", false) => Some(Action::OutdentLines),
                 // Shift may turn "=" into "+": both zoom in, as in VS Code.
                 ("=" | "+", _) => Some(Action::ZoomIn),
                 ("-", false) => Some(Action::ZoomOut),
@@ -3477,6 +3485,12 @@ impl App {
             Action::AddCursorAbove => self.select(Command::AddCursorVertical { down: false }),
             Action::AddCursorBelow => self.select(Command::AddCursorVertical { down: true }),
             Action::CursorsAtLineEnds => self.select(Command::CursorsAtLineEnds),
+            Action::IndentLines => self.run(Command::IndentLines(self.prefs.indent_unit())),
+            Action::OutdentLines => self.run(Command::Outdent(self.prefs.tab_size)),
+            Action::TriggerParameterHints => {
+                self.signature_wanted = true;
+                Task::none()
+            }
             Action::InsertLineBelow => self.run(Command::InsertLine { below: true }),
             Action::InsertLineAbove => self.run(Command::InsertLine { below: false }),
             Action::UpperCase => self.run(Command::TransformCase(Case::Upper)),
@@ -4738,7 +4752,12 @@ impl App {
     /// Keys the completion list takes while it shows: arrows, Enter/Tab, Ctrl+Space.
     fn completion_key(&mut self, key: &Key, m: Modifiers) -> Option<Task<Message>> {
         if matches!(key, Key::Named(Named::Space)) && m.control() {
-            self.completion_wanted = true;
+            // Ctrl+Shift+Space: parameter hints; Ctrl+Space: suggestions.
+            if m.shift() {
+                self.signature_wanted = true;
+            } else {
+                self.completion_wanted = true;
+            }
             return Some(Task::none());
         }
         let c = self.completion.as_mut().filter(|c| !c.shown.is_empty())?;
@@ -10807,6 +10826,23 @@ mod tests {
         LocalFs.write_atomic(&path, b"saved").unwrap();
         let batch = rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
         assert!(batch.contains(&path), "{batch:?}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn indent_outdent_lines_and_parameter_hints() {
+        let (dir, mut app, _) = split_app("indent", &[("a.rs", "x\n")]);
+        let ch = |c: &str| Key::Character(c.into());
+        press(&mut app, ch("]"), Modifiers::COMMAND, None);
+        assert_eq!(text_of(&app), "    x\n");
+        press(&mut app, ch("["), Modifiers::COMMAND, None);
+        assert_eq!(text_of(&app), "x\n");
+        let space = Key::Named(Named::Space);
+        let _ = app.completion_key(&space, Modifiers::CTRL | Modifiers::SHIFT);
+        assert!(app.signature_wanted && !app.completion_wanted);
+        app.signature_wanted = false;
+        let _ = app.completion_key(&space, Modifiers::CTRL);
+        assert!(app.completion_wanted && !app.signature_wanted);
         let _ = std::fs::remove_dir_all(dir);
     }
 

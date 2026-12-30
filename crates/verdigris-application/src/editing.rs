@@ -228,6 +228,19 @@ pub(crate) fn tab(doc: &mut Document, unit: &str) -> Result<()> {
     doc.apply_grouped(Transaction::new(edits)?, UndoGroup::Typing)
 }
 
+/// Indent Line (Ctrl+]): `unit` at the start of every selected line, with or
+/// without a selection (Tab with an empty selection inserts spaces instead).
+pub(crate) fn indent_lines(doc: &mut Document, unit: &str) -> Result<()> {
+    let b = doc.buffer();
+    let edits = line_blocks(doc)
+        .into_iter()
+        .flat_map(|(f, l)| f..=l)
+        .filter(|&l| b.line_len(l) > 0)
+        .map(|l| Edit::insert(line_start(b, l), unit))
+        .collect();
+    doc.apply(Transaction::new(edits)?)
+}
+
 /// Shift+Tab: remove one level of indentation (a tab, or spaces back to the
 /// previous multiple of `width`) from every selected line.
 pub(crate) fn outdent(doc: &mut Document, width: usize) -> Result<()> {
@@ -730,6 +743,17 @@ mod tests {
 
     fn heads(d: &Document) -> Vec<usize> {
         d.selections().iter().map(|s| s.head).collect()
+    }
+
+    #[test]
+    fn indent_lines_with_or_without_a_selection() {
+        let mut d = doc("a\n\nb", &[(1, 1)]);
+        execute(&mut d, Command::IndentLines("  ".into())).unwrap();
+        assert_eq!(text(&d), "  a\n\nb");
+        assert_eq!(heads(&d), [3], "the cursor moves with its text");
+        let mut d = doc("a\n\nb", &[(0, 4)]);
+        execute(&mut d, Command::IndentLines("\t".into())).unwrap();
+        assert_eq!(text(&d), "\ta\n\n\tb", "empty lines stay empty");
     }
 
     #[test]

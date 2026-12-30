@@ -141,6 +141,8 @@ pub enum Command {
     },
     /// Shift+Alt+I.
     CursorsAtLineEnds,
+    /// Ctrl+]: indent the selected lines by this unit, selection or not.
+    IndentLines(String),
     TransformCase(Case),
     SortLines {
         descending: bool,
@@ -251,6 +253,7 @@ fn run_command(doc: &mut Document, cmd: Command) -> Result<()> {
         Command::AddCursorVertical { down } => editing::add_cursor_vertical(doc, down),
         Command::InsertLine { below } => editing::insert_line(doc, below),
         Command::CursorsAtLineEnds => editing::cursors_at_line_ends(doc),
+        Command::IndentLines(unit) => editing::indent_lines(doc, &unit),
         Command::TransformCase(case) => editing::transform_case(doc, case),
         Command::SortLines { descending } => editing::sort_lines(doc, descending),
         Command::JoinLines => editing::join_lines(doc),

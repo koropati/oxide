@@ -293,6 +293,12 @@ const COMMANDS: &[(&str, Action)] = &[
         Action::SortLinesDescending,
     ),
     ("editor.action.joinLines", Action::JoinLines),
+    ("editor.action.indentLines", Action::IndentLines),
+    ("editor.action.outdentLines", Action::OutdentLines),
+    (
+        "editor.action.triggerParameterHints",
+        Action::TriggerParameterHints,
+    ),
     ("editor.fold", Action::Fold),
     ("editor.unfold", Action::Unfold),
     ("editor.foldAll", Action::FoldAll),
