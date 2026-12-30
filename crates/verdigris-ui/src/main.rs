@@ -270,6 +270,7 @@ enum Part {
     Secondary,
     Panel,
     Timeline,
+    Outline,
 }
 
 /// Sidebar views reachable from the activity bar.
@@ -975,6 +976,12 @@ struct App {
     /// Menu title under the pointer.
     menu_hover: Option<Menu>,
     timeline_height: f32,
+    /// The Explorer's OUTLINE: open?, its height, the symbols of the file and
+    /// version it shows, and the request in flight.
+    outline_open: bool,
+    outline_height: f32,
+    outline: Option<(PathBuf, u64, Vec<verdigris_application::DocumentSymbol>)>,
+    outline_request: Option<(u64, PathBuf, u64)>,
     menu: Option<Menu>,
     palette: Option<Palette>,
     /// Workspace files for Quick Open, loaded once in the background.
@@ -1338,6 +1345,8 @@ enum Message {
     FilesChanged(Vec<PathBuf>),
     /// Format on save took too long: save as it is.
     FormatSaveTimeout(u64),
+    /// The OUTLINE header: show or hide its symbols.
+    ToggleOutline,
     /// A sticky scroll line was clicked: go to it.
     StickyClick(usize, usize),
     FindInput(String),
@@ -1412,6 +1421,10 @@ impl App {
             menu_hover: None,
             panel_height: PANEL_HEIGHT,
             timeline_height: TIMELINE_HEIGHT,
+            outline_open: true,
+            outline_height: TIMELINE_HEIGHT,
+            outline: None,
+            outline_request: None,
             menu: None,
             palette: None,
             vsix: None,
@@ -2044,6 +2057,7 @@ impl App {
         self.sync_markdown();
         let original = self.sync_original();
         let language = self.sync_language();
+        self.sync_outline();
         self.sync_completion();
         self.sync_signature();
         // Frames stop once the window is idle, so a pending shot is checked after every update.
@@ -3060,6 +3074,10 @@ impl App {
                 window::latest().and_then(move |id| window::drag_resize(id, direction))
             }
             Message::FilesChanged(paths) => self.on_files_changed(&paths),
+            Message::ToggleOutline => {
+                self.outline_open ^= true;
+                Task::none()
+            }
             Message::StickyClick(group, line) => {
                 self.focus_group(group);
                 let Some(tab) = self.workspace.active_mut() else {
@@ -3251,6 +3269,7 @@ impl App {
                     Part::Secondary => self.secondary_width = size.max(SECONDARY_MIN),
                     Part::Panel => self.panel_height = size.max(PANEL_MIN),
                     Part::Timeline => self.timeline_height = size.max(TIMELINE_MIN),
+                    Part::Outline => self.outline_height = size.max(TIMELINE_MIN),
                 }
                 Task::none()
             }
@@ -4667,6 +4686,13 @@ impl App {
                 return self.show_references(server, found);
             }
             LanguageEvent::Symbols(id, symbols) => {
+                if let Some((request, path, version)) = self.outline_request.take() {
+                    if request == id {
+                        self.outline = Some((path, version, symbols));
+                        return Task::none();
+                    }
+                    self.outline_request = Some((request, path, version));
+                }
                 if self.symbols_request != Some(id) {
                     return Task::none();
                 }
@@ -7431,6 +7457,7 @@ impl App {
                         Message::OpenFile,
                         self.explorer_actions(),
                     ),
+                    self.outline_view(),
                     self.timeline_view(),
                 ]
                 .into(),
@@ -7627,6 +7654,121 @@ impl App {
     }
 
     /// Commits that touched the active file (VS Code's Timeline, git source).
+    /// Keep the OUTLINE on the active file: while it is shown, ask its server
+    /// for the symbols when the file or its text changed (one request at a time).
+    fn sync_outline(&mut self) {
+        if !(self.outline_open && self.sidebar && self.view == View::Explorer)
+            || self.outline_request.is_some()
+        {
+            return;
+        }
+        let Some(tab) = self.workspace.active() else {
+            return;
+        };
+        let Some(path) = tab.path().map(Path::to_path_buf) else {
+            return;
+        };
+        let version = tab.doc().version();
+        if self
+            .outline
+            .as_ref()
+            .is_some_and(|(p, v, _)| *p == path && *v == version)
+        {
+            return;
+        }
+        match self.active_client() {
+            Some((client, _, _)) => {
+                let request = client.document_symbols(&path);
+                self.outline_request = Some((request, path, version));
+            }
+            // No server: say so once, not on every update.
+            None => self.outline = Some((path, version, Vec::new())),
+        }
+    }
+
+    /// The Explorer's OUTLINE section, as in VS Code: the active file's
+    /// symbols, nested; a click goes there. Its header folds it away.
+    fn outline_view(&self) -> Element<'_, Message> {
+        let c = theme::colors();
+        let chevron = if self.outline_open {
+            glyph::CHEVRON_DOWN
+        } else {
+            glyph::CHEVRON_RIGHT
+        };
+        let header = button(
+            row![
+                icon(chevron, 14).color(c.fg),
+                text("OUTLINE").size(11).color(c.fg)
+            ]
+            .spacing(2)
+            .align_y(Alignment::Center),
+        )
+        .width(Length::Fill)
+        .padding([4, 4])
+        .on_press(Message::ToggleOutline)
+        .style(|_, status| theme::flat(false, status, theme::colors().fg));
+        if !self.outline_open {
+            return container(header)
+                .width(Length::Fill)
+                .style(|_| top_bordered(theme::colors().sidebar_bg))
+                .into();
+        }
+        let active = self.workspace.active().and_then(|t| t.path());
+        let symbols = self
+            .outline
+            .as_ref()
+            .filter(|(p, _, _)| Some(p.as_path()) == active)
+            .map(|(_, _, s)| s.as_slice());
+        let note = |s: &'static str| {
+            container(text(s).size(12).color(theme::colors().description_fg)).padding([2, 20])
+        };
+        let mut list = column![];
+        match symbols {
+            None if active.is_none() => list = list.push(note("No file selected")),
+            None => list = list.push(note("Loading symbols...")),
+            Some([]) => {
+                list = list.push(note(
+                    "The active editor cannot provide outline information.",
+                ))
+            }
+            Some(symbols) => {
+                for s in symbols {
+                    let (glyph, color) = theme::completion_icon(s.kind);
+                    let line = row![
+                        Space::new().width(8.0 + s.depth as f32 * 12.0),
+                        icon(glyph, 14).color(color),
+                        text(s.name.clone())
+                            .size(13)
+                            .color(theme::colors().fg)
+                            .wrapping(text::Wrapping::None),
+                        text(s.detail.clone().unwrap_or_default())
+                            .size(12)
+                            .color(theme::colors().description_fg)
+                            .wrapping(text::Wrapping::None),
+                    ]
+                    .spacing(6)
+                    .align_y(Alignment::Center);
+                    let target = Target::Line(s.pos.line + 1, s.pos.col + 1);
+                    list = list.push(
+                        button(container(line).clip(true))
+                            .width(Length::Fill)
+                            .padding([1, 4])
+                            .on_press(Message::PalettePick(target))
+                            .style(|_, status| theme::flat(false, status, theme::colors().fg)),
+                    );
+                }
+            }
+        }
+        let part = container(column![header, scrollable(list).height(Length::Fill)])
+            .width(Length::Fill)
+            .height(self.outline_height)
+            .style(|_| top_bordered(theme::colors().sidebar_bg));
+        Sash::new(part, Edge::Top, self.outline_height, |h| {
+            Message::Resize(Part::Outline, h)
+        })
+        .into()
+    }
+
     fn timeline_view(&self) -> Element<'_, Message> {
         let header =
             container(text("TIMELINE").size(11).color(theme::colors().fg)).padding([6, 20]);
@@ -10986,6 +11128,44 @@ mod tests {
     }
 
     #[test]
+    fn outline_lists_the_active_files_symbols() {
+        use verdigris_application::{CompletionKind, DocumentSymbol};
+        let (dir, mut app, _) = split_app("outline", &[("a.rs", "struct S;\nfn f() {}\n")]);
+        let path = dir.join("a.rs");
+        let _ = app.view();
+        assert_eq!(
+            app.outline.as_ref().map(|o| o.2.len()),
+            Some(0),
+            "no server: none"
+        );
+        // A server's answer to the request in flight fills it.
+        let version = app.workspace.active().unwrap().doc().version();
+        app.outline = None;
+        app.outline_request = Some((9, path.clone(), version));
+        let sym = |name: &str, line| DocumentSymbol {
+            name: name.into(),
+            detail: None,
+            kind: CompletionKind::Function,
+            pos: LineCol { line, col: 3 },
+            depth: 0,
+        };
+        let found = vec![sym("S", 0), sym("f", 1)];
+        let _ = app.update(Message::Lsp("rust", LanguageEvent::Symbols(9, found)));
+        assert_eq!(app.outline.as_ref().unwrap().2.len(), 2);
+        let _ = app.view();
+        // A click on `f` goes there.
+        let _ = app.update(Message::PalettePick(Target::Line(2, 4)));
+        assert_eq!(selection_of(&app), 13..13);
+        // Folded away, it asks nothing more.
+        let _ = app.update(Message::ToggleOutline);
+        assert!(!app.outline_open);
+        let _ = app.run(Command::InsertText("x".into()));
+        assert!(app.outline_request.is_none());
+        let _ = app.view();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn enter_indents_like_vs_code() {
         let (dir, mut app, _) = split_app("enter", &[("a.rs", "fn a() {}\n")]);
         let _ = app.run(Command::SetCursor(8)); // between { and }
@@ -12804,6 +12984,8 @@ mod tests {
             (Part::Panel, -50.0, PANEL_MIN),
             (Part::Timeline, 90.0, 90.0),
             (Part::Timeline, 0.0, TIMELINE_MIN),
+            (Part::Outline, 150.0, 150.0),
+            (Part::Outline, 1.0, TIMELINE_MIN),
         ];
         for (part, asked, got) in cases {
             let _ = app.update(Message::Resize(part, asked));
@@ -12812,6 +12994,7 @@ mod tests {
                 Part::Secondary => app.secondary_width,
                 Part::Panel => app.panel_height,
                 Part::Timeline => app.timeline_height,
+                Part::Outline => app.outline_height,
             };
             assert_eq!(size, got, "{part:?} {asked}");
         }
