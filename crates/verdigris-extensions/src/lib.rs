@@ -19,6 +19,7 @@ pub use catalog::{
     extension_icon_themes, extension_themes, installed_icon_themes, installed_themes,
 };
 pub use icon_theme::{IconTheme, language_id};
+pub use jsonc::parse as parse_jsonc;
 pub use openvsx::{
     InstalledExtension, Listing, OPEN_VSX, install as install_from_open_vsx, installed_extensions,
     search_extensions, uninstall,
@@ -69,6 +70,11 @@ pub fn extension_dirs() -> Vec<PathBuf> {
 /// The user's settings.json, in the platform's config folder.
 pub fn settings_path() -> Option<PathBuf> {
     config_dir().map(|dir| dir.join("settings.json"))
+}
+
+/// The user's `keybindings.json`, beside settings.json as in VS Code.
+pub fn keybindings_path() -> Option<PathBuf> {
+    config_dir().map(|dir| dir.join("keybindings.json"))
 }
 
 #[cfg(target_os = "windows")]

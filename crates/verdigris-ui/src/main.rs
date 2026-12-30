@@ -16,6 +16,7 @@ mod click_area;
 mod editor;
 mod explorer;
 mod ext_view;
+mod keymap;
 mod lines;
 mod palette;
 mod prefs;
@@ -129,6 +130,8 @@ struct Config {
     settings: Option<PathBuf>,
     /// sessions.json beside it; `None` (tests) restores and saves no session.
     sessions: Option<PathBuf>,
+    /// keybindings.json beside it; `None` (tests) has VS Code's chords only.
+    keybindings: Option<PathBuf>,
     /// Shell for the terminal; `None` is the user's login shell.
     shell: Option<PathBuf>,
     /// The Claude Code CLI instead of `claude` on PATH (tests): `Some(None)` = not installed.
@@ -147,6 +150,7 @@ impl Config {
         let settings = verdigris_extensions::settings_path();
         let mut config = Self {
             program: std::env::current_exe().ok(),
+            keybindings: verdigris_extensions::keybindings_path(),
             sessions: settings
                 .as_deref()
                 .and_then(Path::parent)
@@ -455,6 +459,7 @@ enum Action {
     RevertFile,
     OpenSettings,
     OpenSettingsJson,
+    OpenKeybindingsJson,
 }
 
 /// Commands only in the palette, as VS Code's Git ones are.
@@ -495,7 +500,11 @@ fn adds_cursor(m: Modifiers) -> bool {
     }
 }
 
-const PALETTE_ONLY: [(&str, Action); 40] = [
+const PALETTE_ONLY: [(&str, Action); 41] = [
+    (
+        "Preferences: Open Keyboard Shortcuts (JSON)",
+        Action::OpenKeybindingsJson,
+    ),
     ("Fold All", Action::FoldAll),
     ("Unfold All", Action::UnfoldAll),
     (
@@ -1084,6 +1093,10 @@ struct App {
     session_file: Option<PathBuf>,
     /// settings.json as last read, and the settings in effect from it.
     user_settings: UserSettings,
+    /// keybindings.json and VS Code's chords, looked up before the default shortcuts.
+    keymap: keymap::Keymap,
+    /// The first key of a chord, waiting for the second.
+    chord: Option<keymap::Stroke>,
     /// The folder's `.vscode/settings.json`, over the user's; `None` for a single file.
     workspace_settings: Option<UserSettings>,
     prefs: prefs::Prefs,
@@ -1444,6 +1457,8 @@ impl App {
             watch_wanted: Default::default(),
             session_file: None,
             user_settings: UserSettings::load(Path::new("")),
+            keymap: keymap::Keymap::default(),
+            chord: None,
             workspace_settings: None,
             prefs: prefs::Prefs::default(),
             settings_ui: None,
@@ -1478,6 +1493,7 @@ impl App {
             app.workspace_settings = Some(UserSettings::load(&app.workspace_settings_path()));
         }
         app.prefs = app.read_prefs();
+        app.load_keymap();
         app.editor_char_width = editor::measure_char_width(f32::from(app.prefs.font_size));
         app.guide_glyph =
             editor::guide_glyph(f32::from(app.prefs.font_size), app.editor_char_width);
@@ -2880,6 +2896,27 @@ impl App {
                 if let Some(task) = self.completion_key(&key, modifiers) {
                     return task;
                 }
+                if let Some(stroke) = keymap::Stroke::from_event(&key, modifiers) {
+                    match self.keymap.press(&mut self.chord, stroke) {
+                        keymap::Press::Run(action) => {
+                            self.message.clear();
+                            return self.perform(action);
+                        }
+                        keymap::Press::Chord(first) => {
+                            self.message = format!(
+                                "({first}) was pressed. Waiting for second key of chord..."
+                            );
+                            return Task::none();
+                        }
+                        keymap::Press::NoChord(keys) => {
+                            self.message =
+                                format!("The key combination ({keys}) is not a command.");
+                            return Task::none();
+                        }
+                        keymap::Press::Swallowed => return Task::none(),
+                        keymap::Press::Pass => {}
+                    }
+                }
                 if let Some(action) = shortcut_action(&key, modifiers) {
                     return self.perform(action);
                 }
@@ -3350,6 +3387,26 @@ impl App {
             Action::Save => self.save(),
             Action::OpenSettings => self.open_settings(),
             Action::OpenSettingsJson => self.open_settings_json(),
+            Action::OpenKeybindingsJson => {
+                let Some(path) = self.config.keybindings.clone() else {
+                    self.log("There is no settings folder on this system".into());
+                    return Task::none();
+                };
+                if !path.exists() {
+                    let template =
+                        "// Place your key bindings in this file to override the defaults\n[\n]\n";
+                    let made = path
+                        .parent()
+                        .map_or(Ok(()), std::fs::create_dir_all)
+                        .and_then(|()| std::fs::write(&path, template));
+                    if let Err(e) = made {
+                        self.log(format!("{}: {e}", path.display()));
+                        return Task::none();
+                    }
+                }
+                self.settings_ui = None;
+                self.open(&path)
+            }
             Action::RevertFile => {
                 self.save_conflict = None;
                 self.diff = None;
@@ -6200,6 +6257,15 @@ impl App {
         self.editor_options().line_height
     }
 
+    /// keybindings.json (again): what can't be read goes to the Output log.
+    fn load_keymap(&mut self) {
+        let (map, problems) = keymap::Keymap::load(self.config.keybindings.as_deref());
+        self.keymap = map;
+        for p in problems {
+            self.log(p);
+        }
+    }
+
     fn workspace_settings_path(&self) -> PathBuf {
         self.explorer.root().join(".vscode").join("settings.json")
     }
@@ -6383,6 +6449,11 @@ impl App {
             && paths.contains(&file)
         {
             settings = self.settings_changed_on_disk();
+        }
+        if let Some(file) = &self.config.keybindings
+            && paths.contains(file)
+        {
+            self.load_keymap();
         }
         let workspace_file = self.workspace_settings_path();
         if self.workspace_settings.is_some() && paths.contains(&workspace_file) {
@@ -10736,6 +10807,45 @@ mod tests {
         LocalFs.write_atomic(&path, b"saved").unwrap();
         let batch = rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
         assert!(batch.contains(&path), "{batch:?}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn chords_and_keybindings_json() {
+        let (dir, mut app, _) = split_app("keys", &[("a.rs", "a"), ("b.rs", "b")]);
+        let file = dir.join("config/keybindings.json");
+        app.config.keybindings = Some(file.clone());
+        let primary = Modifiers::COMMAND;
+        let ch = |c: &str| Key::Character(c.into());
+        // VS Code's Ctrl+K Ctrl+W: close all editors.
+        press(&mut app, ch("k"), primary, None);
+        assert!(
+            app.message.contains("Waiting for second key"),
+            "{}",
+            app.message
+        );
+        press(&mut app, ch("w"), primary, None);
+        assert!(app.workspace.tabs().is_empty());
+        press(&mut app, ch("k"), primary, None);
+        press(&mut app, ch("q"), Modifiers::empty(), Some("q"));
+        assert!(app.message.contains("is not a command"));
+        // Open Keyboard Shortcuts (JSON) creates the file; a binding in it applies
+        // as soon as it is saved.
+        let _ = app.update(Message::Action(Action::OpenKeybindingsJson));
+        assert!(file.is_file() && app.workspace.active().is_some());
+        std::fs::write(
+            &file,
+            r#"[{"key": "alt+n", "command": "workbench.action.files.newUntitledFile"}]"#,
+        )
+        .unwrap();
+        let _ = app.update(Message::FilesChanged(vec![file.clone()]));
+        let before = app.workspace.tabs().len();
+        press(&mut app, ch("n"), Modifiers::ALT, Some("n"));
+        assert_eq!(
+            app.workspace.tabs().len(),
+            before + 1,
+            "alt+n made a new file"
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 
