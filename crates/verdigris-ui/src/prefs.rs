@@ -9,8 +9,8 @@ use verdigris_extensions::Settings;
 pub enum Kind {
     Bool,
     Number {
-        min: u64,
-        max: u64,
+        min: i64,
+        max: i64,
     },
     Choice(&'static [&'static str]),
     Text,
@@ -23,7 +23,7 @@ pub enum Kind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Fallback {
     Bool(bool),
-    Number(u64),
+    Number(i64),
     Text(&'static str),
 }
 
@@ -151,6 +151,14 @@ pub const DEFS: &[Def] = &[
         default: Fallback::Text("all"),
     },
     Def {
+        key: "window.zoomLevel",
+        category: "Window",
+        title: "Zoom Level",
+        description: "The zoom of the whole window: 0 is the original size, each step up or down is 20% larger or smaller.",
+        kind: Kind::Number { min: -8, max: 8 },
+        default: Fallback::Number(0),
+    },
+    Def {
         key: "verdigris.ai.provider",
         category: "Chat",
         title: "Provider",
@@ -202,7 +210,7 @@ pub fn valid(def: &Def, value: &Value) -> Option<Value> {
     match def.kind {
         Kind::Bool => value.as_bool().map(Value::from),
         Kind::Number { min, max } => value
-            .as_u64()
+            .as_i64()
             .filter(|n| (min..=max).contains(n))
             .map(Value::from),
         Kind::Choice(choices) => value
@@ -241,6 +249,8 @@ pub struct Prefs {
     pub sidebar_right: bool,
     pub status_bar: bool,
     pub restore_windows: bool,
+    /// `window.zoomLevel`: the window is 1.2^level times its original size.
+    pub zoom_level: i64,
 }
 
 impl std::default::Default for Prefs {
@@ -258,10 +268,10 @@ impl Prefs {
             (_, None) => Value::Null,
         };
         let text = |key: &str| get(key).as_str().unwrap_or_default().to_string();
-        let number = |key: &str| get(key).as_u64().unwrap_or(0);
+        let number = |key: &str| get(key).as_i64().unwrap_or(0);
         let flag = |key: &str| get(key).as_bool().unwrap_or(false);
         Self {
-            tab_size: number("editor.tabSize") as usize,
+            tab_size: number("editor.tabSize").max(1) as usize,
             insert_spaces: flag("editor.insertSpaces"),
             auto_closing: text("editor.autoClosingBrackets") != "never",
             auto_save: match text("files.autoSave").as_str() {
@@ -269,13 +279,19 @@ impl Prefs {
                 "onFocusChange" => AutoSave::OnFocusChange,
                 _ => AutoSave::Off,
             },
-            auto_save_delay_ms: number("files.autoSaveDelay"),
+            auto_save_delay_ms: number("files.autoSaveDelay").max(0) as u64,
             trim_trailing_whitespace: flag("files.trimTrailingWhitespace"),
             insert_final_newline: flag("files.insertFinalNewline"),
             sidebar_right: text("workbench.sideBar.location") == "right",
             status_bar: flag("workbench.statusBar.visible"),
             restore_windows: text("window.restoreWindows") != "none",
+            zoom_level: number("window.zoomLevel"),
         }
+    }
+
+    /// How much the whole window is scaled, as VS Code zooms.
+    pub fn zoom_factor(&self) -> f32 {
+        1.2f32.powi(self.zoom_level as i32)
     }
 
     /// What Tab inserts: spaces, or a tab character.

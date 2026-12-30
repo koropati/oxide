@@ -56,7 +56,7 @@ pub fn matching(query: &str, category: Option<&str>) -> Vec<&'static Def> {
 /// A typed number or text, as the setting would store it; `None` if invalid.
 pub fn parse_input(def: &Def, input: &str) -> Option<Value> {
     let value = match def.kind {
-        Kind::Number { .. } => Value::from(input.trim().parse::<u64>().ok()?),
+        Kind::Number { .. } => Value::from(input.trim().parse::<i64>().ok()?),
         _ => Value::from(input),
     };
     valid(def, &value)

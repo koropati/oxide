@@ -361,6 +361,9 @@ enum Action {
     AddNextOccurrence,
     SelectAllOccurrences,
     JumpToBracket,
+    ZoomIn,
+    ZoomOut,
+    ZoomReset,
     GoToSymbol,
     FindReferences,
     NewTerminal,
@@ -456,6 +459,9 @@ fn menu_items(menu: Menu) -> &'static [(&'static str, &'static str, Action)] {
             ),
             ("Toggle Panel", "J", Action::TogglePanel),
             ("Toggle Status Bar", "", Action::ToggleStatusBar),
+            ("Zoom In", "=", Action::ZoomIn),
+            ("Zoom Out", "-", Action::ZoomOut),
+            ("Reset Zoom", "", Action::ZoomReset),
             ("Split Editor Right", "\\", Action::SplitRight),
             ("Split Editor Down", "", Action::SplitDown),
             ("Open Preview", "Shift+V", Action::OpenPreview),
@@ -594,6 +600,9 @@ fn shortcut_action(key: &Key, m: Modifiers) -> Option<Action> {
                 ("v", true) => Some(Action::OpenPreview),
                 ("\\", false) => Some(Action::SplitRight),
                 ("\\" | "|", true) => Some(Action::JumpToBracket),
+                // Shift may turn "=" into "+": both zoom in, as in VS Code.
+                ("=" | "+", _) => Some(Action::ZoomIn),
+                ("-", false) => Some(Action::ZoomOut),
                 (n @ ("1" | "2" | "3" | "4"), false) => {
                     n.parse::<u8>().ok().map(|n| Action::FocusGroup(n - 1))
                 }
@@ -2795,6 +2804,18 @@ impl App {
                 if !self.secondary && self.focus_pane == Some(Pane::Claude) {
                     self.focus_pane = None;
                 }
+                Task::none()
+            }
+            Action::ZoomIn | Action::ZoomOut | Action::ZoomReset => {
+                let level = match action {
+                    Action::ZoomIn => self.prefs.zoom_level + 1,
+                    Action::ZoomOut => self.prefs.zoom_level - 1,
+                    _ => 0,
+                }
+                .clamp(-8, 8);
+                // Back at the original size, the key leaves settings.json.
+                let value = (level != 0).then(|| Value::from(level));
+                self.write_settings(&[("window.zoomLevel", value)]);
                 Task::none()
             }
             Action::ToggleStatusBar => {
@@ -8373,6 +8394,7 @@ fn main() -> iced::Result {
     .font(CODICON_TTF)
     .subscription(App::subscription)
     .theme(|app: &App| app.iced_theme.clone())
+    .scale_factor(|app: &App| app.prefs.zoom_factor())
     .window(window)
     .run()
 }
@@ -8407,6 +8429,16 @@ mod tests {
         assert_eq!(
             shortcut_action(&Key::Named(Named::F1), Modifiers::empty()),
             Some(Action::CommandPalette)
+        );
+        for key in ["=", "+"] {
+            assert_eq!(
+                shortcut_action(&ch(key), Modifiers::COMMAND),
+                Some(Action::ZoomIn)
+            );
+        }
+        assert_eq!(
+            shortcut_action(&ch("-"), Modifiers::COMMAND),
+            Some(Action::ZoomOut)
         );
         // Shift may or may not turn "\\" into "|", depending on the layout.
         for key in ["\\", "|"] {
@@ -8899,6 +8931,29 @@ mod tests {
         let _ = app.update(Message::ClaudeSend);
         assert!(app.claude_session.is_none() && app.claude.items.is_empty());
         let _ = app.view();
+    }
+
+    #[test]
+    fn zoom_steps_by_20_percent_and_resets() {
+        let mut app = app();
+        let zoom = |app: &mut App, action| {
+            let _ = app.update(Message::Action(action));
+            app.prefs.zoom_level
+        };
+        assert_eq!(zoom(&mut app, Action::ZoomIn), 1);
+        assert_eq!(zoom(&mut app, Action::ZoomIn), 2);
+        assert!((app.prefs.zoom_factor() - 1.44).abs() < 1e-4);
+        assert_eq!(
+            app.user_settings.value("window.zoomLevel"),
+            Some(&Value::from(2))
+        );
+        assert_eq!(zoom(&mut app, Action::ZoomOut), 1);
+        assert_eq!(zoom(&mut app, Action::ZoomReset), 0);
+        assert_eq!(app.user_settings.value("window.zoomLevel"), None); // the default again
+        for _ in 0..12 {
+            zoom(&mut app, Action::ZoomOut);
+        }
+        assert_eq!(app.prefs.zoom_level, -8); // VS Code's smallest
     }
 
     /// `cat` stands in for the CLI: it takes our JSON lines and prints them
