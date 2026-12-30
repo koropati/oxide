@@ -200,6 +200,21 @@ pub fn load(file: &Path, root: &Path, layout: Layout) -> Option<Session> {
     Some(Session::from_json(saved, layout))
 }
 
+/// The folders remembered, most recently closed first (File > Open Recent).
+pub fn recent_folders(file: &Path) -> Vec<PathBuf> {
+    let mut all: Vec<(u64, PathBuf)> = read_all(file)
+        .into_iter()
+        .map(|(k, v)| {
+            (
+                v.get("saved").and_then(Value::as_u64).unwrap_or(0),
+                k.into(),
+            )
+        })
+        .collect();
+    all.sort_by_key(|a| std::cmp::Reverse(a.0));
+    all.into_iter().map(|(_, p)| p).collect()
+}
+
 /// Remember `session` for `root`, keeping the `MAX_FOLDERS` most recent folders.
 pub fn save(file: &Path, root: &Path, session: &Session, now: u64) -> std::io::Result<()> {
     let mut all = read_all(file);

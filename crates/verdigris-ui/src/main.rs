@@ -106,6 +106,7 @@ const FIND_INPUT_ID: &str = "find-input";
 const REPLACE_INPUT_ID: &str = "replace-input";
 const BRANCH_INPUT_ID: &str = "branch-input";
 const VSIX_INPUT_ID: &str = "vsix-input";
+const OPEN_PATH_INPUT_ID: &str = "open-path-input";
 const RENAME_INPUT_ID: &str = "rename-input";
 const MAX_SEARCH_HITS: usize = 2_000;
 const PRIMARY: &str = if cfg!(target_os = "macos") {
@@ -134,12 +135,16 @@ struct Config {
     claude_home: Option<PathBuf>,
     /// AI settings instead of settings.json and the environment (tests).
     ai: Option<(verdigris_ai::AiConfig, HashMap<String, String>)>,
+    /// This program, started again for New Window and for opening a folder;
+    /// `None` (tests) starts nothing.
+    program: Option<PathBuf>,
 }
 
 impl Config {
     fn parse() -> Result<Self, String> {
         let settings = verdigris_extensions::settings_path();
         let mut config = Self {
+            program: std::env::current_exe().ok(),
             sessions: settings
                 .as_deref()
                 .and_then(Path::parent)
@@ -328,6 +333,10 @@ struct TermPane {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Action {
     NewFile,
+    NewWindow,
+    OpenFile,
+    OpenFolder,
+    OpenRecent,
     Save,
     SaveAs,
     CloseTab,
@@ -482,6 +491,10 @@ fn menu_items(menu: Menu) -> &'static [(&'static str, &'static str, Action)] {
     match menu {
         Menu::File => &[
             ("New File", "N", Action::NewFile),
+            ("New Window", "Shift+N", Action::NewWindow),
+            ("Open File...", "O", Action::OpenFile),
+            ("Open Folder...", "", Action::OpenFolder),
+            ("Open Recent...", "R", Action::OpenRecent),
             ("Save", "S", Action::Save),
             ("Save As...", "Shift+S", Action::SaveAs),
             ("Revert File", "", Action::RevertFile),
@@ -693,6 +706,9 @@ fn shortcut_action(key: &Key, m: Modifiers) -> Option<Action> {
         Key::Character(c) if m.command() && !m.alt() => {
             match (c.to_lowercase().as_str(), m.shift()) {
                 ("n", false) => Some(Action::NewFile),
+                ("n", true) => Some(Action::NewWindow),
+                ("o", false) => Some(Action::OpenFile),
+                ("r", false) => Some(Action::OpenRecent),
                 ("s", false) => Some(Action::Save),
                 ("s", true) => Some(Action::SaveAs),
                 ("w", false) => Some(Action::CloseTab),
@@ -880,6 +896,8 @@ struct App {
     replace_armed: bool,
     /// Save As prompt: the path being typed, and whether overwriting was confirmed.
     save_as: Option<(String, bool)>,
+    /// Open File / Open Folder: (a folder?, the typed path).
+    open_path: Option<(bool, String)>,
     chat: Chat,
     market: ext_view::Marketplace,
     /// Bumped per Open VSX search, so a slow older answer is dropped.
@@ -988,6 +1006,8 @@ enum Message {
     ReplaceAll,
     SaveAsInput(String),
     SaveAsSubmit,
+    OpenPathInput(String),
+    OpenPathSubmit,
     /// Installed themes found on disk, to list in the theme picker.
     ThemesLoaded(Vec<ThemeEntry>),
     IconThemesLoaded(Vec<IconThemeEntry>),
@@ -1257,6 +1277,7 @@ impl App {
             replace_text: String::new(),
             replace_armed: false,
             save_as: None,
+            open_path: None,
             search_hits: Vec::new(),
             search_status: String::new(),
             search_generation: 0,
@@ -1407,9 +1428,106 @@ impl App {
                 | QuickPick::ClaudeModel
                 | QuickPick::References(_)
                 | QuickPick::Branches(_)
-                | QuickPick::CodeActions(_),
+                | QuickPick::CodeActions(_)
+                | QuickPick::Recent(_),
             )
             | None => Task::none(),
+        }
+    }
+
+    /// Start this program again: a new window, on `folder` if given.
+    fn start_window(&mut self, folder: Option<&Path>) -> bool {
+        let Some(program) = self.config.program.clone() else {
+            self.log("Can't start another window".into());
+            return false;
+        };
+        let mut command = std::process::Command::new(program);
+        command.args(folder);
+        match command.spawn() {
+            Ok(mut child) => {
+                // Reaped when it exits, so it never lingers as a zombie.
+                std::thread::spawn(move || child.wait());
+                true
+            }
+            Err(e) => {
+                self.log(format!("Can't start another window: {e}"));
+                false
+            }
+        }
+    }
+
+    /// Open a folder in place of this window, as VS Code does: the folder
+    /// starts in a new process, and this window saves its session and closes.
+    fn replace_window(&mut self, folder: &Path) -> Task<Message> {
+        if folder == self.root() {
+            return Task::none();
+        }
+        if !self.start_window(Some(folder)) {
+            return Task::none();
+        }
+        self.update_inner(Message::WindowClose)
+    }
+
+    /// File > Open Recent (Ctrl+R): the remembered folders, latest first.
+    fn open_recent(&mut self) -> Task<Message> {
+        let root = self.root();
+        let folders: Vec<PathBuf> = self
+            .config
+            .sessions
+            .as_deref()
+            .map(session::recent_folders)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|f| *f != root && f.is_dir())
+            .collect();
+        if folders.is_empty() {
+            self.message = "No recently opened folders".into();
+            return Task::none();
+        }
+        let choices = folders
+            .iter()
+            .map(|f| {
+                let name = f.file_name().map_or_else(
+                    || f.display().to_string(),
+                    |n| n.to_string_lossy().into_owned(),
+                );
+                (name, f.display().to_string())
+            })
+            .collect();
+        self.close_palette();
+        self.quick_pick = Some(QuickPick::Recent(folders));
+        self.palette = Some(Palette::pick("Open Recent", choices, 0));
+        operation::focus(palette::INPUT_ID)
+    }
+
+    /// Enter in the Open File / Open Folder prompt.
+    fn submit_open_path(&mut self) -> Task<Message> {
+        let Some((folder, typed)) = self.open_path.clone() else {
+            return Task::none();
+        };
+        let path = expand_home(typed.trim());
+        let path = if path.is_relative() {
+            self.root().join(path)
+        } else {
+            path
+        };
+        match (folder, path.is_dir(), path.is_file()) {
+            (true, true, _) => {
+                self.open_path = None;
+                self.replace_window(&path)
+            }
+            (false, _, true) => {
+                self.open_path = None;
+                self.open(&path)
+            }
+            (true, ..) => {
+                self.message = format!("{} is not a folder", path.display());
+                Task::none()
+            }
+            (false, ..) => {
+                self.message = format!("{} is not a file", path.display());
+                Task::none()
+            }
         }
     }
 
@@ -1440,7 +1558,8 @@ impl App {
                 | QuickPick::ClaudeModel
                 | QuickPick::References(_)
                 | QuickPick::Branches(_)
-                | QuickPick::CodeActions(_),
+                | QuickPick::CodeActions(_)
+                | QuickPick::Recent(_),
             )
             | None => {}
         }
@@ -1646,6 +1765,7 @@ impl App {
                 // Escape belongs to the shell (vim!) unless a popup is open over it.
                 if let Some(pane) = self.focused_pane()
                     && self.save_as.is_none()
+                    && self.open_path.is_none()
                     && self.vsix.is_none()
                     && self.menu.is_none()
                 {
@@ -1664,6 +1784,7 @@ impl App {
                     return Task::none();
                 }
                 if self.save_as.take().is_none()
+                    && self.open_path.take().is_none()
                     && self.vsix.take().is_none()
                     && self.branch_input.take().is_none()
                     && !self.close_palette()
@@ -1694,6 +1815,13 @@ impl App {
                 Task::none()
             }
             Message::SaveAsSubmit => self.submit_save_as(),
+            Message::OpenPathInput(path) => {
+                if let Some((_, typed)) = &mut self.open_path {
+                    *typed = path;
+                }
+                Task::none()
+            }
+            Message::OpenPathSubmit => self.submit_open_path(),
             Message::ThemesLoaded(installed) => self.open_theme_picker(installed),
             Message::IconThemesLoaded(installed) => self.open_icon_theme_picker(installed),
             Message::IconThemeLoaded(entry, result, save) => {
@@ -2764,6 +2892,27 @@ impl App {
                 self.workspace.new_untitled();
                 self.reset_scroll()
             }
+            Action::NewWindow => {
+                self.start_window(None);
+                Task::none()
+            }
+            Action::OpenFile | Action::OpenFolder => {
+                let folder = action == Action::OpenFolder;
+                let start = if folder {
+                    self.root()
+                } else {
+                    self.workspace
+                        .active()
+                        .and_then(|t| t.path()?.parent().map(Path::to_path_buf))
+                        .unwrap_or_else(|| self.root())
+                };
+                self.palette = None;
+                let mut typed = start.display().to_string();
+                typed.push(std::path::MAIN_SEPARATOR);
+                self.open_path = Some((folder, typed));
+                operation::focus(OPEN_PATH_INPUT_ID)
+            }
+            Action::OpenRecent => self.open_recent(),
             Action::Save => self.save(),
             Action::OpenSettings => self.open_settings(),
             Action::OpenSettingsJson => self.open_settings_json(),
@@ -4578,6 +4727,15 @@ impl App {
                     Some(branch) => self.git_task(move |root| GitCli.checkout(&root, &branch)),
                 }
             }
+            Target::Choice(i) if matches!(self.quick_pick, Some(QuickPick::Recent(_))) => {
+                let Some(QuickPick::Recent(folders)) = self.quick_pick.take() else {
+                    return Task::none();
+                };
+                match folders.get(i) {
+                    Some(folder) => self.replace_window(&folder.clone()),
+                    None => Task::none(),
+                }
+            }
             Target::Choice(i) if matches!(self.quick_pick, Some(QuickPick::CodeActions(_))) => {
                 let Some(QuickPick::CodeActions(actions)) = self.quick_pick.take() else {
                     return Task::none();
@@ -5899,6 +6057,21 @@ impl App {
                 .on_input(Message::SaveAsInput)
                 .on_submit(Message::SaveAsSubmit);
             return prompt_overlay(base, "Save As (Enter to save, Esc to cancel)", input);
+        }
+        if let Some((folder, path)) = &self.open_path {
+            let (placeholder, title) = if *folder {
+                (
+                    "Folder to open",
+                    "Open Folder (Enter to open it in this window, Esc to cancel)",
+                )
+            } else {
+                ("File to open", "Open File (Enter to open, Esc to cancel)")
+            };
+            let input = text_input(placeholder, path)
+                .id(OPEN_PATH_INPUT_ID)
+                .on_input(Message::OpenPathInput)
+                .on_submit(Message::OpenPathSubmit);
+            return prompt_overlay(base, title, input);
         }
         if let Some(name) = &self.branch_input {
             let input = text_input("Branch name", name)
@@ -7875,6 +8048,8 @@ enum QuickPick {
     Branches(Vec<verdigris_application::Branch>),
     /// Quick Fix: the actions, in the order shown.
     CodeActions(Vec<verdigris_application::CodeAction>),
+    /// Open Recent: the folders, in the order shown.
+    Recent(Vec<PathBuf>),
 }
 
 /// Claude Code's model aliases (label, `--model`); `None` keeps the account's default.
@@ -9819,6 +9994,79 @@ mod tests {
         LocalFs.write_atomic(&path, b"saved").unwrap();
         let batch = rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
         assert!(batch.contains(&path), "{batch:?}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn open_file_folder_and_recent() {
+        let dir = std::env::temp_dir().join(format!("verdigris-ui-open-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        for sub in ["w", "other", "gone"] {
+            std::fs::create_dir_all(dir.join(sub)).unwrap();
+        }
+        std::fs::write(dir.join("w/a.rs"), "a").unwrap();
+        let sessions = dir.join("state/sessions.json");
+        let boot = |path: PathBuf| {
+            let config = Config {
+                path: Some(path),
+                sessions: Some(sessions.clone()),
+                ..Config::default()
+            };
+            App::boot(config, Instant::now()).0
+        };
+        for folder in ["other", "gone", "w"] {
+            let mut app = boot(dir.join(folder));
+            let _ = app.update(Message::WindowClose);
+        }
+        std::fs::remove_dir_all(dir.join("gone")).unwrap();
+        let ch = |c: &str| Key::Character(c.into());
+        assert_eq!(
+            shortcut_action(&ch("o"), Modifiers::COMMAND),
+            Some(Action::OpenFile)
+        );
+        assert_eq!(
+            shortcut_action(&ch("r"), Modifiers::COMMAND),
+            Some(Action::OpenRecent)
+        );
+        assert_eq!(
+            shortcut_action(&ch("N"), Modifiers::COMMAND | Modifiers::SHIFT),
+            Some(Action::NewWindow)
+        );
+
+        // Open File: a path typed relative to the folder; a folder is refused.
+        let mut app = boot(dir.join("w"));
+        let _ = app.update(Message::Action(Action::OpenFile));
+        assert!(
+            app.open_path
+                .as_ref()
+                .unwrap()
+                .1
+                .ends_with(std::path::MAIN_SEPARATOR)
+        );
+        let _ = app.update(Message::OpenPathInput("../other".into()));
+        let _ = app.update(Message::OpenPathSubmit);
+        assert!(app.message.contains("not a file"), "{}", app.message);
+        let _ = app.view();
+        let _ = app.update(Message::OpenPathInput("a.rs".into()));
+        let _ = app.update(Message::OpenPathSubmit);
+        assert!(app.open_path.is_none());
+        assert_eq!(app.workspace.active().unwrap().title(), "a.rs");
+
+        // Open Recent lists the other folders that still exist, latest first.
+        let _ = app.update(Message::Action(Action::OpenRecent));
+        let Some(QuickPick::Recent(folders)) = &app.quick_pick else {
+            unreachable!("a quick pick of folders")
+        };
+        assert_eq!(folders, &[dir.join("other")]);
+        // Tests start no process: the window stays and says why.
+        let _ = app.update(Message::PalettePick(Target::Choice(0)));
+        assert!(app.message.contains("Can't start"), "{}", app.message);
+        let _ = app.update(Message::Action(Action::OpenFolder));
+        let _ = app.update(Message::OpenPathInput("a.rs".into()));
+        let _ = app.update(Message::OpenPathSubmit);
+        assert!(app.message.contains("not a folder"));
+        let _ = app.update(Message::Escape);
+        assert!(app.open_path.is_none());
         let _ = std::fs::remove_dir_all(dir);
     }
 
