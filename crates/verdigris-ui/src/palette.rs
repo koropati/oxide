@@ -1,12 +1,13 @@
 //! Quick Open (Ctrl+P) and the Command Palette (Ctrl+Shift+P) share one overlay,
 //! as in VS Code: a leading `>` turns Quick Open into the command list, a
-//! leading `:` into Go to Line (Ctrl+G), and `@` into Go to Symbol (Ctrl+Shift+O).
+//! leading `:` into Go to Line (Ctrl+G), `@` into Go to Symbol (Ctrl+Shift+O),
+//! and `#` into Go to Symbol in Workspace (Ctrl+T).
 
 use std::path::{Path, PathBuf};
 
 use iced::widget::{button, column, container, row, scrollable, text, text_input};
 use iced::{Background, Border, Element, Length};
-use verdigris_application::{DocumentSymbol, fuzzy_match};
+use verdigris_application::{DocumentSymbol, LineCol, WorkspaceSymbol, fuzzy_match};
 
 use crate::theme;
 
@@ -21,6 +22,8 @@ pub enum Target<A> {
     Choice(usize),
     /// Go to Line: 1-based line and column.
     Line(usize, usize),
+    /// A place in some file (a workspace symbol).
+    At(PathBuf, LineCol),
 }
 
 pub struct Item<A> {
@@ -40,6 +43,8 @@ pub struct Palette {
     pub choices: Option<(&'static str, Vec<(String, String)>)>,
     /// The active file's outline for `@`; `None` while the server is asked.
     pub symbols: Option<Vec<DocumentSymbol>>,
+    /// The server's matches for `#`; `None` while it is asked.
+    pub workspace_symbols: Option<Vec<WorkspaceSymbol>>,
 }
 
 impl Palette {
@@ -50,6 +55,7 @@ impl Palette {
             files,
             choices: None,
             symbols: None,
+            workspace_symbols: None,
         }
     }
 
@@ -65,6 +71,7 @@ impl Palette {
             files: None,
             choices: Some((placeholder, choices)),
             symbols: None,
+            workspace_symbols: None,
         }
     }
 
@@ -78,6 +85,14 @@ impl Palette {
 
     pub fn is_symbols(&self) -> bool {
         self.choices.is_none() && self.query.starts_with('@')
+    }
+
+    /// `#`: what to ask the language server for, trimmed.
+    pub fn workspace_query(&self) -> Option<&str> {
+        self.query
+            .strip_prefix('#')
+            .filter(|_| self.choices.is_none())
+            .map(str::trim)
     }
 
     /// Matching entries, best first. `commands` are (label, keybinding, action).
@@ -116,6 +131,31 @@ impl Palette {
                         detail: s.detail.clone().unwrap_or_default(),
                         matched,
                         target: Target::Line(s.pos.line + 1, s.pos.col + 1),
+                    },
+                ));
+            }
+        } else if let Some(query) = self.workspace_query() {
+            // The server already filtered; matching again ranks and highlights.
+            for s in self.workspace_symbols.iter().flatten() {
+                let Some((score, matched)) = fuzzy_match(query, &s.name) else {
+                    continue;
+                };
+                let file = s
+                    .location
+                    .path
+                    .strip_prefix(root)
+                    .unwrap_or(&s.location.path);
+                let detail = match &s.container {
+                    Some(c) => format!("{c}  {}", file.display()),
+                    None => file.display().to_string(),
+                };
+                scored.push((
+                    score,
+                    Item {
+                        label: s.name.clone(),
+                        detail,
+                        matched,
+                        target: Target::At(s.location.path.clone(), s.location.pos),
                     },
                 ));
             }
@@ -222,6 +262,8 @@ impl Palette {
             "Type a line number, then a colon and a character number"
         } else if self.is_symbols() {
             "Go to symbol in editor"
+        } else if self.workspace_query().is_some() {
+            "Go to symbol in workspace"
         } else {
             "Search files by name (type > for commands)"
         };
@@ -251,6 +293,10 @@ impl Palette {
                 "Loading symbols…"
             } else if self.is_symbols() {
                 "No symbols"
+            } else if self.workspace_query().is_some_and(str::is_empty) {
+                "Type to search for symbols"
+            } else if self.workspace_query().is_some() && self.workspace_symbols.is_none() {
+                "Searching symbols…"
             } else if self.files.is_none() && !self.is_commands() && self.choices.is_none() {
                 "Loading files…"
             } else {
@@ -408,6 +454,36 @@ mod tests {
         let items = p.items::<u8>(Path::new("/"), &[]);
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].target, Target::Line(4, 5));
+    }
+
+    #[test]
+    fn hash_lists_workspace_symbols_with_their_files() {
+        use verdigris_application::{CompletionKind, Location};
+        let sym = |name: &str, container: Option<&str>, path: &str| WorkspaceSymbol {
+            name: name.into(),
+            container: container.map(Into::into),
+            kind: CompletionKind::Function,
+            location: Location {
+                path: path.into(),
+                pos: LineCol { line: 2, col: 4 },
+            },
+        };
+        let mut p = Palette::new("#par", None);
+        assert_eq!(p.workspace_query(), Some("par"));
+        assert!(p.items::<u8>(Path::new("/w"), &[]).is_empty(), "asked");
+        p.workspace_symbols = Some(vec![
+            sym("parse", Some("config"), "/w/src/config.rs"),
+            sym("main", None, "/w/src/main.rs"), // the server's fuzzier match
+        ]);
+        let items = p.items::<u8>(Path::new("/w"), &[]);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].label, "parse");
+        assert_eq!(items[0].detail, "config  src/config.rs");
+        assert_eq!(
+            items[0].target,
+            Target::At("/w/src/config.rs".into(), LineCol { line: 2, col: 4 })
+        );
+        assert_eq!(Palette::new("> #", None).workspace_query(), None);
     }
 
     #[test]

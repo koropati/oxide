@@ -365,6 +365,7 @@ enum Action {
     ZoomOut,
     ZoomReset,
     GoToSymbol,
+    GoToWorkspaceSymbol,
     FindReferences,
     NewTerminal,
     KillTerminal,
@@ -475,6 +476,11 @@ fn menu_items(menu: Menu) -> &'static [(&'static str, &'static str, Action)] {
             ("Go to File...", "P", Action::QuickOpen),
             ("Go to Line/Column...", "Ctrl+G", Action::GoToLine),
             ("Go to Symbol in Editor...", "Shift+O", Action::GoToSymbol),
+            (
+                "Go to Symbol in Workspace...",
+                "T",
+                Action::GoToWorkspaceSymbol,
+            ),
             ("Go to Definition", "F12", Action::GoToDefinition),
             ("Go to References", "Shift+F12", Action::FindReferences),
             ("Go to Bracket", "Shift+\\", Action::JumpToBracket),
@@ -614,6 +620,7 @@ fn shortcut_action(key: &Key, m: Modifiers) -> Option<Action> {
                 ("d", false) => Some(Action::AddNextOccurrence),
                 ("l", true) => Some(Action::SelectAllOccurrences),
                 ("o", true) => Some(Action::GoToSymbol),
+                ("t", false) => Some(Action::GoToWorkspaceSymbol),
                 (",", false) => Some(Action::OpenSettings),
                 _ => None,
             }
@@ -718,6 +725,8 @@ struct App {
     /// Pending Find All References and Go to Symbol requests.
     references_request: Option<u64>,
     symbols_request: Option<u64>,
+    /// The latest `#` query sent; older answers are dropped.
+    workspace_symbols_request: Option<u64>,
     panel_tab: PanelTab,
     /// The panel's terminal and Claude Code's, each started when first shown.
     /// The panel's terminals (never empty; an unstarted one has no `term`).
@@ -1092,6 +1101,7 @@ impl App {
             definition_request: None,
             references_request: None,
             symbols_request: None,
+            workspace_symbols_request: None,
             git_busy: None,
             confirm_discard: None,
             branch_input: None,
@@ -2565,6 +2575,7 @@ impl App {
                 {
                     self.request_symbols();
                 }
+                self.request_workspace_symbols();
                 self.preview_theme()
             }
             Message::PaletteSubmit => {
@@ -2896,6 +2907,7 @@ impl App {
                 self.request_symbols();
                 task
             }
+            Action::GoToWorkspaceSymbol => self.open_palette("#"),
             Action::FindReferences => {
                 match self.active_client() {
                     Some((client, path, pos)) => {
@@ -3677,6 +3689,19 @@ impl App {
                     palette.symbols = Some(symbols);
                 }
             }
+            LanguageEvent::WorkspaceSymbols(id, found) => {
+                if self.workspace_symbols_request != Some(id) {
+                    return Task::none();
+                }
+                self.workspace_symbols_request = None;
+                if let Some(palette) = self
+                    .palette
+                    .as_mut()
+                    .filter(|p| p.workspace_query().is_some())
+                {
+                    palette.workspace_symbols = Some(found);
+                }
+            }
             LanguageEvent::Completion(id, list) => {
                 if let Some(c) = &mut self.completion
                     && c.request == id
@@ -4066,6 +4091,38 @@ impl App {
 
     /// Ask the active file's server for its outline; without one, `@` shows
     /// "No symbols" instead of loading forever.
+    /// `#` in Quick Open: ask the active file's server (else any running one)
+    /// for the query; each keystroke asks again, as VS Code does.
+    // LIMIT: one server answers; VS Code merges every provider's matches.
+    fn request_workspace_symbols(&mut self) {
+        let Some(palette) = &mut self.palette else {
+            return;
+        };
+        let Some(query) = palette.workspace_query().map(str::to_string) else {
+            return;
+        };
+        palette.workspace_symbols = None;
+        self.workspace_symbols_request = None;
+        let active = self
+            .workspace
+            .active()
+            .and_then(|t| t.path())
+            .and_then(|p| self.lsp_synced.get(p))
+            .map(|(name, _)| *name);
+        let client = match active {
+            Some(name) => self.lsp.get_mut(name),
+            None => self.lsp.values_mut().next(),
+        };
+        match client.filter(|_| !query.is_empty()) {
+            Some(client) => self.workspace_symbols_request = Some(client.workspace_symbols(&query)),
+            None => {
+                if let Some(palette) = &mut self.palette {
+                    palette.workspace_symbols = Some(Vec::new());
+                }
+            }
+        }
+    }
+
     fn request_symbols(&mut self) {
         let request = self
             .active_client()
@@ -4228,6 +4285,7 @@ impl App {
         match target {
             Target::Action(action) => self.perform(action),
             Target::File(path) => self.open(&path),
+            Target::At(path, pos) => self.update_inner(Message::OpenAt(path, pos.line, pos.col)),
             Target::Line(line, col) => {
                 if let Some(tab) = self.workspace.active_mut() {
                     let pos = tab.doc().buffer().char_at(LineCol {
@@ -8450,6 +8508,10 @@ mod tests {
             shortcut_action(&ch("-"), Modifiers::COMMAND),
             Some(Action::ZoomOut)
         );
+        assert_eq!(
+            shortcut_action(&ch("t"), Modifiers::COMMAND),
+            Some(Action::GoToWorkspaceSymbol)
+        );
         // Shift may or may not turn "\\" into "|", depending on the layout.
         for key in ["\\", "|"] {
             assert_eq!(
@@ -9371,6 +9433,39 @@ mod tests {
         let _ = app.update(Message::PaletteInput("@f".into()));
         let _ = app.update(Message::PaletteSubmit);
         assert_eq!(selection_of(&app), 13..13, "line 2, column 4");
+
+        // Go to Symbol in Workspace: `#` with no server running finds nothing;
+        // an answer to the latest query fills the list, and picking opens the file.
+        let _ = app.update(Message::Action(Action::GoToWorkspaceSymbol));
+        let _ = app.update(Message::PaletteInput("#S".into()));
+        let palette = app.palette.as_ref().unwrap();
+        assert_eq!(palette.workspace_symbols, Some(vec![]), "no server");
+        app.workspace_symbols_request = Some(11);
+        app.palette.as_mut().unwrap().workspace_symbols = None;
+        let found = vec![verdigris_application::WorkspaceSymbol {
+            name: "S".into(),
+            container: None,
+            kind: CompletionKind::Type,
+            location: loc("a.rs", 0, 7),
+        }];
+        let _ = app.update(Message::Lsp(
+            "rust",
+            LanguageEvent::WorkspaceSymbols(10, found.clone()),
+        ));
+        assert!(
+            app.palette.as_ref().unwrap().workspace_symbols.is_none(),
+            "stale"
+        );
+        let _ = app.update(Message::Lsp(
+            "rust",
+            LanguageEvent::WorkspaceSymbols(11, found),
+        ));
+        let _ = app.view();
+        let _ = app.update(Message::PaletteSubmit);
+        assert_eq!(
+            (app.workspace.active().unwrap().title(), selection_of(&app)),
+            ("a.rs".into(), 7..7)
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 
