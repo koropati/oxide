@@ -5292,7 +5292,8 @@ impl App {
                 Reload::Conflict => self.log(format!(
                     "{name} changed on disk; your unsaved changes are kept"
                 )),
-                Reload::Missing => self.log(format!("{name} was deleted or can't be read")),
+                // The tab says "(deleted)"; VS Code doesn't notify either.
+                Reload::Missing => {}
             }
         }
         self.explorer.refresh(&paths);
@@ -6473,17 +6474,26 @@ impl App {
                 .file_icons()
                 .zip(tab.path())
                 .and_then(|(icons, path)| icons.file(path));
-            let label = row![
-                file_icon,
-                text(tab.title()).size(13).color(if active {
-                    theme::colors().tab_active_fg
-                } else {
-                    theme::colors().tab_inactive_fg
-                }),
-                close
-            ]
-            .spacing(8)
-            .align_y(Alignment::Center);
+            let fg = if active {
+                theme::colors().tab_active_fg
+            } else {
+                theme::colors().tab_inactive_fg
+            };
+            // VS Code strikes a deleted file's name through and says so.
+            let title: Element<'_, Message> = if tab.is_deleted() {
+                rich_text::<(), _, _, _>([
+                    span(tab.title()).strikethrough(true),
+                    span(" (deleted)"),
+                ])
+                .size(13)
+                .color(fg)
+                .into()
+            } else {
+                text(tab.title()).size(13).color(fg).into()
+            };
+            let label = row![file_icon, title, close]
+                .spacing(8)
+                .align_y(Alignment::Center);
             // tab.activeBorderTop: a 1px accent line over the active tab only (iced
             // borders wrap all four sides, so it is drawn as its own strip).
             let top = container(Space::new().width(Length::Fill).height(1)).style(move |_| {

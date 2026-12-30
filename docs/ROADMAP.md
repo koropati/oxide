@@ -81,7 +81,8 @@ Legenda: ✅ selesai · ⏳ berikutnya · ☐ belum
 - ☐ Terminal lanjutan: mouse reporting untuk program TUI, seleksi yang bertahan saat scroll, split terminal, nama terminal dari proses yang berjalan
 - ✅ File watcher (ADR-0012): tab tanpa perubahan yang belum disimpan mengikuti isi disk (satu edit minimal yang bisa di-undo), Explorer, daftar Quick Open, dan status Git ikut diperbarui; hanya folder yang terlihat yang dipantau, tanpa rekursi
 - ✅ Konflik saat save: file yang berubah di disk sejak dibuka atau disimpan tidak ditimpa diam-diam; bar di atas editor menawarkan Compare (disk ↔ perubahan Anda), Overwrite, dan Revert; File: Revert File
-- ☐ Penanda tab "(deleted)", dialog file native
+- ✅ Penanda tab "(deleted)" seperti VS Code: file yang dihapus di disk tetap terbuka dengan nama dicoret, tanpa jadi "belum disimpan"; hilang saat file kembali (mis. git checkout) atau disimpan ulang
+- ☐ Dialog file native
 - ✅ Syntax highlighting tree-sitter (Rust, TOML, JSON, Python, JS/JSX, TS/TSX, Bash) dengan warna token VS Code, per jendela layar ([ADR-0004](adr/0004-syntax-highlighting.md)); ketik 6,4 ms/frame
 - ✅ Regresi scroll diperbaiki: 89,5 → 20,8 ms/frame di 1080p (editor lama 18,3 ms). Penyebab: dua lapisan latar penuh di bawah teks yang di-scroll; renderer CPU mengisinya ulang tiap frame. Latar editor kini jadi warna dasar jendela (tema)
 - ✅ Scroll ~6× lebih cepat ([ADR-0013](adr/0013-scroll-performance.md)): 34 → 5,9 ms/frame. Baris yang terlihat menyimpan hasil shaping-nya per nomor baris (widget `lines`, menggantikan `keyed_column` yang mencocokkan state berdasarkan posisi). `iced_tiny_skia` di-vendor dengan tiga patch: glyph kosong di-cache, clip mask hanya dihapus di bagian yang terakhir diisi, dan quad/border persegi yang terpotong diisi tanpa mask. Jendela normal (dengan strip resize) kini sama cepat dengan fullscreen

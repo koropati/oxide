@@ -19,6 +19,8 @@ pub struct Tab {
     /// Fingerprint of the file as last read or written here; a save finding
     /// something else on disk is a conflict.
     disk: Option<u64>,
+    /// The file was gone (or unreadable) when last looked for; VS Code's "(deleted)".
+    deleted: bool,
 }
 
 impl Tab {
@@ -36,6 +38,11 @@ impl Tab {
 
     pub fn is_viewer(&self) -> bool {
         self.viewer
+    }
+
+    /// Its file was deleted on disk; saving writes it again.
+    pub fn is_deleted(&self) -> bool {
+        self.deleted
     }
 
     pub fn doc_mut(&mut self) -> &mut Document {
@@ -86,6 +93,7 @@ fn write(fs: &impl FileSystem, path: &Path, tab: &mut Tab) -> Result<(), FileErr
         })?;
     tab.saved_version = tab.doc.version();
     tab.disk = Some(fingerprint(&bytes));
+    tab.deleted = false;
     Ok(())
 }
 
@@ -95,8 +103,10 @@ fn reload_tab(tab: &mut Tab, fs: &impl FileSystem, force: bool) -> Reload {
         return Reload::Unchanged;
     };
     let Ok((disk, print)) = open_fingerprinted(fs, &path) else {
+        tab.deleted = true;
         return Reload::Missing;
     };
+    tab.deleted = false;
     let (old, new) = (tab.doc.buffer().to_string(), disk.buffer().to_string());
     if old == new {
         // The disk caught up with the tab (or someone wrote the same text).
@@ -189,6 +199,7 @@ impl Workspace {
             saved_version: 0,
             viewer: false,
             disk: Some(disk),
+            deleted: false,
         });
         Ok(())
     }
@@ -210,6 +221,7 @@ impl Workspace {
             saved_version: 0,
             viewer: true,
             disk: None,
+            deleted: false,
         });
     }
 
@@ -221,6 +233,7 @@ impl Workspace {
             saved_version: 0,
             viewer: false,
             disk: None,
+            deleted: false,
         });
     }
 
@@ -401,6 +414,29 @@ mod tests {
 
     fn titles(w: &Workspace) -> Vec<String> {
         w.tabs().iter().map(Tab::title).collect()
+    }
+
+    #[test]
+    fn a_deleted_file_marks_its_tab_until_it_is_back_or_saved() {
+        let fs = fs_with(&[("a.rs", "a")]);
+        let mut w = Workspace::default();
+        w.open(&fs, Path::new("a.rs")).unwrap();
+        let deleted = |w: &Workspace| w.tabs()[0].is_deleted();
+        assert!(!deleted(&w));
+        fs.0.borrow_mut().remove(Path::new("a.rs"));
+        assert_eq!(w.reload(&fs, Path::new("a.rs")), Reload::Missing);
+        assert!(deleted(&w) && !w.tabs()[0].is_dirty(), "kept, not dirty");
+        // It comes back (git checkout): the mark goes.
+        fs.write_atomic(Path::new("a.rs"), b"a").unwrap();
+        w.reload(&fs, Path::new("a.rs"));
+        assert!(!deleted(&w));
+        // Deleted again, then saved: the file is written anew.
+        fs.0.borrow_mut().remove(Path::new("a.rs"));
+        w.reload(&fs, Path::new("a.rs"));
+        assert!(deleted(&w));
+        w.save_active(&fs).unwrap();
+        assert!(!deleted(&w));
+        assert_eq!(fs.read(Path::new("a.rs")).unwrap(), b"a");
     }
 
     #[test]
