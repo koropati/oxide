@@ -55,6 +55,18 @@ Legenda: ✅ selesai · ⏳ berikutnya · ☐ belum
 - ☐ Split lanjutan: grid campuran (kanan dan bawah sekaligus), drag tab antar group, ukuran group bisa di-drag, kursor terpisah per group
 - ✅ Pulihkan sesi per folder seperti VS Code: file yang terbuka beserta kursornya, scroll file aktif, folder Explorer yang terbuka, layout (side bar, panel, secondary side bar, status bar, ukuran); disimpan saat jendela ditutup di `sessions.json` (30 folder terakhir)
 - ☐ Sesi lanjutan: split group dan scroll semua tab, hot exit (perubahan yang belum disimpan ikut dipulihkan), ukuran jendela
+- ✅ Settings seperti VS Code:
+  - **Editor Settings** (Ctrl+,): pencarian, kategori, kontrol per jenis, tanda "modified", Reset, dan Open Settings (JSON).
+  - **Pengaturan yang berlaku** (`settings.json`, kunci VS Code):
+    - `editor.tabSize`, `editor.insertSpaces`, `editor.autoClosingBrackets`;
+    - `files.autoSave` (afterDelay / onFocusChange) dan `files.autoSaveDelay`;
+    - `files.trimTrailingWhitespace`, `files.insertFinalNewline`;
+    - `workbench.colorTheme`, `workbench.iconTheme`, `workbench.sideBar.location`, `workbench.statusBar.visible`;
+    - `window.restoreWindows` dan pengaturan AI chat.
+  - **`settings.json` yang diedit di luar** langsung diterapkan.
+  - **Layout** disimpan ~1 detik setelah berubah, dan layout terakhir dipakai juga untuk file tunggal dan folder baru.
+  - **Menu Accounts** (GitHub CLI, identitas Git, Claude Code, AI chat) dan **menu Manage (⚙)** di bawah activity bar.
+- ☐ Settings lanjutan: `editor.fontSize`/font family, word wrap, keybindings (Keyboard Shortcuts), settings per workspace (`.vscode/settings.json`), Settings Sync
 - ✅ Terminal terintegrasi ([ADR-0008](adr/0008-integrated-terminal.md)): shell login di pseudo-terminal (ConPTY di Windows), tab TERMINAL di panel (Ctrl+`), warna ANSI/256/truecolor dari tema, ukuran mengikuti panel, scrollback, paste Ctrl+Shift+V, di-spawn saat pertama dibuka
 - ✅ View Claude Code: CLI `claude` di terminal secondary side bar ([ADR-0008](adr/0008-integrated-terminal.md))
 - ✅ Panel Claude Code seperti ekstensi VS Code ([ADR-0010](adr/0010-claude-code-panel.md)): CLI `claude` lewat stream-json, kartu tool, pertanyaan izin, mode, model, konteks file/seleksi, riwayat sesi dan resume

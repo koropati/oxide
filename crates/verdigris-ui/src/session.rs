@@ -1,6 +1,8 @@
 //! Reopening a folder as it was left, as VS Code does: open files with their
 //! cursor and scroll, open Explorer folders, and the layout. One
-//! `sessions.json` next to settings.json holds the most recent folders.
+//! `sessions.json` next to settings.json holds the most recent folders, and
+//! the last layout of any window: what a folder seen for the first time, or a
+//! single file, opens with.
 
 use std::path::{Path, PathBuf};
 
@@ -61,16 +63,7 @@ impl Session {
             })).collect::<Vec<_>>(),
             "active": self.active,
             "expanded": self.expanded.iter().map(|p| path(p)).collect::<Vec<_>>(),
-            "layout": {
-                "sidebar": l.sidebar,
-                "sidebarRight": l.sidebar_right,
-                "sidebarWidth": l.sidebar_width,
-                "panel": l.panel,
-                "panelHeight": l.panel_height,
-                "secondary": l.secondary,
-                "secondaryWidth": l.secondary_width,
-                "statusBar": l.status_bar,
-            },
+            "layout": layout_json(l),
         })
     }
 
@@ -99,34 +92,84 @@ impl Session {
             .flatten()
             .filter_map(|p| Some(p.as_str()?.into()))
             .collect();
-        let l = v.get("layout").cloned().unwrap_or_default();
-        let flag = |k: &str, d: bool| l.get(k).and_then(Value::as_bool).unwrap_or(d);
-        let size = |k: &str, d: f32| l.get(k).and_then(Value::as_f64).map_or(d, |n| n as f32);
         Self {
             files,
             active: num(v, "active"),
             expanded,
-            layout: Layout {
-                sidebar: flag("sidebar", layout.sidebar),
-                sidebar_right: flag("sidebarRight", layout.sidebar_right),
-                sidebar_width: size("sidebarWidth", layout.sidebar_width),
-                panel: flag("panel", layout.panel),
-                panel_height: size("panelHeight", layout.panel_height),
-                secondary: flag("secondary", layout.secondary),
-                secondary_width: size("secondaryWidth", layout.secondary_width),
-                status_bar: flag("statusBar", layout.status_bar),
-            },
+            layout: layout_from(v.get("layout"), layout),
         }
     }
 }
 
-fn read_all(file: &Path) -> Map<String, Value> {
+fn layout_json(l: &Layout) -> Value {
+    json!({
+        "sidebar": l.sidebar,
+        "sidebarRight": l.sidebar_right,
+        "sidebarWidth": l.sidebar_width,
+        "panel": l.panel,
+        "panelHeight": l.panel_height,
+        "secondary": l.secondary,
+        "secondaryWidth": l.secondary_width,
+        "statusBar": l.status_bar,
+    })
+}
+
+/// A stored layout; what is missing or mistyped keeps `layout`'s value.
+fn layout_from(v: Option<&Value>, layout: Layout) -> Layout {
+    let l = v.cloned().unwrap_or_default();
+    let flag = |k: &str, d: bool| l.get(k).and_then(Value::as_bool).unwrap_or(d);
+    let size = |k: &str, d: f32| l.get(k).and_then(Value::as_f64).map_or(d, |n| n as f32);
+    Layout {
+        sidebar: flag("sidebar", layout.sidebar),
+        sidebar_right: flag("sidebarRight", layout.sidebar_right),
+        sidebar_width: size("sidebarWidth", layout.sidebar_width),
+        panel: flag("panel", layout.panel),
+        panel_height: size("panelHeight", layout.panel_height),
+        secondary: flag("secondary", layout.secondary),
+        secondary_width: size("secondaryWidth", layout.secondary_width),
+        status_bar: flag("statusBar", layout.status_bar),
+    }
+}
+
+/// The whole file: `folders` and the last `layout`.
+fn read_doc(file: &Path) -> Map<String, Value> {
     LocalFs
         .read(file)
         .ok()
         .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
-        .and_then(|v| v.get("folders")?.as_object().cloned())
+        .and_then(|v| v.as_object().cloned())
         .unwrap_or_default()
+}
+
+fn read_all(file: &Path) -> Map<String, Value> {
+    read_doc(file)
+        .get("folders")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default()
+}
+
+fn write_doc(file: &Path, mut doc: Map<String, Value>) -> std::io::Result<()> {
+    doc.insert("version".into(), 1.into());
+    let text = serde_json::to_string_pretty(&doc).map_err(std::io::Error::other)?;
+    if let Some(dir) = file.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    LocalFs.write_atomic(file, text.as_bytes())
+}
+
+/// The last layout of any window, with `layout` filling in what it lacks.
+pub fn load_layout(file: &Path, layout: Layout) -> Option<Layout> {
+    read_doc(file)
+        .get("layout")
+        .map(|l| layout_from(Some(l), layout))
+}
+
+/// Remember `layout` as the last one, for windows that have none of their own.
+pub fn save_layout(file: &Path, layout: &Layout) -> std::io::Result<()> {
+    let mut doc = read_doc(file);
+    doc.insert("layout".into(), layout_json(layout));
+    write_doc(file, doc)
 }
 
 /// The session saved for `root`, with `layout` filling in what it lacks.
@@ -159,12 +202,9 @@ pub fn save(file: &Path, root: &Path, session: &Session, now: u64) -> std::io::R
             all.remove(key);
         }
     }
-    let text = serde_json::to_string_pretty(&json!({ "version": 1, "folders": all }))
-        .map_err(std::io::Error::other)?;
-    if let Some(dir) = file.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    LocalFs.write_atomic(file, text.as_bytes())
+    let mut doc = read_doc(file);
+    doc.insert("folders".into(), Value::Object(all));
+    write_doc(file, doc)
 }
 
 #[cfg(test)]
@@ -218,6 +258,29 @@ mod tests {
             None,
             "the oldest went"
         );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn the_last_layout_is_kept_beside_the_folders() {
+        let dir = std::env::temp_dir().join(format!("verdigris-layout-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let file = dir.join("sessions.json");
+        assert_eq!(load_layout(&file, LAYOUT), None);
+        save(&file, Path::new("/w"), &sample(), 1).unwrap();
+        let wide = Layout {
+            sidebar_width: 420.0,
+            panel: true,
+            ..LAYOUT
+        };
+        save_layout(&file, &wide).unwrap();
+        assert_eq!(load_layout(&file, LAYOUT), Some(wide));
+        assert!(
+            load(&file, Path::new("/w"), LAYOUT).is_some(),
+            "folders kept"
+        );
+        save(&file, Path::new("/x"), &sample(), 2).unwrap();
+        assert_eq!(load_layout(&file, LAYOUT), Some(wide), "layout kept");
         let _ = std::fs::remove_dir_all(dir);
     }
 

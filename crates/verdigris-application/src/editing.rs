@@ -406,6 +406,35 @@ pub(crate) fn pair_around(b: &Buffer, pos: usize) -> bool {
         })
 }
 
+/// Remove spaces and tabs at the end of every line, as one undo step.
+pub(crate) fn trim_trailing_whitespace(doc: &mut Document) -> Result<()> {
+    let b = doc.buffer();
+    let edits = (0..b.len_lines())
+        .filter_map(|line| {
+            let text = b.line_text(line);
+            let kept = text.trim_end_matches([' ', '\t']).chars().count();
+            let len = text.chars().count();
+            let start = line_start(b, line);
+            (kept < len).then(|| Edit::delete(start + kept..start + len))
+        })
+        .collect();
+    doc.apply(Transaction::new(edits)?)
+}
+
+/// End a non-empty document with a line break, if it doesn't already.
+pub(crate) fn insert_final_newline(doc: &mut Document) -> Result<()> {
+    let b = doc.buffer();
+    let len = b.len_chars();
+    let ends_in_break = len > 0 && b.slice(len - 1..len)?.ends_with(['\n', '\r']);
+    if len == 0 || ends_in_break {
+        return Ok(());
+    }
+    let eol = doc.line_ending().as_str();
+    // The cursors stay where they were, not after the new break.
+    let after = doc.selections().clone();
+    doc.apply_selecting(Transaction::new(vec![Edit::insert(len, eol)])?, None, after)
+}
+
 /// Char offset of the first `needle` at or after char `from`, wrapping around.
 fn find_wrapping(text: &str, needle: &str, from: usize) -> Option<usize> {
     let from_byte = text.char_indices().nth(from).map_or(text.len(), |(i, _)| i);
@@ -629,6 +658,25 @@ mod tests {
         let mut d = doc("a b", &[(2, 0)]);
         ty(&mut d, "[");
         assert_eq!((text(&d), sels(&d)), ("[a ]b".into(), vec![(3, 1)]));
+    }
+
+    #[test]
+    fn save_cleanups_trim_and_end_with_a_newline() {
+        let mut d = doc("a  \nb\t\n  \nc", &[(1, 1)]);
+        execute(&mut d, Command::TrimTrailingWhitespace).unwrap();
+        assert_eq!(text(&d), "a\nb\n\nc");
+        assert_eq!(sels(&d), [(1, 1)]);
+        execute(&mut d, Command::InsertFinalNewline).unwrap();
+        assert_eq!(text(&d), "a\nb\n\nc\n");
+        execute(&mut d, Command::InsertFinalNewline).unwrap();
+        assert_eq!(text(&d), "a\nb\n\nc\n", "once");
+        let mut empty = doc("", &[(0, 0)]);
+        execute(&mut empty, Command::InsertFinalNewline).unwrap();
+        assert_eq!(text(&empty), "", "an empty file stays empty");
+        // Without pairs, `(` is just `(`.
+        let mut d = doc("", &[(0, 0)]);
+        execute(&mut d, Command::TypePlain("(".into())).unwrap();
+        assert_eq!(text(&d), "(");
     }
 
     #[test]

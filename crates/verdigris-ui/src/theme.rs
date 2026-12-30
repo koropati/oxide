@@ -304,6 +304,7 @@ pub mod glyph {
     pub const INFO: char = '\u{ea74}';
     pub const GO_TO_FILE: char = '\u{ea94}';
     pub const ACCOUNT: char = '\u{eb99}';
+    pub const SETTINGS_GEAR: char = '\u{eb51}';
     pub const SPARKLE: char = '\u{ec10}';
     pub const SEND: char = '\u{ec0f}';
     pub const STOP_CIRCLE: char = '\u{eba5}';

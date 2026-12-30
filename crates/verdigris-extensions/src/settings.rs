@@ -44,6 +44,36 @@ impl Settings {
         self.values.get(key).and_then(Value::as_str)
     }
 
+    /// Any JSON value (VS Code settings are booleans, numbers and strings).
+    pub fn value(&self, key: &str) -> Option<&Value> {
+        self.values.get(key)
+    }
+
+    pub fn get_bool(&self, key: &str) -> Option<bool> {
+        self.values.get(key).and_then(Value::as_bool)
+    }
+
+    pub fn get_u64(&self, key: &str) -> Option<u64> {
+        self.values.get(key).and_then(Value::as_u64)
+    }
+
+    /// Sets (or with `None` removes) any value; written by `save`.
+    pub fn set_value(&mut self, key: &str, value: Option<Value>) {
+        match value {
+            Some(v) => {
+                self.values.insert(key.to_string(), v);
+            }
+            None => {
+                self.values.remove(key);
+            }
+        }
+    }
+
+    /// Why the file can't be read (and won't be written), if it can't.
+    pub fn broken(&self) -> Option<&str> {
+        self.broken.as_deref()
+    }
+
     /// Sets (or with `None` removes) a string value; written by `save`.
     pub fn set(&mut self, key: &str, value: Option<&str>) {
         match value {
@@ -92,6 +122,25 @@ mod tests {
             std::env::temp_dir().join(format!("verdigris-settings-{}-{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         dir
+    }
+
+    #[test]
+    fn typed_values_round_trip() {
+        let dir = temp("typed");
+        let path = dir.join("settings.json");
+        let mut s = Settings::load(&path);
+        s.set_value("editor.tabSize", Some(Value::from(2)));
+        s.set_value("editor.insertSpaces", Some(Value::from(false)));
+        s.save().unwrap();
+        let mut s = Settings::load(&path);
+        assert_eq!(s.get_u64("editor.tabSize"), Some(2));
+        assert_eq!(s.get_bool("editor.insertSpaces"), Some(false));
+        assert_eq!(s.get_bool("editor.tabSize"), None, "wrong type");
+        s.set_value("editor.tabSize", None);
+        assert_eq!(s.value("editor.tabSize"), None);
+        std::fs::write(&path, "{ nope").unwrap();
+        assert!(Settings::load(&path).broken().is_some());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

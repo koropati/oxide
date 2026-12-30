@@ -524,9 +524,39 @@ pub fn load_transcript(home: &Path, cwd: &Path, id: &str) -> Vec<Event> {
     events
 }
 
+/// The account Claude Code is signed in with (`~/.claude.json`): its email,
+/// or its display name. `None` when it isn't signed in or isn't installed.
+pub fn account(home: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(home.join(".claude.json")).ok()?;
+    let config: Value = serde_json::from_str(&text).ok()?;
+    let account = config.get("oauthAccount")?;
+    ["emailAddress", "displayName"]
+        .iter()
+        .find_map(|key| account.get(key)?.as_str())
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_signed_in_account_comes_from_claude_json() {
+        let home =
+            std::env::temp_dir().join(format!("verdigris-claude-acct-{}", std::process::id()));
+        std::fs::create_dir_all(&home).unwrap();
+        assert_eq!(account(&home), None, "not installed");
+        std::fs::write(home.join(".claude.json"), r#"{"numStartups": 3}"#).unwrap();
+        assert_eq!(account(&home), None, "not signed in");
+        std::fs::write(
+            home.join(".claude.json"),
+            r#"{"oauthAccount": {"emailAddress": "a@b.c", "displayName": "A"}}"#,
+        )
+        .unwrap();
+        assert_eq!(account(&home).as_deref(), Some("a@b.c"));
+        let _ = std::fs::remove_dir_all(home);
+    }
 
     // Lines as the CLI printed them (claude 2.1.354, probed).
     const INIT: &str = r#"{"type":"system","subtype":"init","cwd":"/w","session_id":"ac63","tools":["Read"],"model":"claude-haiku-5-5","permissionMode":"default"}"#;
