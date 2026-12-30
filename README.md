@@ -40,7 +40,8 @@ Brand assets and guidelines: [docs/brand](docs/brand/README.md).
   with Ctrl+Enter / Ctrl+Shift+Enter, sort, join, upper/lower/title case), auto-closing brackets, bracket matching and Go to Bracket (Ctrl+Shift+\\), highlighted
   occurrences of the word or selection under the cursor, Find/Replace with regular expressions
   (Alt+C / Alt+W / Alt+R, `$1` in replacements), Go to Line, grouped undo,
-  `editor.fontSize`, `editor.lineNumbers` (on, off, relative, interval) and `editor.renderWhitespace`.
+  indent guides, `editor.fontSize`, `editor.lineNumbers` (on, off, relative, interval) and
+  `editor.renderWhitespace`.
 - **Workbench:** Explorer, tabs that follow their files on disk (reloaded when changed, marked
   "(deleted)" when removed), split editors, Quick Open (Ctrl+P), Command Palette (Ctrl+Shift+P),
   workspace Search and Replace, Markdown and image previews, an integrated terminal, Settings

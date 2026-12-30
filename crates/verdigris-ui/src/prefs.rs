@@ -78,6 +78,14 @@ pub const DEFS: &[Def] = &[
         default: Fallback::Number(14),
     },
     Def {
+        key: "editor.guides.indentation",
+        category: "Text Editor",
+        title: "Guides: Indentation",
+        description: "Draw vertical lines at each indentation level.",
+        kind: Kind::Bool,
+        default: Fallback::Bool(true),
+    },
+    Def {
         key: "editor.lineNumbers",
         category: "Text Editor",
         title: "Line Numbers",
@@ -281,6 +289,7 @@ pub struct Prefs {
     pub whitespace: Whitespace,
     /// `editor.fontSize`.
     pub font_size: u16,
+    pub indent_guides: bool,
 }
 
 impl std::default::Default for Prefs {
@@ -320,6 +329,7 @@ impl Prefs {
             restore_windows: text("window.restoreWindows") != "none",
             zoom_level: number("window.zoomLevel"),
             font_size: number("editor.fontSize").clamp(6, 100) as u16,
+            indent_guides: flag("editor.guides.indentation"),
             line_numbers: match text("editor.lineNumbers").as_str() {
                 "off" => LineNumbers::Off,
                 "relative" => LineNumbers::Relative,

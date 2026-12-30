@@ -157,6 +157,62 @@ pub struct Options {
     pub line_height: f32,
     pub line_numbers: LineNumbers,
     pub whitespace: Whitespace,
+    /// `editor.tabSize`: where indent guides stand.
+    pub tab_size: usize,
+    /// The glyph indent guides are drawn with; `None` draws none.
+    pub guide: Option<char>,
+}
+
+/// A glyph that draws an indent guide and is exactly one cell wide in the
+/// editor font, so the text after it stays on the grid; `None` if neither is.
+pub fn guide_glyph(font_size: f32, char_width: f32) -> Option<char> {
+    ['\u{258f}', '\u{2502}'].into_iter().find(|&g| {
+        let ten: String = std::iter::repeat_n(g, 10).collect();
+        (text_width(&ten, font_size, Font::MONOSPACE) / 10.0 - char_width).abs() < 0.01
+    })
+}
+
+/// Leading whitespace of a line: its width in cells (tabs as 4, as drawn) and
+/// in chars.
+fn leading(chars: &[char]) -> (usize, usize) {
+    let lead = chars.iter().take_while(|c| matches!(c, ' ' | '\t')).count();
+    let cols = chars[..lead]
+        .iter()
+        .map(|&c| if c == '\t' { 4 } else { 1 })
+        .sum();
+    (cols, lead)
+}
+
+/// Chars of the leading whitespace `lead` that start a guide: those at a
+/// multiple of `tab` cells, left of `limit`.
+fn guide_chars(lead: &[char], tab: usize, limit: usize) -> Vec<usize> {
+    let mut col = 0;
+    let mut out = Vec::new();
+    for (i, &c) in lead.iter().enumerate() {
+        if col >= limit {
+            break;
+        }
+        if col % tab == 0 {
+            out.push(i);
+        }
+        col += if c == '\t' { 4 } else { 1 };
+    }
+    out
+}
+
+/// The indentation a blank line's guides follow: the deeper of the nearest
+/// non-blank lines above and below, so a block's guides run through its gaps.
+// LIMIT: looks 100 lines each way; VS Code walks the whole indentation block.
+fn blank_indent(doc: &Document, line: usize) -> usize {
+    let b = doc.buffer();
+    let indent = |l: usize| {
+        let chars: Vec<char> = b.line_text(l).chars().collect();
+        let (cols, lead) = leading(&chars);
+        (lead < chars.len()).then_some(cols)
+    };
+    let up = (line.saturating_sub(100)..line).rev().find_map(indent);
+    let down = (line + 1..b.len_lines().min(line + 101)).find_map(indent);
+    up.unwrap_or(0).max(down.unwrap_or(0))
 }
 
 /// What the editor draws besides the text. Only read while the widgets are
@@ -500,6 +556,11 @@ pub fn view<'a, M: Clone + 'a>(
                         }),
                         word_bg,
                         whitespace: opts.whitespace,
+                        blank_indent: if opts.guide.is_some() && is_blank(doc, line) {
+                            blank_indent(doc, line)
+                        } else {
+                            0
+                        },
                     },
                     &colors,
                     opts,
@@ -561,6 +622,8 @@ struct LineMarks<'m> {
     words: &'m [std::ops::Range<usize>],
     word_bg: iced::Color,
     whitespace: Whitespace,
+    /// A blank line's guide indentation (see `blank_indent`).
+    blank_indent: usize,
 }
 
 /// One visual line. Selection edges and token boundaries split it into spans of
@@ -581,6 +644,7 @@ fn render_line<'a, M: 'a>(
         words,
         word_bg,
         whitespace,
+        blank_indent,
     } = *marks;
     let buffer = doc.buffer();
     let start = buffer.char_at(LineCol { line, col: 0 });
@@ -599,6 +663,14 @@ fn render_line<'a, M: 'a>(
         Vec::new() // the common case: nothing to look for
     } else {
         visible_whitespace(&chars, whitespace)
+    };
+    let (lead_cols, lead) = leading(&chars);
+    let blank = lead == chars.len();
+    let tab = opts.tab_size.max(1);
+    let guide_limit = if blank { blank_indent } else { lead_cols };
+    let guides = match opts.guide {
+        Some(_) => guide_chars(&chars[..lead], tab, guide_limit),
+        None => Vec::new(),
     };
 
     let mut cuts = vec![0, chars.len()];
@@ -621,6 +693,7 @@ fn render_line<'a, M: 'a>(
     {
         cuts.extend([range.start.min(chars.len()), range.end.min(chars.len())]);
     }
+    cuts.extend(guides.iter().flat_map(|&g| [g, g + 1]));
     cuts.sort_unstable();
     cuts.dedup();
 
@@ -648,17 +721,27 @@ fn render_line<'a, M: 'a>(
             .map_or(colors.editor_fg, |(_, k)| colors.token(*k));
         let shown = shown_ws.iter().any(|r| r.start <= cut && next <= r.end)
             && (whitespace != Whitespace::Selection || selected);
+        let guide = opts
+            .guide
+            .filter(|_| next == cut + 1 && guides.binary_search(&cut).is_ok());
         // LIMIT: tabs drawn as 4 cells; carets stay right because cuts are char-based.
         let mut piece = String::with_capacity(next - cut);
         for &c in &chars[cut..next] {
-            match (c, shown) {
-                ('\t', true) => piece.push_str("\u{2192}   "),
-                ('\t', false) => piece.push_str("    "),
-                (' ', true) => piece.push('\u{b7}'),
+            match (c, shown, guide) {
+                ('\t', _, Some(g)) => piece.extend([g, ' ', ' ', ' ']),
+                (_, _, Some(g)) => piece.push(g),
+                ('\t', true, None) => piece.push_str("\u{2192}   "),
+                ('\t', false, None) => piece.push_str("    "),
+                (' ', true, None) => piece.push('\u{b7}'),
                 _ => piece.push(c),
             }
         }
-        let segment = span(piece).color(if shown { colors.whitespace } else { color });
+        let fg = match (guide, shown) {
+            (Some(_), _) => colors.indent_guide,
+            (None, true) => colors.whitespace,
+            (None, false) => color,
+        };
+        let segment = span(piece).color(fg);
         // The most severe diagnostic over this piece draws its line under it.
         let squiggle = squiggles
             .iter()
@@ -691,8 +774,28 @@ fn render_line<'a, M: 'a>(
             segment
         });
     }
+    // A blank line shorter than its block still shows the block's guides.
+    if let (true, Some(g)) = (blank, opts.guide) {
+        let mut col = lead_cols;
+        let mut extra = String::new();
+        for target in (lead_cols.next_multiple_of(tab)..guide_limit).step_by(tab) {
+            extra.extend(std::iter::repeat_n(' ', target - col));
+            extra.push(g);
+            col = target + 1;
+        }
+        if !extra.is_empty() {
+            spans.push(span(extra).color(colors.indent_guide));
+        }
+    }
     pieces.push(paragraph(spans, opts));
     row(pieces).height(opts.line_height).into()
+}
+
+fn is_blank(doc: &Document, line: usize) -> bool {
+    doc.buffer()
+        .line_text(line)
+        .chars()
+        .all(|c| c == ' ' || c == '\t')
 }
 
 fn paragraph<'a, M: 'a>(spans: Vec<text::Span<'a, (), Font>>, opts: Options) -> Element<'a, M> {
@@ -811,6 +914,8 @@ mod tests {
             line_height: LINE_HEIGHT,
             line_numbers: LineNumbers::On,
             whitespace: Whitespace::None,
+            tab_size: 4,
+            guide: None,
         };
         let at = |x: f32, y: f32| offset_at(&doc, Point::new(x, y), opts);
         let x = |col: f32| (gutter_cols(3, LineNumbers::On) as f32 + col) * 10.0;
@@ -826,6 +931,33 @@ mod tests {
         };
         assert_eq!(offset_at(&doc, Point::new(70.0, 5.0), off), 3);
         assert_eq!(cell_origin(&doc, 3, off), Point::new(70.0, 0.0));
+    }
+
+    #[test]
+    fn indent_guides_stand_at_each_level() {
+        let chars = |s: &str| s.chars().collect::<Vec<char>>();
+        assert_eq!(leading(&chars("    x")), (4, 4));
+        assert_eq!(leading(&chars("\t  x")), (6, 3));
+        assert_eq!(leading(&chars("")), (0, 0));
+        let lead = chars("        ");
+        assert_eq!(guide_chars(&lead, 4, 8), [0, 4]);
+        assert_eq!(guide_chars(&lead, 4, 5), [0, 4]);
+        assert_eq!(guide_chars(&lead, 4, 4), [0], "none where the text starts");
+        assert_eq!(guide_chars(&lead, 2, 8), [0, 2, 4, 6]);
+        assert_eq!(guide_chars(&chars("\t\t"), 4, 8), [0, 1]);
+        // Blank lines follow the deeper neighbour, so a block's guides run through.
+        let doc = Document::new("fn a() {\n    x;\n\n        y;\n\n}\n");
+        assert_eq!(blank_indent(&doc, 2), 8);
+        assert_eq!(blank_indent(&doc, 4), 8);
+        assert_eq!(blank_indent(&Document::new("\n\n"), 0), 0);
+        // The system's monospace font draws one of the glyphs one cell wide.
+        let cell = measure_char_width(FONT_SIZE);
+        assert!(guide_glyph(FONT_SIZE, cell).is_some());
+        assert_eq!(
+            guide_glyph(FONT_SIZE, cell + 1.0),
+            None,
+            "never off the grid"
+        );
     }
 
     #[test]

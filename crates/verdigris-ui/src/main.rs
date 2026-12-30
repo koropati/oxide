@@ -955,6 +955,8 @@ struct App {
     /// terminal's (at the default font size) and the editor's (at `editor.fontSize`).
     char_width: f32,
     editor_char_width: f32,
+    /// The indent guide glyph that fits the editor's cell (`editor::guide_glyph`).
+    guide_glyph: Option<char>,
     /// Left edge of each menu title, where its dropdown opens.
     menu_x: [f32; MENUS.len()],
     highlighter: TreeSitter,
@@ -1284,6 +1286,7 @@ impl App {
             height: 1200.0,
             char_width: editor::measure_char_width(editor::FONT_SIZE),
             editor_char_width: editor::measure_char_width(editor::FONT_SIZE),
+            guide_glyph: None,
             menu_x: menu_offsets(),
             highlighter: TreeSitter::default(),
             highlights: Default::default(),
@@ -1301,6 +1304,8 @@ impl App {
         }
         app.prefs = app.read_prefs();
         app.editor_char_width = editor::measure_char_width(f32::from(app.prefs.font_size));
+        app.guide_glyph =
+            editor::guide_glyph(f32::from(app.prefs.font_size), app.editor_char_width);
         let mut restore = Task::none();
         if let Some(sessions) = app.config.sessions.clone() {
             // The last layout of any window, then the folder's own over it.
@@ -5424,6 +5429,8 @@ impl App {
             char_width: self.editor_char_width,
             font_size,
             line_height: editor::line_height_for(font_size),
+            tab_size: self.prefs.tab_size,
+            guide: self.guide_glyph.filter(|_| self.prefs.indent_guides),
             line_numbers: self.prefs.line_numbers,
             whitespace: self.prefs.whitespace,
         }
@@ -5460,7 +5467,9 @@ impl App {
     fn apply_prefs(&mut self) {
         let new = self.read_prefs();
         if new.font_size != self.prefs.font_size {
-            self.editor_char_width = editor::measure_char_width(f32::from(new.font_size));
+            let size = f32::from(new.font_size);
+            self.editor_char_width = editor::measure_char_width(size);
+            self.guide_glyph = editor::guide_glyph(size, self.editor_char_width);
         }
         if new.sidebar_right != self.prefs.sidebar_right {
             self.sidebar_right = new.sidebar_right;
