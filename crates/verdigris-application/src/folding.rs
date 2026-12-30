@@ -162,8 +162,7 @@ fn set_and_place(doc: &mut Document, folds: Vec<Range<usize>>) -> Result<()> {
 }
 
 /// After anything else: a fold hiding a cursor opens (VS Code reveals the
-/// cursor, as after Go to Line or a search).
-// LIMIT: moving the cursor down into a fold opens it; VS Code jumps over it.
+/// cursor, as after Go to Line or a search; Up/Down jump over folds instead).
 pub(crate) fn reveal_cursors(doc: &mut Document) {
     let hides = |f: &Range<usize>| {
         doc.selections()

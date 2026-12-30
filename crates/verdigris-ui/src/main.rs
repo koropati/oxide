@@ -1145,6 +1145,8 @@ struct App {
     /// Cursor Undo: earlier cursors of the active tab (oldest first) while its
     /// text stays the same, and the cursors seen last: (tab, version, ranges).
     cursor_history: Vec<Ranges>,
+    /// Shift+Alt+drag: where the column selection started (line, visual column).
+    box_from: Option<(usize, usize)>,
     cursor_seen: Option<(u64, u64, Ranges)>,
     /// The folder's `.vscode/settings.json`, over the user's; `None` for a single file.
     workspace_settings: Option<UserSettings>,
@@ -1511,6 +1513,7 @@ impl App {
             expand_history: Vec::new(),
             expanded: None,
             cursor_history: Vec::new(),
+            box_from: None,
             cursor_seen: None,
             workspace_settings: None,
             prefs: prefs::Prefs::default(),
@@ -2091,8 +2094,13 @@ impl App {
                     return self.run(Command::ToggleFold(line));
                 }
                 let pos = editor::offset_at(tab.doc(), point, self.editor_options());
+                // Shift+Alt+drag selects a column (box), as in VS Code.
+                self.box_from = (modifiers.alt() && modifiers.shift())
+                    .then(|| editor::grid_at(tab.doc(), point, self.editor_options()));
                 // VS Code: Alt+Click adds a cursor (Option on macOS), Shift+Click extends.
-                let cmd = if modifiers.alt() {
+                let cmd = if self.box_from.is_some() {
+                    Command::SetCursor(pos)
+                } else if modifiers.alt() {
                     Command::AddCursor(pos)
                 } else if modifiers.shift() {
                     Command::SelectTo(pos)
@@ -2105,6 +2113,11 @@ impl App {
                 let Some(tab) = self.workspace.active() else {
                     return Task::none();
                 };
+                if let Some(from) = self.box_from {
+                    let to = editor::grid_at(tab.doc(), point, self.editor_options());
+                    let ranges = editor::box_selection(tab.doc(), from, to);
+                    return self.run(Command::Select(ranges));
+                }
                 let pos = editor::offset_at(tab.doc(), point, self.editor_options());
                 self.run(Command::SelectTo(pos))
             }
@@ -10948,6 +10961,33 @@ mod tests {
         LocalFs.write_atomic(&path, b"saved").unwrap();
         let batch = rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
         assert!(batch.contains(&path), "{batch:?}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn shift_alt_drag_selects_a_column() {
+        let (dir, mut app, _) = split_app("boxsel", &[("a.rs", "abcd\nefgh\nij\n")]);
+        let opts = app.editor_options();
+        let gutter = 7.0; // "  1    ": three digits and four of padding
+        let at = |line: f32, col: f32| {
+            iced::Point::new(
+                (gutter + col) * opts.char_width,
+                (line + 0.5) * opts.line_height,
+            )
+        };
+        let _ = app.update(Message::EditorPress(
+            0,
+            at(0.0, 1.0),
+            Modifiers::SHIFT | Modifiers::ALT,
+        ));
+        let _ = app.update(Message::EditorDrag(at(2.0, 3.0)));
+        let doc = app.workspace.active().unwrap().doc();
+        let got: Vec<_> = doc.selections().iter().map(|s| s.range()).collect();
+        assert_eq!(got, [1..3, 6..8, 11..12], "the short last line to its end");
+        // A plain press ends it: dragging selects text again.
+        let _ = app.update(Message::EditorPress(0, at(0.0, 0.0), Modifiers::empty()));
+        let _ = app.update(Message::EditorDrag(at(1.0, 2.0)));
+        assert_eq!(selection_of(&app), 0..7);
         let _ = std::fs::remove_dir_all(dir);
     }
 
