@@ -255,17 +255,20 @@ pub struct Prefs {
 
 impl std::default::Default for Prefs {
     fn default() -> Self {
-        Self::read(None)
+        Self::read(&[])
     }
 }
 
 impl Prefs {
-    /// From settings.json; `None` (tests, no config dir) gives the defaults.
-    pub fn read(settings: Option<&Settings>) -> Self {
-        let get = |key: &str| match (settings, def(key)) {
-            (Some(s), Some(d)) => effective(s, d),
-            (None, Some(d)) => d.default.value(),
-            (_, None) => Value::Null,
+    /// From settings files, the first one holding a valid value winning
+    /// (workspace before user, as in VS Code); none gives the defaults.
+    pub fn read(layers: &[&Settings]) -> Self {
+        let get = |key: &str| match def(key) {
+            Some(d) => layers
+                .iter()
+                .find_map(|s| s.value(d.key).and_then(|v| valid(d, v)))
+                .unwrap_or_else(|| d.default.value()),
+            None => Value::Null,
         };
         let text = |key: &str| get(key).as_str().unwrap_or_default().to_string();
         let number = |key: &str| get(key).as_i64().unwrap_or(0);
@@ -344,11 +347,25 @@ mod tests {
                 "workbench.sideBar.location": "right", "files.autoSaveDelay": 5,
                 "editor.autoClosingBrackets": "sometimes", "unknown.key": 1}"#,
         );
-        let p = Prefs::read(Some(&s));
+        let p = Prefs::read(&[&s]);
         assert_eq!((p.tab_size, p.indent_unit()), (2, "\t".to_string()));
         assert_eq!(p.auto_save, AutoSave::AfterDelay);
         assert!(p.sidebar_right);
         assert_eq!(p.auto_save_delay_ms, 1000, "below the minimum: the default");
         assert!(p.auto_closing, "not a listed choice: the default");
+    }
+
+    #[test]
+    fn workspace_settings_win_over_user_settings() {
+        let user = settings(r#"{"editor.tabSize": 2, "files.autoSave": "afterDelay"}"#);
+        let workspace = settings(r#"{"editor.tabSize": 8, "files.autoSave": "sometimes"}"#);
+        let p = Prefs::read(&[&workspace, &user]);
+        assert_eq!(p.tab_size, 8);
+        assert_eq!(
+            p.auto_save,
+            AutoSave::AfterDelay,
+            "invalid there: the user's"
+        );
+        assert_eq!(Prefs::read(&[&workspace]).auto_save, AutoSave::Off);
     }
 }

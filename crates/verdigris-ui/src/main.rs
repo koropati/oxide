@@ -821,6 +821,8 @@ struct App {
     session_file: Option<PathBuf>,
     /// settings.json as last read, and the settings in effect from it.
     user_settings: UserSettings,
+    /// The folder's `.vscode/settings.json`, over the user's; `None` for a single file.
+    workspace_settings: Option<UserSettings>,
     prefs: prefs::Prefs,
     /// The Settings editor (Ctrl+,), when open over the editor.
     settings_ui: Option<settings_view::State>,
@@ -1156,6 +1158,7 @@ impl App {
             watch_wanted: Default::default(),
             session_file: None,
             user_settings: UserSettings::load(Path::new("")),
+            workspace_settings: None,
             prefs: prefs::Prefs::default(),
             settings_ui: None,
             corner: None,
@@ -1183,7 +1186,10 @@ impl App {
         if let Some(path) = app.config.settings.clone() {
             app.user_settings = UserSettings::load(&path);
         }
-        app.prefs = prefs::Prefs::read(Some(&app.user_settings));
+        if file.is_none() {
+            app.workspace_settings = Some(UserSettings::load(&app.workspace_settings_path()));
+        }
+        app.prefs = app.read_prefs();
         let mut restore = Task::none();
         if let Some(sessions) = app.config.sessions.clone() {
             // The last layout of any window, then the folder's own over it.
@@ -5175,6 +5181,20 @@ impl App {
         self.reload_settings();
     }
 
+    fn workspace_settings_path(&self) -> PathBuf {
+        self.explorer.root().join(".vscode").join("settings.json")
+    }
+
+    /// The settings in effect: the folder's over the user's.
+    // LIMIT: the Settings editor and the theme pickers edit user settings only;
+    // VS Code also has a Workspace tab, and reads themes from the workspace too.
+    fn read_prefs(&self) -> prefs::Prefs {
+        match &self.workspace_settings {
+            Some(w) => prefs::Prefs::read(&[w, &self.user_settings]),
+            None => prefs::Prefs::read(&[&self.user_settings]),
+        }
+    }
+
     /// settings.json changed (here or elsewhere): read it, and apply what changed.
     fn reload_settings(&mut self) {
         if let Some(path) = &self.config.settings {
@@ -5186,7 +5206,7 @@ impl App {
     /// Settings that are also layout follow the file only when they change in
     /// it, so the menu toggles (which write them) and the file agree.
     fn apply_prefs(&mut self) {
-        let new = prefs::Prefs::read(Some(&self.user_settings));
+        let new = self.read_prefs();
         if new.sidebar_right != self.prefs.sidebar_right {
             self.sidebar_right = new.sidebar_right;
         }
@@ -5293,6 +5313,10 @@ impl App {
         if self.repo.is_some() {
             dirs.insert(self.explorer.root().join(".git"));
         }
+        let vscode = self.explorer.root().join(".vscode");
+        if self.workspace_settings.is_some() && vscode.is_dir() {
+            dirs.insert(vscode);
+        }
         if dirs != self.watch_wanted {
             watcher.watch_dirs(dirs.clone());
             self.watch_wanted = dirs;
@@ -5315,6 +5339,11 @@ impl App {
             && paths.contains(&file)
         {
             settings = self.settings_changed_on_disk();
+        }
+        let workspace_file = self.workspace_settings_path();
+        if self.workspace_settings.is_some() && paths.contains(&workspace_file) {
+            self.workspace_settings = Some(UserSettings::load(&workspace_file));
+            self.apply_prefs();
         }
         let root = self.explorer.root().to_path_buf();
         let paths: Vec<PathBuf> = paths
@@ -9245,6 +9274,40 @@ mod tests {
     fn selection_of(app: &App) -> std::ops::Range<usize> {
         let doc = app.workspace.active().unwrap().doc();
         doc.selections().as_slice().last().unwrap().range()
+    }
+
+    #[test]
+    fn a_folders_vscode_settings_apply_over_the_users() {
+        let dir = std::env::temp_dir().join(format!("verdigris-ui-ws-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join(".vscode")).unwrap();
+        let file = dir.join(".vscode/settings.json");
+        std::fs::write(&file, r#"{"editor.tabSize": 2}"#).unwrap();
+        let boot = |path: PathBuf| {
+            App::boot(
+                Config {
+                    path: Some(path),
+                    ..Config::default()
+                },
+                Instant::now(),
+            )
+            .0
+        };
+        let mut app = boot(dir.clone());
+        assert_eq!(app.prefs.tab_size, 2);
+        // Edited (here or elsewhere): applied at once; removed: the user's again.
+        std::fs::write(&file, r#"{"editor.tabSize": 3}"#).unwrap();
+        let _ = app.update(Message::FilesChanged(vec![file.clone()]));
+        assert_eq!(app.prefs.tab_size, 3);
+        assert!(app.watch_wanted.contains(&dir.join(".vscode")), "watched");
+        std::fs::remove_file(&file).unwrap();
+        let _ = app.update(Message::FilesChanged(vec![file.clone()]));
+        assert_eq!(app.prefs.tab_size, 4);
+        // A single file doesn't read the folder's settings.
+        std::fs::write(&file, r#"{"editor.tabSize": 2}"#).unwrap();
+        std::fs::write(dir.join("a.rs"), "").unwrap();
+        assert_eq!(boot(dir.join("a.rs")).prefs.tab_size, 4);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
