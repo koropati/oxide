@@ -57,7 +57,8 @@ Legenda: ✅ selesai · ⏳ berikutnya · ☐ belum
   - **highlight kemunculan:** kata di kursor (`editor.wordHighlightBackground`, kata utuh) dan teks yang diseleksi (`editor.selectionHighlightBackground`), dihitung hanya untuk baris yang terlihat
 - ✅ `editor.lineNumbers` (on/off/relative/interval; relative menampilkan nomor asli di baris kursor) dan `editor.renderWhitespace` (none/boundary/selection/trailing/all, default `selection` seperti VS Code; spasi `·`, tab `→`, warna `editorWhitespace.foreground`); klik dan posisi caret mengikuti lebar gutter
 - ☐ Bracket lanjutan: bracket pair colorization, indent guide, match di setiap kursor, abaikan bracket di string/komentar
-- ☐ Find lanjutan: regex, preserve case, cari di dalam seleksi, riwayat pencarian
+- ✅ Find dengan regex ([ADR-0014](adr/0014-regex-find.md)): toggle Use Regular Expression, Alt+C/Alt+W/Alt+R (juga saat mengetik di input find), Match Case dan Whole Word tetap berlaku, `^`/`$` per baris, Replace dan Replace All mengekspansi `$0`/`$1`/`${name}`, `\n`, `\t`; pola tidak valid = tidak ada hasil; waktu linear (crate `regex`)
+- ☐ Find lanjutan: preserve case, cari di dalam seleksi, riwayat pencarian, regex di Search workspace
 - ☐ Split lanjutan: grid campuran (kanan dan bawah sekaligus), drag tab antar group, ukuran group bisa di-drag, kursor terpisah per group
 - ✅ Pulihkan sesi per folder seperti VS Code: file yang terbuka beserta kursornya, scroll file aktif, folder Explorer yang terbuka, layout (side bar, panel, secondary side bar, status bar, ukuran); disimpan saat jendela ditutup di `sessions.json` (30 folder terakhir)
 - ☐ Sesi lanjutan: split group dan scroll semua tab, hot exit (perubahan yang belum disimpan ikut dipulihkan), ukuran jendela

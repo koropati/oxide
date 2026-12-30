@@ -224,6 +224,7 @@ fn occurrence_needle(doc: &Document) -> Option<(String, FindOptions)> {
     let opts = FindOptions {
         match_case: true,
         whole_word,
+        regex: false,
     };
     (!blank).then_some((text, opts))
 }
