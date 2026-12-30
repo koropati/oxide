@@ -109,6 +109,8 @@ Legenda: ✅ selesai · ⏳ berikutnya · ☐ belum
 - ✅ Kelola tab seperti VS Code: Close All Editors, Close Other Editors, Close Editors to the Right, Close Saved Editors (Command Palette; tab dengan perubahan belum disimpan tetap terbuka), Reopen Closed Editor (Ctrl+Shift+T, 20 terakhir, kembali ke posisi kursor), klik tengah menutup tab
 - ✅ Operasi file di Explorer seperti VS Code: tombol New File, New Folder, Collapse Folders di baris folder; Explorer: New File/New Folder/Rename/Delete di Command Palette, pada entri yang terakhir diklik (atau file aktif). Nama divalidasi (tidak bisa keluar folder, `a/b.rs` membuat folder), tidak pernah menimpa yang sudah ada, tab yang terbuka ikut saat di-rename; Delete minta konfirmasi dua kali dan tab yang terbuka jadi "(deleted)"; Copy Path / Copy Relative Path
 - ✅ Delete di Explorer memindahkan ke trash OS ([ADR-0015](adr/0015-os-trash.md)): freedesktop Trash di Linux (bisa dipulihkan file manager), Finder di macOS, Recycle Bin di Windows; Explorer: Delete Permanently terpisah; keduanya konfirmasi dua kali
+- ✅ Bagian OUTLINE di Explorer seperti VS Code: simbol file aktif dari language server (bertingkat, ikon simbol VS Code), klik untuk melompat; diperbarui saat file atau teksnya berubah (satu permintaan sekaligus, hanya saat terlihat), bisa dilipat dan diubah tingginya
+- ☐ Outline lanjutan: sorot simbol di kursor, ikuti kursor, filter
 - ☐ Explorer lanjutan: menu konteks, drag & drop, copy/paste file, fokus keyboard (F2/Delete di Explorer)
 - ☐ Menu konteks tab (klik kanan), pin tab, preview tab (italic)
 - ☐ Dialog file native
