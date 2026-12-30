@@ -152,6 +152,14 @@ pub const DEFS: &[Def] = &[
         default: Fallback::Number(1000),
     },
     Def {
+        key: "files.hotExit",
+        category: "Files",
+        title: "Hot Exit",
+        description: "Keep unsaved changes, untitled files included, when the window closes, and bring them back when the folder opens again.",
+        kind: Kind::Choice(&["off", "onExit"]),
+        default: Fallback::Text("onExit"),
+    },
+    Def {
         key: "files.trimTrailingWhitespace",
         category: "Files",
         title: "Trim Trailing Whitespace",
@@ -315,6 +323,8 @@ pub struct Prefs {
     pub indent_guides: bool,
     pub cursor_style: CursorStyle,
     pub bracket_colors: bool,
+    /// `files.hotExit` is not "off".
+    pub hot_exit: bool,
 }
 
 impl std::default::Default for Prefs {
@@ -356,6 +366,7 @@ impl Prefs {
             font_size: number("editor.fontSize").clamp(6, 100) as u16,
             indent_guides: flag("editor.guides.indentation"),
             bracket_colors: flag("editor.bracketPairColorization.enabled"),
+            hot_exit: text("files.hotExit") != "off",
             cursor_style: match text("editor.cursorStyle").as_str() {
                 "block" => CursorStyle::Block,
                 "underline" => CursorStyle::Underline,

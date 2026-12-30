@@ -5126,11 +5126,25 @@ impl App {
         }
         let mut active = None;
         for (i, f) in saved.files.iter().enumerate() {
-            if !f.path.is_file() {
-                continue;
+            // Hot exit: unsaved text comes back over the file's, as unsaved changes.
+            let backup = f
+                .backup
+                .as_deref()
+                .and_then(|b| std::fs::read_to_string(b).ok());
+            match (&f.path, &backup) {
+                (Some(path), _) if path.is_file() => {
+                    let _ = self.open(path);
+                }
+                (None, Some(_)) => self.workspace.new_untitled(),
+                _ => continue,
             }
-            let _ = self.open(&f.path);
             if let Some(tab) = self.workspace.active_mut() {
+                if let Some(text) = backup
+                    && text != tab.doc().buffer().to_string()
+                {
+                    let all = 0..tab.doc().buffer().len_chars();
+                    let _ = execute(tab.doc_mut(), Command::ReplaceAll(vec![(all, text)]));
+                }
                 let pos = tab.doc().buffer().char_at(LineCol {
                     line: f.line,
                     col: f.col,
@@ -5516,8 +5530,25 @@ impl App {
         let active = self.workspace.active().map(|t| t.id());
         let mut files = Vec::new();
         let mut active_index = None;
+        let root = self.root();
+        // Hot exit: the backups are written anew each time; stale ones go.
+        let backups = session::backup_dir(&file, &root);
+        let _ = std::fs::remove_dir_all(&backups);
+        let mut failed = Vec::new();
         for tab in self.workspace.tabs() {
-            let Some(path) = tab.path() else { continue };
+            let dirty = self.prefs.hot_exit && tab.is_dirty() && !tab.is_viewer();
+            if tab.path().is_none() && !dirty {
+                continue;
+            }
+            let backup = dirty.then(|| backups.join(format!("{}.txt", files.len())));
+            let backup = backup.filter(|b| {
+                let text = tab.doc().buffer().to_string();
+                let written =
+                    std::fs::create_dir_all(&backups).and_then(|()| std::fs::write(b, text));
+                written
+                    .map_err(|e| failed.push(format!("{}: {e}", tab.title())))
+                    .is_ok()
+            });
             let doc = tab.doc();
             let head = doc.selections().as_slice().last().map_or(0, |s| s.head);
             let at = doc.buffer().line_col(head);
@@ -5525,7 +5556,8 @@ impl App {
                 active_index = Some(files.len());
             }
             files.push(session::OpenFile {
-                path: path.to_path_buf(),
+                path: tab.path().map(Path::to_path_buf),
+                backup,
                 line: at.line,
                 col: at.col,
                 top: if Some(tab.id()) == active {
@@ -5535,7 +5567,9 @@ impl App {
                 },
             });
         }
-        let root = self.root();
+        for e in failed {
+            self.log(format!("couldn't back up unsaved changes of {e}"));
+        }
         let mut expanded: Vec<PathBuf> = self
             .explorer
             .expanded_dirs()
@@ -9785,6 +9819,60 @@ mod tests {
         LocalFs.write_atomic(&path, b"saved").unwrap();
         let batch = rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
         assert!(batch.contains(&path), "{batch:?}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn hot_exit_brings_back_unsaved_changes_and_untitled_tabs() {
+        let dir = std::env::temp_dir().join(format!("verdigris-ui-hotexit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.rs"), "saved").unwrap();
+        let sessions = dir.join("state/sessions.json");
+        let boot = |path: PathBuf| {
+            let config = Config {
+                path: Some(path),
+                sessions: Some(sessions.clone()),
+                ..Config::default()
+            };
+            App::boot(config, Instant::now()).0
+        };
+        let mut app = boot(dir.clone());
+        let _ = app.update(Message::OpenFile(dir.join("a.rs")));
+        let _ = app.update(Message::Action(Action::SelectAll));
+        let _ = app.run(Command::InsertText("unsaved".into()));
+        let _ = app.update(Message::Action(Action::NewFile));
+        let _ = app.run(Command::InsertText("draft".into()));
+        let _ = app.update(Message::WindowClose);
+        assert_eq!(std::fs::read_to_string(dir.join("a.rs")).unwrap(), "saved");
+
+        let mut app = boot(dir.clone());
+        let tabs: Vec<_> = app
+            .workspace
+            .tabs()
+            .iter()
+            .map(|t| (t.title(), t.doc().buffer().to_string(), t.is_dirty()))
+            .collect();
+        assert_eq!(
+            tabs,
+            [
+                ("a.rs".into(), "unsaved".into(), true),
+                ("Untitled".into(), "draft".into(), true),
+            ]
+        );
+        // One undo brings back what is on disk.
+        app.workspace.activate(0);
+        let _ = app.update(Message::Action(Action::Undo));
+        assert_eq!(text_of(&app), "saved");
+
+        // With hot exit off, nothing unsaved is kept.
+        app.write_settings(&[("files.hotExit", Some(Value::from("off")))]);
+        let _ = app.update(Message::Action(Action::Redo));
+        let _ = app.update(Message::WindowClose);
+        let app = boot(dir.clone());
+        let titles: Vec<_> = app.workspace.tabs().iter().map(|t| t.title()).collect();
+        assert_eq!(titles, ["a.rs"]);
+        assert_eq!(text_of(&app), "saved");
         let _ = std::fs::remove_dir_all(dir);
     }
 
