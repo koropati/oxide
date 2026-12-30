@@ -185,10 +185,10 @@ fn run_command(doc: &mut Document, cmd: Command) -> Result<()> {
     let sels = doc.selections().clone();
     match cmd {
         Command::Type(text) => {
-            if editing::type_paired(doc, &text)? {
-                return Ok(());
+            if !editing::type_paired(doc, &text)? {
+                insert(doc, &text, Some(UndoGroup::Typing))?;
             }
-            insert(doc, &text, Some(UndoGroup::Typing))
+            editing::outdent_closer(doc, &text)
         }
         Command::InsertText(text) => insert(doc, &text, None),
         Command::InsertNewline => {
@@ -247,7 +247,10 @@ fn run_command(doc: &mut Document, cmd: Command) -> Result<()> {
         ),
         Command::AddNextOccurrence => editing::add_next_occurrence(doc),
         Command::SelectAllOccurrences => editing::select_all_occurrences(doc),
-        Command::TypePlain(text) => insert(doc, &text, Some(UndoGroup::Typing)),
+        Command::TypePlain(text) => {
+            insert(doc, &text, Some(UndoGroup::Typing))?;
+            editing::outdent_closer(doc, &text)
+        }
         Command::TrimTrailingWhitespace => editing::trim_trailing_whitespace(doc),
         Command::InsertFinalNewline => editing::insert_final_newline(doc),
         Command::ReplaceAll(edits) => {
