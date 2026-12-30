@@ -26,12 +26,27 @@ Verdigris is an open-source code editor for Linux, macOS and Windows, written in
 about 60 ms, idles at around 27 MB of RAM, and never touches your GPU. (Measured on Linux with
 `scripts/measure_ui.py`; see [ADR-0001](docs/adr/0001-ui-framework.md).)
 
-Planned: first-class LSP/DAP, realistic VS Code theme and extension compatibility, and an integrated
-AI coding agent sidebar. Brand assets and guidelines: [docs/brand](docs/brand/README.md).
+It looks and behaves like VS Code (same layout, shortcuts, themes and `settings.json` keys), but it
+is a ground-up rewrite in Rust, aiming to be faster and to use a fraction of the memory.
+Brand assets and guidelines: [docs/brand](docs/brand/README.md).
 
-> **Status: pre-alpha.** The core text engine and a headless runner exist; the desktop editor is early
-> (`cargo run --release -p verdigris-ui -- <file>`).
-> See the [roadmap](docs/ROADMAP.md).
+> **Status: alpha.** Usable for day-to-day editing; debugging (DAP), AI agent tools and
+> extensions beyond themes are still to come. See the [roadmap](docs/ROADMAP.md).
+
+## What works today
+
+- **Editing:** multi-cursor (Alt+Click, Ctrl+D, Ctrl+Shift+L), line commands (move, copy, delete,
+  comment), auto-closing brackets, bracket matching and Go to Bracket (Ctrl+Shift+\\), highlighted
+  occurrences of the word or selection under the cursor, Find/Replace, Go to Line, grouped undo.
+- **Workbench:** Explorer, tabs, split editors, Quick Open (Ctrl+P), Command Palette (Ctrl+Shift+P),
+  workspace Search and Replace, Markdown and image previews, an integrated terminal, Settings
+  (Ctrl+,) and sessions restored per folder.
+- **Languages:** tree-sitter highlighting, and through language servers: diagnostics, completion,
+  hover, signature help, Go to Definition, references, symbols, rename and formatting.
+- **Git:** status in the Explorer, gutter markers, Source Control (stage, commit, discard), branches,
+  pull/push/sync, side-by-side diffs, Timeline.
+- **VS Code themes and icon themes:** the built-in themes, `.vsix` files, and Open VSX.
+- **AI:** a chat side bar (Anthropic or any OpenAI-compatible server) and a Claude Code panel.
 
 ## Architecture
 
@@ -119,6 +134,26 @@ save
 ```
 
 Saves are atomic and keep the file's BOM and line endings byte for byte.
+
+## Buy me a coffee
+
+Verdigris exists because a code editor shouldn't need a gigabyte of RAM to open a text file. Every
+feature here, from the rope buffer to the LSP client to the VS Code themes, is written, profiled and
+re-measured so that the editor stays fast on any laptop.
+
+If Verdigris saved you some memory, some waiting, or made you smile because it opened before you let
+go of the mouse, please consider buying me a coffee. It keeps the late-night commits coming, and it
+tells me people want a fast, open, VS Code-compatible editor built this way.
+
+<p align="center">
+  <img src="docs/donate/qris-wokdev.webp" alt="QRIS code for donations to WOKDEV" width="280">
+</p>
+
+Scan the code with any QRIS-enabled app: Indonesian mobile banking and e-wallets such as GoPay, OVO,
+DANA and ShopeePay. Any amount helps.
+
+Downloaded it, forked it, or built something on top of it? A coffee and a star on GitHub are the two
+best ways to say thanks, and to keep this project moving.
 
 ## License
 

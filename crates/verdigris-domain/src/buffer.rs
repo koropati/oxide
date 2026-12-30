@@ -25,6 +25,11 @@ enum CharClass {
 /// whitespace (letters, digits, `_`, combining marks, CJK, emoji) is a word char.
 const WORD_SEPARATORS: &str = "`~!@#$%^&*()-=+[{]}\\|;:'\",.<>/?";
 
+/// Pairs that bracket matching and jumping follow.
+const BRACKETS: [(char, char); 3] = [('(', ')'), ('[', ']'), ('{', '}')];
+/// How far a bracket scan reads before giving up, bounding the cost per frame.
+const BRACKET_SCAN: usize = 50_000;
+
 fn class(c: char) -> CharClass {
     if c.is_whitespace() {
         CharClass::Space
@@ -220,6 +225,93 @@ impl Buffer {
             end += 1;
         }
         start..end
+    }
+
+    /// The word (not punctuation or whitespace) at `pos`, as [`Buffer::word_range_at`] finds it.
+    pub fn word_at(&self, pos: usize) -> Option<Range<usize>> {
+        let r = self.word_range_at(pos);
+        self.rope
+            .get_char(r.start)
+            .filter(|c| !r.is_empty() && class(*c) == CharClass::Word)
+            .map(|_| r)
+    }
+
+    /// The bracket just before `pos` (else just after it) and its partner, as
+    /// `(open, close)` char offsets: what VS Code's bracket match highlights.
+    // LIMIT: brackets in strings and comments count, and the scan gives up after
+    // BRACKET_SCAN chars; skip string/comment tokens from the highlighter for exactness.
+    pub fn matching_bracket(&self, pos: usize) -> Option<(usize, usize)> {
+        [pos.checked_sub(1), Some(pos)]
+            .into_iter()
+            .flatten()
+            .find_map(|i| {
+                let c = self.rope.get_char(i)?;
+                if let Some(&(open, close)) = BRACKETS.iter().find(|p| p.0 == c) {
+                    Some((i, self.scan_close(i + 1, open, close)?))
+                } else {
+                    let &(open, close) = BRACKETS.iter().find(|p| p.1 == c)?;
+                    Some((self.scan_open(i, open, close)?, i))
+                }
+            })
+    }
+
+    /// Ctrl+Shift+\: from next to a bracket, the same side of its partner;
+    /// elsewhere, the closing bracket of the block around `pos`.
+    pub fn bracket_jump(&self, pos: usize) -> Option<usize> {
+        if let Some((open, close)) = self.matching_bracket(pos) {
+            return Some(if pos <= open + 1 {
+                close + (pos - open)
+            } else {
+                open + (pos - close)
+            });
+        }
+        BRACKETS
+            .iter()
+            .filter_map(|&(open, close)| {
+                let o = self.scan_open(pos, open, close)?;
+                self.scan_close(o + 1, open, close)
+            })
+            .min()
+    }
+
+    /// The unmatched `close` at or after `from`.
+    fn scan_close(&self, from: usize, open: char, close: char) -> Option<usize> {
+        if from > self.len_chars() {
+            return None;
+        }
+        let mut depth = 0usize;
+        for (k, c) in self.rope.chars_at(from).take(BRACKET_SCAN).enumerate() {
+            if c == open {
+                depth += 1;
+            } else if c == close {
+                if depth == 0 {
+                    return Some(from + k);
+                }
+                depth -= 1;
+            }
+        }
+        None
+    }
+
+    /// The unmatched `open` before `to`.
+    fn scan_open(&self, to: usize, open: char, close: char) -> Option<usize> {
+        if to > self.len_chars() {
+            return None;
+        }
+        let mut chars = self.rope.chars_at(to);
+        let mut depth = 0usize;
+        for k in 1..=BRACKET_SCAN.min(to) {
+            let c = chars.prev()?;
+            if c == close {
+                depth += 1;
+            } else if c == open {
+                if depth == 0 {
+                    return Some(to - k);
+                }
+                depth -= 1;
+            }
+        }
+        None
     }
 
     /// Ctrl+Left: mirror of [`Buffer::next_word_end`].
@@ -469,6 +561,39 @@ mod tests {
         assert_eq!(b.word_range_at(19), 19..20); // next line
         assert_eq!(Buffer::from_text("").word_range_at(0), 0..0);
         assert_eq!(Buffer::from_text("\n\n").word_range_at(1), 1..1); // empty line
+    }
+
+    #[test]
+    fn brackets_match_and_jump() {
+        let b = Buffer::from_text("f(a[1], {b}) )");
+        assert_eq!(b.matching_bracket(1), Some((1, 11))); // before "(": the one after
+        assert_eq!(b.matching_bracket(2), Some((1, 11))); // after "(": the one before
+        assert_eq!(b.matching_bracket(12), Some((1, 11))); // after ")"
+        assert_eq!(b.matching_bracket(4), Some((3, 5))); // nested "[1]"
+        assert_eq!(b.matching_bracket(14), None); // unmatched ")" at 13
+        assert_eq!(b.matching_bracket(7), None); // between "," and " "
+        assert_eq!(b.matching_bracket(99), None);
+        // Jumps keep the side: before "(" to before ")", after it to after.
+        assert_eq!(b.bracket_jump(1), Some(11));
+        assert_eq!(b.bracket_jump(2), Some(12));
+        assert_eq!(b.bracket_jump(12), Some(2));
+        // Inside a block, not next to a bracket: its closing bracket.
+        assert_eq!(b.bracket_jump(7), Some(11));
+        assert_eq!(b.bracket_jump(0), None);
+        assert_eq!(b.bracket_jump(99), None);
+        // "{}": the jump toggles between after "{" and after "}".
+        let e = Buffer::from_text("{}");
+        assert_eq!(e.bracket_jump(1), Some(2));
+        assert_eq!(e.bracket_jump(2), Some(1));
+    }
+
+    #[test]
+    fn word_at_skips_punctuation_and_space() {
+        let b = Buffer::from_text("let foo_bar = a;");
+        assert_eq!(b.word_at(5), Some(4..11));
+        assert_eq!(b.word_at(11), None); // the space after it
+        assert_eq!(b.word_at(15), None); // ";"
+        assert_eq!(Buffer::from_text("").word_at(0), None);
     }
 
     #[test]
