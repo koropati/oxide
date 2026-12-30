@@ -144,6 +144,11 @@ colors! {
         or same(Color::from_rgba8(0xea, 0x5c, 0x00, 0x55 as f32 / 255.0));
     /// The find widget's current match.
     find_current: ["editor.findMatchBackground"] or dl(0x515c6a, 0xa8ac94);
+    bracket1: ["editorBracketHighlight.foreground1"] or dl(0xffd700, 0x0431fa);
+    bracket2: ["editorBracketHighlight.foreground2"] or dl(0xda70d6, 0x319331);
+    bracket3: ["editorBracketHighlight.foreground3"] or dl(0x179fff, 0x7b3814);
+    bracket_unexpected: ["editorBracketHighlight.unexpectedBracket.foreground"]
+        or same(Color::from_rgba8(0xff, 0x12, 0x12, 0.8));
     indent_guide: ["editorIndentGuide.background1", "editorIndentGuide.background"]
         or dl(0x404040, 0xd3d3d3);
     whitespace: ["editorWhitespace.foreground"]
@@ -426,6 +431,11 @@ impl Colors {
     /// A token's color from the theme's `tokenColors` (see `TOKEN_SCOPES`).
     pub fn token(&self, kind: verdigris_application::TokenKind) -> Color {
         self.tokens[token_index(kind)]
+    }
+
+    /// A bracket pair's color at nesting `depth`, cycling as VS Code does.
+    pub fn bracket_pair(&self, depth: usize) -> Color {
+        [self.bracket1, self.bracket2, self.bracket3][depth % 3]
     }
 }
 

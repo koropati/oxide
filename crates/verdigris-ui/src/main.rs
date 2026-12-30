@@ -872,6 +872,9 @@ struct App {
     format_request: Option<(u64, PathBuf, u64)>,
     /// Quick diff per file, valid for one (document version, `git_gen`).
     diffs: std::cell::RefCell<std::collections::HashMap<PathBuf, QuickDiff>>,
+    /// Bracket depth at each line start, per tab: (document version, depths
+    /// from line 0 as far as has been shown).
+    bracket_depths: std::cell::RefCell<std::collections::HashMap<u64, (u64, Vec<u32>)>>,
     replace_text: String,
     /// Replace All was clicked once; the next click replaces (it rewrites files).
     replace_armed: bool,
@@ -1250,6 +1253,7 @@ impl App {
             rename: None,
             format_request: None,
             diffs: Default::default(),
+            bracket_depths: Default::default(),
             replace_text: String::new(),
             replace_armed: false,
             save_as: None,
@@ -6987,6 +6991,41 @@ impl App {
         Some(hl)
     }
 
+    /// Bracket pair colorization's depths for the lines in view (from `first`),
+    /// counted from the top once per version and extended as it scrolls down.
+    // LIMIT: off past 5M chars, and an edit rescans from the top to the view;
+    // restart from the edited line to make that proportional to the edit.
+    fn depths_for(
+        &self,
+        tab: &verdigris_application::Tab,
+        top: f32,
+        height: f32,
+    ) -> Option<(usize, Vec<u32>)> {
+        let buffer = tab.doc().buffer();
+        if !self.prefs.bracket_colors || buffer.len_chars() > 5_000_000 {
+            return None;
+        }
+        let lines = buffer.len_lines();
+        let lh = self.line_height();
+        let first = ((top / lh).floor().max(0.0) as usize).min(lines);
+        let last = (first + (height / lh).ceil() as usize + 2).min(lines);
+        let version = tab.doc().version();
+        let mut cache = self.bracket_depths.borrow_mut();
+        let entry = cache.entry(tab.id()).or_insert((version, Vec::new()));
+        if entry.0 != version {
+            *entry = (version, Vec::new());
+        }
+        let known = &mut entry.1;
+        if known.len() < last {
+            let (from, depth) = match known.pop() {
+                Some(depth) => (known.len(), depth),
+                None => (0, 0),
+            };
+            known.extend(buffer.line_bracket_depths(from, depth, last));
+        }
+        Some((first, known.get(first..last)?.to_vec()))
+    }
+
     /// Gutter markers for the tab, recomputed when its text or the staged copy changed.
     fn changes_for(&self, tab: &verdigris_application::Tab) -> std::rc::Rc<Vec<LineChange>> {
         let Some((path, (generation, Some(original)))) =
@@ -7155,6 +7194,7 @@ impl App {
                 .get(group)
                 .map_or((0.0, self.height), |g| (g.top, g.height.max(self.height)))
         };
+        let depths = self.depths_for(tab, top, height);
         editor::view(
             tab.doc(),
             editor::Marks {
@@ -7170,6 +7210,7 @@ impl App {
                     .filter(|_| group == self.focused)
                     .map_or(&[], |f| f.found.as_slice()),
                 current: self.find.as_ref().and_then(|f| f.current),
+                bracket_depths: depths.as_ref().map(|(first, d)| (*first, d.as_slice())),
             },
             self.editor_options(),
             top,
@@ -9319,6 +9360,30 @@ mod tests {
         let _ = app.update(Message::ClaudeSend);
         assert!(app.claude_session.is_none() && app.claude.items.is_empty());
         let _ = app.view();
+    }
+
+    #[test]
+    fn bracket_depths_are_cached_per_version_and_extended() {
+        let (dir, mut app, _) = split_app("depths", &[("a.rs", "{\n(\n[\n]\n)\n}\n")]);
+        let lh = app.line_height();
+        let tab = app.workspace.active().unwrap();
+        assert_eq!(app.depths_for(tab, 0.0, lh), Some((0, vec![0, 1, 2])));
+        assert_eq!(app.bracket_depths.borrow()[&tab.id()].1.len(), 3);
+        // Scrolling down extends what is known; the view gets its own lines.
+        assert_eq!(app.depths_for(tab, 2.0 * lh, lh), Some((2, vec![2, 3, 2])));
+        assert_eq!(app.bracket_depths.borrow()[&tab.id()].1, [0, 1, 2, 3, 2]);
+        // An edit starts over.
+        let _ = app.update(Message::Action(Action::SelectAll));
+        let _ = app.update(Message::Action(Action::Cut));
+        let tab = app.workspace.active().unwrap();
+        assert_eq!(app.depths_for(tab, 0.0, lh), Some((0, vec![0])));
+        app.write_settings(&[(
+            "editor.bracketPairColorization.enabled",
+            Some(Value::from(false)),
+        )]);
+        let tab = app.workspace.active().unwrap();
+        assert_eq!(app.depths_for(tab, 0.0, lh), None);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
