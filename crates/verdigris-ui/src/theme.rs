@@ -144,6 +144,8 @@ colors! {
         or same(Color::from_rgba8(0xea, 0x5c, 0x00, 0x55 as f32 / 255.0));
     /// The find widget's current match.
     find_current: ["editor.findMatchBackground"] or dl(0x515c6a, 0xa8ac94);
+    indent_guide: ["editorIndentGuide.background1", "editorIndentGuide.background"]
+        or dl(0x404040, 0xd3d3d3);
     whitespace: ["editorWhitespace.foreground"]
         or (Color::from_rgba8(0xe3, 0xe4, 0xe2, 0.16), Color::from_rgba8(0x33, 0x33, 0x33, 0.2));
     bracket_match: ["editorBracketMatch.background"] or same(Color::from_rgba8(0x00, 0x64, 0x00, 0.1));
