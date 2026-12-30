@@ -27,6 +27,8 @@ pub struct OpenFile {
     pub top: f32,
     /// Its unsaved text, kept at close (hot exit).
     pub backup: Option<PathBuf>,
+    /// The first lines of its folded regions.
+    pub folds: Vec<usize>,
 }
 
 /// Where `root`'s hot exit backups are kept: beside the sessions file, one
@@ -78,6 +80,7 @@ impl Session {
                 "col": f.col,
                 "top": f.top,
                 "backup": f.backup.as_deref().map(path),
+                "folds": f.folds,
             })).collect::<Vec<_>>(),
             "active": self.active,
             "expanded": self.expanded.iter().map(|p| path(p)).collect::<Vec<_>>(),
@@ -103,6 +106,13 @@ impl Session {
                     col: num(f, "col").unwrap_or(0),
                     top: f.get("top").and_then(Value::as_f64).unwrap_or(0.0) as f32,
                     backup,
+                    folds: f
+                        .get("folds")
+                        .and_then(Value::as_array)
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|l| l.as_u64().map(|l| l as usize))
+                        .collect(),
                 })
             })
             .collect();
@@ -267,6 +277,7 @@ mod tests {
                     col: 4,
                     top: 95.0,
                     backup: None,
+                    folds: vec![3, 10],
                 },
                 OpenFile {
                     path: None,
@@ -274,6 +285,7 @@ mod tests {
                     col: 2,
                     top: 0.0,
                     backup: Some("/state/backups/x/1.txt".into()),
+                    folds: Vec::new(),
                 },
             ],
             active: Some(0),

@@ -6046,6 +6046,9 @@ impl App {
                     col: f.col,
                 });
                 let _ = execute(tab.doc_mut(), Command::SetCursor(pos));
+                for &line in &f.folds {
+                    let _ = execute(tab.doc_mut(), Command::ToggleFold(line));
+                }
                 if saved.active == Some(i) {
                     active = Some((tab.id(), f.top));
                 }
@@ -6491,9 +6494,15 @@ impl App {
             if Some(tab.id()) == active {
                 active_index = Some(files.len());
             }
+            let folds = doc
+                .folds()
+                .iter()
+                .map(|f| doc.buffer().line_col(f.start).line)
+                .collect();
             files.push(session::OpenFile {
                 path: tab.path().map(Path::to_path_buf),
                 backup,
+                folds,
                 line: at.line,
                 col: at.col,
                 top: if Some(tab.id()) == active {
@@ -11407,6 +11416,31 @@ mod tests {
         assert!(app.message.contains("not a folder"));
         let _ = app.update(Message::Escape);
         assert!(app.open_path.is_none());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn folds_come_back_with_the_folder() {
+        let dir = std::env::temp_dir().join(format!("verdigris-ui-folds-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.rs"), "fn a() {\n    x;\n}\n").unwrap();
+        let sessions = dir.join("state/sessions.json");
+        let boot = |path: PathBuf| {
+            let config = Config {
+                path: Some(path),
+                sessions: Some(sessions.clone()),
+                ..Config::default()
+            };
+            App::boot(config, Instant::now()).0
+        };
+        let mut app = boot(dir.clone());
+        let _ = app.update(Message::OpenFile(dir.join("a.rs")));
+        let _ = app.update(Message::Action(Action::FoldAll));
+        let _ = app.update(Message::WindowClose);
+        let app = boot(dir.clone());
+        let doc = app.workspace.active().unwrap().doc();
+        assert_eq!(editor::Rows::new(doc).count(), 3, "x; is folded again");
         let _ = std::fs::remove_dir_all(dir);
     }
 
