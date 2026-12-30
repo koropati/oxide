@@ -17,6 +17,7 @@ pub use assistant::{
     ChatMessage, CodeContext, Finish, LlmError, LlmProvider, MAX_FILE_CONTEXT,
     MAX_SELECTION_CONTEXT, Role, excerpt, system_prompt,
 };
+pub use editing::Case;
 pub use files::{DirEntry, FileError, FileSystem, list_dir, open, save, workspace_files};
 pub use language::{
     CodeAction, CompletionItem, CompletionKind, Completions, Diagnostic, DocumentSymbol,
@@ -126,6 +127,21 @@ pub enum Command {
     ReplaceAll(Vec<(Range<usize>, String)>),
     /// Ctrl+Shift+\: each cursor to its matching bracket (see `Buffer::bracket_jump`).
     JumpToBracket,
+    /// Add Cursor Above / Below.
+    AddCursorVertical {
+        down: bool,
+    },
+    /// Ctrl+Enter / Ctrl+Shift+Enter.
+    InsertLine {
+        below: bool,
+    },
+    /// Shift+Alt+I.
+    CursorsAtLineEnds,
+    TransformCase(Case),
+    SortLines {
+        descending: bool,
+    },
+    JoinLines,
 }
 
 pub fn execute(doc: &mut Document, cmd: Command) -> Result<()> {
@@ -204,6 +220,12 @@ pub fn execute(doc: &mut Document, cmd: Command) -> Result<()> {
                 .collect();
             doc.apply(Transaction::new(edits)?)
         }
+        Command::AddCursorVertical { down } => editing::add_cursor_vertical(doc, down),
+        Command::InsertLine { below } => editing::insert_line(doc, below),
+        Command::CursorsAtLineEnds => editing::cursors_at_line_ends(doc),
+        Command::TransformCase(case) => editing::transform_case(doc, case),
+        Command::SortLines { descending } => editing::sort_lines(doc, descending),
+        Command::JoinLines => editing::join_lines(doc),
         Command::JumpToBracket => {
             let b = doc.buffer();
             let to = sels

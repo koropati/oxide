@@ -254,6 +254,206 @@ pub(crate) fn outdent(doc: &mut Document, width: usize) -> Result<()> {
     doc.apply(Transaction::new(edits)?)
 }
 
+/// Add Cursor Above/Below: a cursor on the line above or below each cursor,
+/// in the same column or at that line's end when it is shorter.
+pub(crate) fn add_cursor_vertical(doc: &mut Document, down: bool) -> Result<()> {
+    let b = doc.buffer();
+    let mut all = doc.selections().as_slice().to_vec();
+    for s in doc.selections().iter() {
+        let lc = b.line_col(s.head);
+        let line = if down {
+            lc.line + 1
+        } else {
+            let Some(line) = lc.line.checked_sub(1) else {
+                continue;
+            };
+            line
+        };
+        if line < b.len_lines() {
+            let col = lc.col.min(b.line_len(line));
+            all.push(Selection::cursor(b.char_at(LineCol { line, col })));
+        }
+    }
+    doc.set_selections(Selections::new(all)?)
+}
+
+/// Ctrl+Enter / Ctrl+Shift+Enter: an empty line below or above each cursor's
+/// line, indented like it, with the cursor on it.
+pub(crate) fn insert_line(doc: &mut Document, below: bool) -> Result<()> {
+    let b = doc.buffer();
+    let eol = doc.line_ending().as_str();
+    let mut lines: Vec<usize> = doc
+        .selections()
+        .iter()
+        .map(|s| b.line_col(s.head).line)
+        .collect();
+    lines.dedup();
+    let (mut edits, mut cursors, mut shift) = (Vec::new(), Vec::new(), 0);
+    for l in lines {
+        let text = b.line_text(l);
+        let indent: String = text.chars().take(indent_of(&text)).collect();
+        let (at, insert) = if below {
+            (content_end(b, l), format!("{eol}{indent}"))
+        } else {
+            (line_start(b, l), format!("{indent}{eol}"))
+        };
+        let len = insert.chars().count();
+        let cursor = if below { len } else { indent.chars().count() };
+        cursors.push(Selection::cursor(at + shift + cursor));
+        shift += len;
+        edits.push(Edit::insert(at, insert));
+    }
+    doc.apply_selecting(Transaction::new(edits)?, None, Selections::new(cursors)?)
+}
+
+/// Shift+Alt+I: a cursor at the end of every line each selection covers (the
+/// last at the selection's end).
+pub(crate) fn cursors_at_line_ends(doc: &mut Document) -> Result<()> {
+    let b = doc.buffer();
+    let mut cursors = Vec::new();
+    for s in doc.selections().iter() {
+        let (first, last) = (b.line_col(s.start()), b.line_col(s.end()));
+        for line in first.line..last.line {
+            cursors.push(Selection::cursor(content_end(b, line)));
+        }
+        if last.line == first.line || last.col > 0 {
+            cursors.push(Selection::cursor(s.end()));
+        }
+    }
+    doc.set_selections(Selections::new(cursors)?)
+}
+
+/// Transform to Uppercase / Lowercase / Title Case.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Case {
+    Upper,
+    Lower,
+    /// The first letter of each word up; the rest as it is (as VS Code does).
+    Title,
+}
+
+fn transform(text: &str, case: Case) -> String {
+    match case {
+        Case::Upper => text.to_uppercase(),
+        Case::Lower => text.to_lowercase(),
+        Case::Title => {
+            let mut prev: Option<char> = None;
+            let mut out = String::with_capacity(text.len());
+            for c in text.chars() {
+                let starts_word = prev.is_none_or(|p| !p.is_alphanumeric() && p != '\'');
+                if starts_word && c.is_alphabetic() {
+                    out.extend(c.to_uppercase());
+                } else {
+                    out.push(c);
+                }
+                prev = Some(c);
+            }
+            out
+        }
+    }
+}
+
+/// Each selection's text (the word at an empty cursor) in `case`; selections
+/// keep covering their text, cursors stay where they were in it.
+pub(crate) fn transform_case(doc: &mut Document, case: Case) -> Result<()> {
+    let b = doc.buffer();
+    let mut ranges: Vec<Range<usize>> = doc
+        .selections()
+        .iter()
+        .filter_map(|s| {
+            if s.is_empty() {
+                b.word_at(s.head)
+            } else {
+                Some(s.range())
+            }
+        })
+        .collect();
+    ranges.dedup();
+    let mut edits = Vec::new();
+    let mut changes: Vec<(Range<usize>, usize)> = Vec::new();
+    for r in ranges {
+        let new = transform(&b.slice(r.clone())?, case);
+        changes.push((r.clone(), new.chars().count()));
+        edits.push(Edit::replace(r, new));
+    }
+    // Where `p` lands: after earlier changes, and clamped inside its own.
+    let map = |p: usize| {
+        let mut delta: isize = 0;
+        for (r, len) in &changes {
+            if r.end <= p {
+                delta += *len as isize - r.len() as isize;
+            } else if r.start < p {
+                return (r.start as isize + delta) as usize + (p - r.start).min(*len);
+            }
+        }
+        (p as isize + delta) as usize
+    };
+    let after = doc
+        .selections()
+        .iter()
+        .map(|s| Selection::new(map(s.anchor), map(s.head)))
+        .collect();
+    doc.apply_selecting(Transaction::new(edits)?, None, Selections::new(after)?)
+}
+
+/// Sort Lines Ascending/Descending: the selected lines, or the whole
+/// document when nothing is selected, as VS Code does.
+// LIMIT: plain string order; VS Code compares with the locale's collator.
+pub(crate) fn sort_lines(doc: &mut Document, descending: bool) -> Result<()> {
+    let b = doc.buffer();
+    let eol = doc.line_ending().as_str();
+    let blocks = if doc.selections().iter().all(Selection::is_empty) {
+        // The empty line after a final line break stays last.
+        let last = b.len_lines().saturating_sub(1);
+        let last = if last > 0 && b.line_len(last) == 0 {
+            last - 1
+        } else {
+            last
+        };
+        vec![(0, last)]
+    } else {
+        line_blocks(doc)
+    };
+    let edits = blocks
+        .iter()
+        .filter(|(f, l)| f < l)
+        .map(|&(f, l)| {
+            let mut lines: Vec<String> = (f..=l).map(|i| b.line_text(i)).collect();
+            lines.sort();
+            if descending {
+                lines.reverse();
+            }
+            Edit::replace(line_start(b, f)..content_end(b, l), lines.join(eol))
+        })
+        .collect();
+    apply_blocks(doc, &blocks, edits, |_, lc| lc)
+}
+
+/// Join Lines: each selection's lines become one, or a cursor's line joins the
+/// next. Line breaks and the next line's indentation become one space (none
+/// next to an empty side).
+pub(crate) fn join_lines(doc: &mut Document) -> Result<()> {
+    let b = doc.buffer();
+    let last_line = b.len_lines().saturating_sub(1);
+    let mut joins: Vec<usize> = Vec::new();
+    for (f, l) in line_blocks(doc) {
+        let l = if f == l { (f + 1).min(last_line) } else { l };
+        joins.extend(f..l);
+    }
+    joins.dedup(); // blocks are sorted; one ending where the next starts shares a line
+    let edits = joins
+        .into_iter()
+        .map(|i| {
+            let next = b.line_text(i + 1);
+            let indent = indent_of(&next);
+            let range = content_end(b, i)..line_start(b, i + 1) + indent;
+            let blank = b.line_len(i) == 0 || next.chars().count() == indent;
+            Edit::replace(range, if blank { "" } else { " " })
+        })
+        .collect();
+    doc.apply(Transaction::new(edits)?)
+}
+
 fn indent_of(text: &str) -> usize {
     text.chars().take_while(|c| *c == ' ' || *c == '\t').count()
 }
@@ -526,6 +726,93 @@ mod tests {
 
     fn text(d: &Document) -> String {
         d.buffer().to_string()
+    }
+
+    fn heads(d: &Document) -> Vec<usize> {
+        d.selections().iter().map(|s| s.head).collect()
+    }
+
+    #[test]
+    fn add_cursor_above_and_below_keeps_the_column() {
+        let mut d = doc("abcd\nab\nabcd", &[(3, 3)]);
+        execute(&mut d, Command::AddCursorVertical { down: true }).unwrap();
+        assert_eq!(heads(&d), [3, 7], "clamped to the shorter line's end");
+        execute(&mut d, Command::AddCursorVertical { down: true }).unwrap();
+        assert_eq!(heads(&d), [3, 7, 10]);
+        execute(&mut d, Command::AddCursorVertical { down: true }).unwrap();
+        assert_eq!(heads(&d), [3, 7, 10], "no line below the last");
+        let mut d = doc("abcd\nabcd", &[(6, 6)]);
+        execute(&mut d, Command::AddCursorVertical { down: false }).unwrap();
+        assert_eq!(heads(&d), [1, 6]);
+    }
+
+    #[test]
+    fn insert_line_below_and_above_keep_indentation() {
+        let mut d = doc("  a\nb", &[(1, 1), (5, 5)]);
+        execute(&mut d, Command::InsertLine { below: true }).unwrap();
+        assert_eq!(text(&d), "  a\n  \nb\n");
+        assert_eq!(heads(&d), [6, 9]);
+        let mut d = doc("x\n\tfoo", &[(4, 4)]);
+        execute(&mut d, Command::InsertLine { below: false }).unwrap();
+        assert_eq!(text(&d), "x\n\t\n\tfoo");
+        assert_eq!(heads(&d), [3]);
+        d.undo().unwrap();
+        assert_eq!(text(&d), "x\n\tfoo", "one undo step");
+    }
+
+    #[test]
+    fn cursors_go_to_the_ends_of_selected_lines() {
+        let mut d = doc("ab\ncd\nef", &[(1, 7)]);
+        execute(&mut d, Command::CursorsAtLineEnds).unwrap();
+        assert_eq!(heads(&d), [2, 5, 7]);
+        let mut d = doc("ab\ncd\n", &[(0, 3)]); // ends at the start of line 2
+        execute(&mut d, Command::CursorsAtLineEnds).unwrap();
+        assert_eq!(heads(&d), [2]);
+    }
+
+    #[test]
+    fn transform_case_of_selections_and_words() {
+        let mut d = doc("hello wörld it's ok", &[(0, 5), (8, 8)]);
+        execute(&mut d, Command::TransformCase(Case::Upper)).unwrap();
+        assert_eq!(text(&d), "HELLO WÖRLD it's ok");
+        assert_eq!(d.selections().as_slice()[0].range(), 0..5, "still selected");
+        assert_eq!(heads(&d)[1], 8, "the cursor stays in its word");
+        let mut d = doc("hello wörld it's ok", &[(0, 19)]);
+        execute(&mut d, Command::TransformCase(Case::Title)).unwrap();
+        assert_eq!(text(&d), "Hello Wörld It's Ok");
+        execute(&mut d, Command::TransformCase(Case::Lower)).unwrap();
+        assert_eq!(text(&d), "hello wörld it's ok");
+        // A length change (ß -> SS) keeps later selections on their text.
+        let mut d = doc("ß a", &[(0, 1), (2, 3)]);
+        execute(&mut d, Command::TransformCase(Case::Upper)).unwrap();
+        assert_eq!(text(&d), "SS A");
+        let ranges: Vec<_> = d.selections().iter().map(|s| s.range()).collect();
+        assert_eq!(ranges, [0..2, 3..4]);
+    }
+
+    #[test]
+    fn sort_and_join_lines() {
+        let mut d = doc("c\na\nb", &[(0, 0)]);
+        execute(&mut d, Command::SortLines { descending: false }).unwrap();
+        assert_eq!(text(&d), "a\nb\nc", "no selection: the whole document");
+        let mut e = doc("c\na\n", &[(0, 0)]);
+        execute(&mut e, Command::SortLines { descending: false }).unwrap();
+        assert_eq!(text(&e), "a\nc\n", "the final line break stays at the end");
+        execute(&mut d, Command::SortLines { descending: true }).unwrap();
+        assert_eq!(text(&d), "c\nb\na");
+        let mut d = doc("z\nc\na\nb", &[(2, 6)]); // lines 1..=2 only
+        execute(&mut d, Command::SortLines { descending: false }).unwrap();
+        assert_eq!(text(&d), "z\na\nc\nb");
+
+        let mut d = doc("a\n    b\n\nc", &[(0, 0)]);
+        execute(&mut d, Command::JoinLines).unwrap();
+        assert_eq!(text(&d), "a b\n\nc", "indentation becomes one space");
+        let mut d = doc("a\n\nc\nd", &[(0, 5)]);
+        execute(&mut d, Command::JoinLines).unwrap();
+        assert_eq!(text(&d), "ac\nd", "no space next to an empty line");
+        let mut d = doc("only", &[(0, 0)]);
+        execute(&mut d, Command::JoinLines).unwrap();
+        assert_eq!(text(&d), "only");
     }
 
     fn sels(d: &Document) -> Vec<(usize, usize)> {
