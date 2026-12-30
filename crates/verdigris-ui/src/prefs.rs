@@ -4,6 +4,8 @@
 use serde_json::Value;
 use verdigris_extensions::Settings;
 
+use crate::editor::{LineNumbers, Whitespace};
+
 /// How a setting is edited.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
@@ -66,6 +68,22 @@ pub const DEFS: &[Def] = &[
         description: "Insert spaces when pressing Tab, instead of a tab character.",
         kind: Kind::Bool,
         default: Fallback::Bool(true),
+    },
+    Def {
+        key: "editor.lineNumbers",
+        category: "Text Editor",
+        title: "Line Numbers",
+        description: "Line numbers: shown, hidden, relative to the cursor's line, or every tenth line.",
+        kind: Kind::Choice(&["on", "off", "relative", "interval"]),
+        default: Fallback::Text("on"),
+    },
+    Def {
+        key: "editor.renderWhitespace",
+        category: "Text Editor",
+        title: "Render Whitespace",
+        description: "Where spaces and tabs show as dots and arrows: nowhere, except single spaces between words, in selections, at line ends, or everywhere.",
+        kind: Kind::Choice(&["none", "boundary", "selection", "trailing", "all"]),
+        default: Fallback::Text("selection"),
     },
     Def {
         key: "editor.autoClosingBrackets",
@@ -251,6 +269,8 @@ pub struct Prefs {
     pub restore_windows: bool,
     /// `window.zoomLevel`: the window is 1.2^level times its original size.
     pub zoom_level: i64,
+    pub line_numbers: LineNumbers,
+    pub whitespace: Whitespace,
 }
 
 impl std::default::Default for Prefs {
@@ -289,6 +309,19 @@ impl Prefs {
             status_bar: flag("workbench.statusBar.visible"),
             restore_windows: text("window.restoreWindows") != "none",
             zoom_level: number("window.zoomLevel"),
+            line_numbers: match text("editor.lineNumbers").as_str() {
+                "off" => LineNumbers::Off,
+                "relative" => LineNumbers::Relative,
+                "interval" => LineNumbers::Interval,
+                _ => LineNumbers::On,
+            },
+            whitespace: match text("editor.renderWhitespace").as_str() {
+                "none" => Whitespace::None,
+                "boundary" => Whitespace::Boundary,
+                "trailing" => Whitespace::Trailing,
+                "all" => Whitespace::All,
+                _ => Whitespace::Selection,
+            },
         }
     }
 

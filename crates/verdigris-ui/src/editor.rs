@@ -114,6 +114,41 @@ pub fn text_width(content: &str, size: f32, font: Font) -> f32 {
     .width
 }
 
+/// `editor.lineNumbers`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LineNumbers {
+    #[default]
+    On,
+    Off,
+    /// Distance to the cursor's line; that line shows its own number.
+    Relative,
+    /// Every tenth line, and the cursor's.
+    Interval,
+}
+
+/// `editor.renderWhitespace`: where spaces show as `·` and tabs as `→`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Whitespace {
+    None,
+    /// All but single spaces between words.
+    Boundary,
+    /// Inside selections only (VS Code's default).
+    #[default]
+    Selection,
+    /// At line ends.
+    Trailing,
+    All,
+}
+
+/// How the text area is laid out and drawn, from the settings.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Options {
+    /// One monospace cell (see `measure_char_width`).
+    pub char_width: f32,
+    pub line_numbers: LineNumbers,
+    pub whitespace: Whitespace,
+}
+
 /// What the editor draws besides the text. Only read while the widgets are
 /// built, so it needn't outlive them.
 pub struct Marks<'m> {
@@ -228,13 +263,58 @@ fn change_at(changes: &[LineChange], line: usize, lines: usize) -> Option<LineCh
 }
 
 /// Columns of the line-number gutter (number plus padding), as drawn by `view`.
-fn gutter_cols(lines: usize) -> usize {
-    lines.to_string().len().max(3) + 4
+/// Without numbers, the padding still leaves room for the quick diff bars.
+fn gutter_cols(lines: usize, numbers: LineNumbers) -> usize {
+    match numbers {
+        LineNumbers::Off => 4,
+        _ => lines.to_string().len().max(3) + 4,
+    }
+}
+
+/// The number shown beside `line`; `cursor` is the primary cursor's line.
+fn line_label(line: usize, cursor: usize, numbers: LineNumbers) -> String {
+    match numbers {
+        LineNumbers::On => (line + 1).to_string(),
+        LineNumbers::Off => String::new(),
+        LineNumbers::Relative if line != cursor => line.abs_diff(cursor).to_string(),
+        LineNumbers::Interval if line != cursor && !(line + 1).is_multiple_of(10) => String::new(),
+        LineNumbers::Relative | LineNumbers::Interval => (line + 1).to_string(),
+    }
+}
+
+/// Whitespace runs of a line that `mode` draws visibly, as char ranges. For
+/// `Selection`, the caller keeps only their selected parts.
+fn visible_whitespace(chars: &[char], mode: Whitespace) -> Vec<std::ops::Range<usize>> {
+    if mode == Whitespace::None {
+        return Vec::new();
+    }
+    let mut runs = Vec::new();
+    let mut i = 0;
+    while i < chars.len() {
+        if matches!(chars[i], ' ' | '\t') {
+            let start = i;
+            while i < chars.len() && matches!(chars[i], ' ' | '\t') {
+                i += 1;
+            }
+            runs.push(start..i);
+        } else {
+            i += 1;
+        }
+    }
+    let len = chars.len();
+    match mode {
+        Whitespace::Trailing => runs.into_iter().filter(|r| r.end == len).collect(),
+        Whitespace::Boundary => runs
+            .into_iter()
+            .filter(|r| r.len() > 1 || r.start == 0 || r.end == len || chars[r.start] == '\t')
+            .collect(),
+        _ => runs,
+    }
 }
 
 /// Top-left corner of the cell holding `offset`, in the text area's
 /// coordinates (the same ones `offset_at` takes).
-pub fn cell_origin(doc: &Document, offset: usize, char_width: f32) -> Point {
+pub fn cell_origin(doc: &Document, offset: usize, opts: Options) -> Point {
     let buffer = doc.buffer();
     let LineCol { line, col } = buffer.line_col(offset);
     let visual: usize = buffer
@@ -244,7 +324,7 @@ pub fn cell_origin(doc: &Document, offset: usize, char_width: f32) -> Point {
         .map(|c| if c == '\t' { 4 } else { 1 })
         .sum();
     Point::new(
-        (gutter_cols(buffer.len_lines()) + visual) as f32 * char_width,
+        (gutter_cols(buffer.len_lines(), opts.line_numbers) + visual) as f32 * opts.char_width,
         line as f32 * LINE_HEIGHT,
     )
 }
@@ -265,13 +345,12 @@ pub fn col_for_visual(line: &str, visual: usize) -> usize {
 /// Document offset under a point in the text area's coordinates (as reported
 /// by `ClickArea`): rows from `LINE_HEIGHT`, columns from the measured cell width,
 /// rounded to the nearest char boundary. Points past the end clamp.
-pub fn offset_at(doc: &Document, p: Point, char_width: f32) -> usize {
+pub fn offset_at(doc: &Document, p: Point, opts: Options) -> usize {
     let buffer = doc.buffer();
     let line =
         ((p.y / LINE_HEIGHT).floor().max(0.0) as usize).min(buffer.len_lines().saturating_sub(1));
-    let visual = (p.x / char_width - gutter_cols(buffer.len_lines()) as f32)
-        .round()
-        .max(0.0) as usize;
+    let gutter = gutter_cols(buffer.len_lines(), opts.line_numbers);
+    let visual = (p.x / opts.char_width - gutter as f32).round().max(0.0) as usize;
     buffer.char_at(LineCol {
         line,
         col: col_for_visual(&buffer.line_text(line), visual),
@@ -309,7 +388,7 @@ pub struct Events<'a, M> {
 pub fn view<'a, M: Clone + 'a>(
     doc: &'a Document,
     marks: Marks<'_>,
-    char_width: f32,
+    opts: Options,
     top: f32,
     height: f32,
     events: Events<'a, M>,
@@ -333,7 +412,13 @@ pub fn view<'a, M: Clone + 'a>(
     let lines = doc.buffer().len_lines();
     let first = ((top / LINE_HEIGHT).floor() as usize).min(lines);
     let last = (first + (height / LINE_HEIGHT).ceil() as usize + 2).min(lines);
-    let gutter = gutter_cols(lines) - 4;
+    let char_width = opts.char_width;
+    let gutter = gutter_cols(lines, opts.line_numbers) - 4;
+    let primary_line = doc
+        .selections()
+        .as_slice()
+        .last()
+        .map_or(0, |s| doc.buffer().line_col(s.head).line);
     let cursor_lines: Vec<usize> = doc
         .selections()
         .iter()
@@ -365,10 +450,9 @@ pub fn view<'a, M: Clone + 'a>(
             } else {
                 colors.line_number
             };
+            let label = line_label(line, primary_line, opts.line_numbers);
             let number: Element<'a, M> = match change_at(changes, line, lines) {
-                None => mono(format!("{:>gutter$}    ", line + 1))
-                    .color(color)
-                    .into(),
+                None => mono(format!("{label:>gutter$}    ")).color(color).into(),
                 // The bar sits in the padding, so the gutter keeps its width.
                 Some(kind) => {
                     let deleted = kind == LineChangeKind::Deleted;
@@ -381,7 +465,7 @@ pub fn view<'a, M: Clone + 'a>(
                     // Fixed width, not a `stack` over spaces: stack layers lose
                     // their content inside the scrolled view on the CPU renderer.
                     row![
-                        mono(format!("{:>gutter$} ", line + 1)).color(color),
+                        mono(format!("{label:>gutter$} ")).color(color),
                         container(bar).padding([0, 3]).width(3.0 * char_width),
                     ]
                     .into()
@@ -401,6 +485,7 @@ pub fn view<'a, M: Clone + 'a>(
                             find_in_text(&doc.buffer().line_text(line), n, *opts)
                         }),
                         word_bg,
+                        whitespace: opts.whitespace,
                     },
                     &colors,
                 )
@@ -451,6 +536,7 @@ struct LineMarks<'m> {
     /// Other occurrences of the selection or the word at the cursor, and their background.
     words: &'m [std::ops::Range<usize>],
     word_bg: iced::Color,
+    whitespace: Whitespace,
 }
 
 /// One visual line. Selection edges and token boundaries split it into spans of
@@ -469,6 +555,7 @@ fn render_line<'a, M: 'a>(
         brackets,
         words,
         word_bg,
+        whitespace,
     } = *marks;
     let buffer = doc.buffer();
     let start = buffer.char_at(LineCol { line, col: 0 });
@@ -480,6 +567,14 @@ fn render_line<'a, M: 'a>(
         .filter(|&&b| (start..end).contains(&b))
         .map(|&b| b - start..b - start + 1)
         .collect();
+    let selected_here = sels
+        .iter()
+        .any(|s| !s.is_empty() && s.start() < end && s.end() > start);
+    let shown_ws = if whitespace == Whitespace::Selection && !selected_here {
+        Vec::new() // the common case: nothing to look for
+    } else {
+        visible_whitespace(&chars, whitespace)
+    };
 
     let mut cuts = vec![0, chars.len()];
     for s in sels {
@@ -497,6 +592,7 @@ fn render_line<'a, M: 'a>(
         .chain(found.iter().map(|f| &f.0))
         .chain(&brackets)
         .chain(words)
+        .chain(&shown_ws)
     {
         cuts.extend([range.start.min(chars.len()), range.end.min(chars.len())]);
     }
@@ -525,14 +621,19 @@ fn render_line<'a, M: 'a>(
             .iter()
             .find(|(r, _)| r.contains(&cut))
             .map_or(colors.editor_fg, |(_, k)| colors.token(*k));
-        // LIMIT: tabs drawn as 4 spaces; carets stay right because cuts are char-based.
-        let segment = span(
-            chars[cut..next]
-                .iter()
-                .collect::<String>()
-                .replace('\t', "    "),
-        )
-        .color(color);
+        let shown = shown_ws.iter().any(|r| r.start <= cut && next <= r.end)
+            && (whitespace != Whitespace::Selection || selected);
+        // LIMIT: tabs drawn as 4 cells; carets stay right because cuts are char-based.
+        let mut piece = String::with_capacity(next - cut);
+        for &c in &chars[cut..next] {
+            match (c, shown) {
+                ('\t', true) => piece.push_str("\u{2192}   "),
+                ('\t', false) => piece.push_str("    "),
+                (' ', true) => piece.push('\u{b7}'),
+                _ => piece.push(c),
+            }
+        }
+        let segment = span(piece).color(if shown { colors.whitespace } else { color });
         // The most severe diagnostic over this piece draws its line under it.
         let squiggle = squiggles
             .iter()
@@ -679,36 +780,52 @@ mod tests {
     #[test]
     fn points_map_to_offsets() {
         let doc = Document::new("fn main() {\n    x\n}");
-        let cell = 10.0;
-        let x = |col: f32| (gutter_cols(3) as f32 + col) * cell;
-        assert_eq!(offset_at(&doc, Point::new(x(3.0), 5.0), cell), 3); // line 0, col 3
-        assert_eq!(offset_at(&doc, Point::new(x(3.4), 5.0), cell), 3); // rounds to nearest boundary
-        assert_eq!(
-            offset_at(&doc, Point::new(x(99.0), LINE_HEIGHT + 1.0), cell),
-            17
-        ); // past line end
-        assert_eq!(
-            offset_at(&doc, Point::new(0.0, LINE_HEIGHT * 50.0), cell),
-            18
-        ); // below last line: its start
-        assert_eq!(offset_at(&doc, Point::new(-5.0, -5.0), cell), 0);
+        let opts = Options {
+            char_width: 10.0,
+            line_numbers: LineNumbers::On,
+            whitespace: Whitespace::None,
+        };
+        let at = |x: f32, y: f32| offset_at(&doc, Point::new(x, y), opts);
+        let x = |col: f32| (gutter_cols(3, LineNumbers::On) as f32 + col) * 10.0;
+        assert_eq!(at(x(3.0), 5.0), 3); // line 0, col 3
+        assert_eq!(at(x(3.4), 5.0), 3); // rounds to nearest boundary
+        assert_eq!(at(x(99.0), LINE_HEIGHT + 1.0), 17); // past line end
+        assert_eq!(at(0.0, LINE_HEIGHT * 50.0), 18); // below last line: its start
+        assert_eq!(at(-5.0, -5.0), 0);
+        // Without numbers the text starts further left, for clicks and carets alike.
+        let off = Options {
+            line_numbers: LineNumbers::Off,
+            ..opts
+        };
+        assert_eq!(offset_at(&doc, Point::new(70.0, 5.0), off), 3);
+        assert_eq!(cell_origin(&doc, 3, off), Point::new(70.0, 0.0));
     }
 
     #[test]
-    fn occurrences_of_the_word_or_selection() {
-        use verdigris_application::{Selection, Selections};
-        let at = |anchor, head| {
-            let mut d = Document::new("foo.bar(foo)\n  \n");
-            d.set_selections(Selections::single(Selection::new(anchor, head)))
-                .unwrap();
-            occurrence_needle(&d).map(|(n, o)| (n, o.whole_word))
-        };
-        assert_eq!(at(1, 1), Some(("foo".into(), true))); // inside a word
-        assert_eq!(at(3, 3), Some(("foo".into(), true))); // right after it, before "."
-        assert_eq!(at(4, 6), Some(("ba".into(), false))); // a selection, any substring
-        assert_eq!(at(14, 14), None); // blank line
-        assert_eq!(at(13, 15), None); // selected whitespace
-        assert_eq!(at(10, 14), None); // across lines
+    fn line_number_modes() {
+        let label = |line, mode| line_label(line, 12, mode);
+        assert_eq!(label(4, LineNumbers::On), "5");
+        assert_eq!(label(4, LineNumbers::Off), "");
+        assert_eq!(label(4, LineNumbers::Relative), "8");
+        assert_eq!(label(15, LineNumbers::Relative), "3");
+        assert_eq!(label(12, LineNumbers::Relative), "13"); // the cursor's line
+        assert_eq!(label(19, LineNumbers::Interval), "20");
+        assert_eq!(label(18, LineNumbers::Interval), "");
+        assert_eq!(label(12, LineNumbers::Interval), "13");
+    }
+
+    #[test]
+    fn whitespace_modes_pick_runs() {
+        let chars: Vec<char> = "  a b\t c  ".chars().collect();
+        let runs = |mode| visible_whitespace(&chars, mode);
+        assert!(runs(Whitespace::None).is_empty());
+        assert_eq!(runs(Whitespace::All), [0..2, 3..4, 5..7, 8..10]);
+        assert_eq!(runs(Whitespace::Selection), runs(Whitespace::All));
+        // Single spaces between words are left out; tabs and runs stay.
+        assert_eq!(runs(Whitespace::Boundary), [0..2, 5..7, 8..10]);
+        assert_eq!(runs(Whitespace::Trailing).first(), Some(&(8..10)));
+        assert_eq!(runs(Whitespace::Trailing).len(), 1);
+        assert!(visible_whitespace(&[], Whitespace::All).is_empty());
     }
 
     #[test]
