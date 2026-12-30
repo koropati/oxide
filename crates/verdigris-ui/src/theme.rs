@@ -306,6 +306,9 @@ pub mod glyph {
     pub const REMOVE: char = '\u{eb3b}';
     pub const CHECK: char = '\u{eab2}';
     pub const REFRESH: char = '\u{eb37}';
+    pub const NEW_FILE: char = '\u{ea7f}';
+    pub const NEW_FOLDER: char = '\u{ea80}';
+    pub const COLLAPSE_ALL: char = '\u{eac5}';
     pub const DIFF: char = '\u{eae1}';
     pub const SYMBOL_METHOD: char = '\u{ea8c}';
     pub const SYMBOL_FIELD: char = '\u{eb5f}';

@@ -95,6 +95,19 @@ impl Explorer {
         }
     }
 
+    /// Close every folder but the root (the Explorer's Collapse Folders).
+    pub fn collapse_all(&mut self) {
+        let root = self.root.clone();
+        self.expanded.retain(|dir, _| *dir == root);
+    }
+
+    /// Show `dir`'s contents, opening it (and listing it again) if needed.
+    pub fn open_dir(&mut self, dir: &Path) {
+        if !self.expanded.contains_key(dir) {
+            self.toggle(dir);
+        }
+    }
+
     /// Is `path` a row of an open folder?
     #[cfg(test)]
     pub fn lists(&self, path: &Path) -> bool {
@@ -152,6 +165,7 @@ impl Explorer {
         icons: Option<FileIcons<'_>>,
         on_dir: impl Fn(PathBuf) -> M + 'a,
         on_file: impl Fn(PathBuf) -> M + 'a,
+        actions: Element<'a, M>,
     ) -> Element<'a, M> {
         let folder = self
             .root
@@ -161,7 +175,11 @@ impl Explorer {
         let c = theme::colors();
         let header = row![
             icon(glyph::CHEVRON_DOWN, 14).color(c.sidebar_fg),
-            text(folder).size(11).color(c.sidebar_fg)
+            text(folder)
+                .size(11)
+                .color(c.sidebar_fg)
+                .width(Length::Fill),
+            actions,
         ]
         .spacing(2)
         .align_y(iced::Alignment::Center);

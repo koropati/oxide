@@ -18,7 +18,9 @@ pub use assistant::{
     MAX_SELECTION_CONTEXT, Role, excerpt, system_prompt,
 };
 pub use editing::Case;
-pub use files::{DirEntry, FileError, FileSystem, list_dir, open, save, workspace_files};
+pub use files::{
+    DirEntry, FileError, FileSystem, child_path, list_dir, open, save, workspace_files,
+};
 pub use language::{
     CodeAction, CompletionItem, CompletionKind, Completions, Diagnostic, DocumentSymbol,
     LanguageClient, LanguageEvent, Location, Severity, SignatureHelp, TextEdit, WorkspaceSymbol,

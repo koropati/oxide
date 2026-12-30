@@ -17,6 +17,35 @@ pub trait FileSystem {
     /// Every file under `root`, recursively, skipping the same entries `list_dir`
     /// hides and anything gitignored. Stops after `limit` files.
     fn walk_files(&self, root: &Path, limit: usize) -> io::Result<Vec<PathBuf>>;
+    /// A new empty file (and its missing parent folders); fails if something
+    /// is already there.
+    fn create_file(&self, _path: &Path) -> io::Result<()> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+    /// A new folder, with any missing parents; fails if something is already there.
+    fn create_dir(&self, _path: &Path) -> io::Result<()> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+    /// Move or rename a file or folder; fails if `to` exists.
+    fn rename(&self, _from: &Path, _to: &Path) -> io::Result<()> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+    /// Delete a file, or a folder with everything in it.
+    fn remove(&self, _path: &Path) -> io::Result<()> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+}
+
+/// A name typed for a new or renamed entry, as a path under `dir`. Empty
+/// names, absolute paths and `..` are refused, so it never leaves `dir`;
+/// `a/b.rs` names `b.rs` in a new folder `a`.
+pub fn child_path(dir: &Path, name: &str) -> Option<PathBuf> {
+    use std::path::Component;
+    let name = Path::new(name.trim());
+    let mut parts = name.components().peekable();
+    parts.peek()?;
+    let ok = parts.all(|c| matches!(c, Component::Normal(_) | Component::CurDir));
+    (ok && name.file_name().is_some()).then(|| dir.join(name))
 }
 
 /// One child in the project tree. Paths may be non-UTF-8; only display is lossy.
@@ -185,6 +214,17 @@ mod tests {
             .map(|e| e.name().into_owned())
             .collect();
         assert_eq!(names, ["alpha", "Zeta", "A.md", "a.md", "b.rs"]);
+    }
+
+    #[test]
+    fn typed_names_stay_inside_their_folder() {
+        let dir = Path::new("/w/src");
+        assert_eq!(child_path(dir, " a.rs "), Some(dir.join("a.rs")));
+        assert_eq!(child_path(dir, "sub/b.rs"), Some(dir.join("sub/b.rs")));
+        assert_eq!(child_path(dir, "./c"), Some(dir.join("./c")));
+        for bad in ["", "  ", "..", "../x", "a/../../x", "/etc/passwd", "."] {
+            assert_eq!(child_path(dir, bad), None, "{bad:?}");
+        }
     }
 
     #[test]
