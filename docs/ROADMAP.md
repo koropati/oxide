@@ -51,6 +51,11 @@ Legenda: ✅ selesai · ⏳ berikutnya · ☐ belum
   - **auto-close** bracket dan tanda kutip;
   - **Ctrl+D / Ctrl+Shift+L;**
   - menu Selection
+- ✅ Bracket dan kemunculan seperti VS Code:
+  - **bracket match:** pasangan bracket di samping kursor disorot (kotak dan latar `editorBracketMatch`);
+  - **Go to Bracket** (Ctrl+Shift+\\): ke pasangannya, atau ke bracket penutup blok bila kursor tidak di samping bracket;
+  - **highlight kemunculan:** kata di kursor (`editor.wordHighlightBackground`, kata utuh) dan teks yang diseleksi (`editor.selectionHighlightBackground`), dihitung hanya untuk baris yang terlihat
+- ☐ Bracket lanjutan: bracket pair colorization, indent guide, match di setiap kursor, abaikan bracket di string/komentar
 - ☐ Find lanjutan: regex, preserve case, cari di dalam seleksi, riwayat pencarian
 - ☐ Split lanjutan: grid campuran (kanan dan bawah sekaligus), drag tab antar group, ukuran group bisa di-drag, kursor terpisah per group
 - ✅ Pulihkan sesi per folder seperti VS Code: file yang terbuka beserta kursornya, scroll file aktif, folder Explorer yang terbuka, layout (side bar, panel, secondary side bar, status bar, ukuran); disimpan saat jendela ditutup di `sessions.json` (30 folder terakhir)

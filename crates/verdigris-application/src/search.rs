@@ -145,11 +145,15 @@ pub struct FindOptions {
 /// Every match of `query` in the document, as char ranges, for the find widget.
 // LIMIT: no regex; ignoring case folds ASCII only, as `search` does.
 pub fn find_in_document(doc: &Document, query: &str, opts: FindOptions) -> Vec<Range<usize>> {
+    find_in_text(&doc.buffer().to_string(), query, opts)
+}
+
+/// Every match of `query` in `text`, as char ranges within it.
+pub fn find_in_text(text: &str, query: &str, opts: FindOptions) -> Vec<Range<usize>> {
     let mut out = Vec::new();
     if query.is_empty() {
         return out;
     }
-    let text = doc.buffer().to_string();
     let is_word = |c: char| c.is_alphanumeric() || c == '_';
     let (mut byte, mut ch, mut from) = (0, 0, 0);
     while let Some(i) = if opts.match_case {

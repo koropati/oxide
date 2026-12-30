@@ -360,6 +360,7 @@ enum Action {
     CopyLineDown,
     AddNextOccurrence,
     SelectAllOccurrences,
+    JumpToBracket,
     GoToSymbol,
     FindReferences,
     NewTerminal,
@@ -470,6 +471,7 @@ fn menu_items(menu: Menu) -> &'static [(&'static str, &'static str, Action)] {
             ("Go to Symbol in Editor...", "Shift+O", Action::GoToSymbol),
             ("Go to Definition", "F12", Action::GoToDefinition),
             ("Go to References", "Shift+F12", Action::FindReferences),
+            ("Go to Bracket", "Shift+\\", Action::JumpToBracket),
             ("Rename Symbol", "F2", Action::RenameSymbol),
             ("Focus First Editor Group", "1", Action::FocusGroup(0)),
             ("Focus Second Editor Group", "2", Action::FocusGroup(1)),
@@ -591,6 +593,7 @@ fn shortcut_action(key: &Key, m: Modifiers) -> Option<Action> {
                 ("x", true) => Some(Action::ShowExtensions),
                 ("v", true) => Some(Action::OpenPreview),
                 ("\\", false) => Some(Action::SplitRight),
+                ("\\" | "|", true) => Some(Action::JumpToBracket),
                 (n @ ("1" | "2" | "3" | "4"), false) => {
                     n.parse::<u8>().ok().map(|n| Action::FocusGroup(n - 1))
                 }
@@ -2650,6 +2653,7 @@ impl App {
             Action::CopyLineDown => self.run(Command::CopyLines { down: true }),
             Action::AddNextOccurrence => self.select(Command::AddNextOccurrence),
             Action::SelectAllOccurrences => self.select(Command::SelectAllOccurrences),
+            Action::JumpToBracket => self.select(Command::JumpToBracket),
             Action::Copy => match self.workspace.active() {
                 Some(tab) => iced::clipboard::write(copy_text(tab.doc())),
                 None => Task::none(),
@@ -8404,6 +8408,13 @@ mod tests {
             shortcut_action(&Key::Named(Named::F1), Modifiers::empty()),
             Some(Action::CommandPalette)
         );
+        // Shift may or may not turn "\\" into "|", depending on the layout.
+        for key in ["\\", "|"] {
+            assert_eq!(
+                shortcut_action(&ch(key), Modifiers::COMMAND | Modifiers::SHIFT),
+                Some(Action::JumpToBracket)
+            );
+        }
         assert_eq!(
             shortcut_action(&Key::Named(Named::F12), Modifiers::empty()),
             Some(Action::GoToDefinition)

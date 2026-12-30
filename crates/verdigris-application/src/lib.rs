@@ -27,8 +27,8 @@ pub use line_diff::{
     DiffLine, DiffLineKind, LineChange, LineChangeKind, line_changes, quick_diff, unified_diff,
 };
 pub use search::{
-    FindOptions, MAX_FILES, SearchHit, find_in_document, fuzzy_match, replace_in_document,
-    replace_in_file, replace_matches, search,
+    FindOptions, MAX_FILES, SearchHit, find_in_document, find_in_text, fuzzy_match,
+    replace_in_document, replace_in_file, replace_matches, search,
 };
 pub use syntax::{
     ByteToken, Highlighted, LineSpans, SyntaxHighlighter, TokenKind, highlight_window, line_spans,
@@ -126,6 +126,8 @@ pub enum Command {
         ranges: Vec<Range<usize>>,
         text: String,
     },
+    /// Ctrl+Shift+\: each cursor to its matching bracket (see `Buffer::bracket_jump`).
+    JumpToBracket,
 }
 
 pub fn execute(doc: &mut Document, cmd: Command) -> Result<()> {
@@ -198,6 +200,13 @@ pub fn execute(doc: &mut Document, cmd: Command) -> Result<()> {
         Command::TrimTrailingWhitespace => editing::trim_trailing_whitespace(doc),
         Command::InsertFinalNewline => editing::insert_final_newline(doc),
         Command::ReplaceAll { ranges, text } => search::replace_matches(doc, &ranges, &text),
+        Command::JumpToBracket => {
+            let b = doc.buffer();
+            let to = sels
+                .iter()
+                .map(|s| Selection::cursor(b.bracket_jump(s.head).unwrap_or(s.head)));
+            doc.set_selections(Selections::new(to.collect())?)
+        }
     }
 }
 
@@ -639,6 +648,16 @@ mod tests {
         run(&mut d, [Command::SelectTo(1)]); // dragging back past the anchor
         assert_eq!(d.selections().as_slice(), &[Selection::new(8, 1)]);
         assert!(execute(&mut d, Command::SelectTo(99)).is_err());
+    }
+
+    #[test]
+    fn jump_to_bracket_moves_every_cursor() {
+        // A cursor before "(" and one inside "[..]" away from its brackets.
+        let mut d = doc_with_cursors("f(x) [a b]", &[1, 7]);
+        run(&mut d, [Command::JumpToBracket]);
+        assert_eq!(heads(&d), [3, 9]);
+        run(&mut d, [Command::JumpToBracket]);
+        assert_eq!(heads(&d), [1, 5]); // back from before ")"; and from before "]"
     }
 
     #[test]

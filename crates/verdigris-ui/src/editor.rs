@@ -7,8 +7,8 @@ use iced::widget::text::{LineHeight, Wrapping};
 use iced::widget::{Space, column, container, rich_text, row, scrollable, span, text};
 use iced::{Border, Element, Font, Length, Point, Size};
 use verdigris_application::{
-    Command, Diagnostic, Document, Highlighted, LineChange, LineChangeKind, LineCol, Motion,
-    Severity, TokenKind,
+    Command, Diagnostic, Document, FindOptions, Highlighted, LineChange, LineChangeKind, LineCol,
+    Motion, Severity, TokenKind, find_in_text,
 };
 
 use crate::click_area::ClickArea;
@@ -159,6 +159,28 @@ fn squiggles(
         })
         .filter(|(r, _)| !r.is_empty())
         .collect()
+}
+
+/// What VS Code highlights wherever else it occurs: the selected text (one
+/// line, not blank), else the word at or just before an empty cursor, whole.
+fn occurrence_needle(doc: &Document) -> Option<(String, FindOptions)> {
+    let b = doc.buffer();
+    let s = doc.selections().as_slice().last()?;
+    let (range, whole_word) = if s.is_empty() {
+        let word = b
+            .word_at(s.head)
+            .or_else(|| b.word_at(s.head.checked_sub(1)?))?;
+        (word, true)
+    } else {
+        (s.range(), false)
+    };
+    let text = b.slice(range).ok()?;
+    let blank = text.trim().is_empty() || text.contains(['\n', '\r']);
+    let opts = FindOptions {
+        match_case: true,
+        whole_word,
+    };
+    (!blank).then_some((text, opts))
 }
 
 /// Find matches on `line`, as char ranges within it, flagged when current.
@@ -319,6 +341,18 @@ pub fn view<'a, M: Clone + 'a>(
         .collect();
     // Read once per view: scrolling rebuilds every visible line each frame.
     let colors = theme::colors();
+    // LIMIT: the primary cursor only; VS Code matches brackets at every cursor.
+    let brackets = doc
+        .selections()
+        .as_slice()
+        .last()
+        .and_then(|s| doc.buffer().matching_bracket(s.head))
+        .map_or(Vec::new(), |(o, c)| vec![o, c]);
+    let needle = occurrence_needle(doc);
+    let word_bg = match &needle {
+        Some((_, opts)) if !opts.whole_word => colors.selection_highlight,
+        _ => colors.word_highlight,
+    };
     let body = column![
         Space::new().height(first as f32 * LINE_HEIGHT),
         // Keyed by line number: when scrolling shifts the rows, each line keeps its
@@ -358,9 +392,16 @@ pub fn view<'a, M: Clone + 'a>(
                 render_line(
                     doc,
                     line,
-                    spans.map_or(&[], |h| h.line(line)),
-                    &squiggles(diagnostics, line, doc.buffer().line_len(line)),
-                    &matches_on(doc, found, current_match, line),
+                    &LineMarks {
+                        tokens: spans.map_or(&[], |h| h.line(line)),
+                        squiggles: &squiggles(diagnostics, line, doc.buffer().line_len(line)),
+                        found: &matches_on(doc, found, current_match, line),
+                        brackets: &brackets,
+                        words: &needle.as_ref().map_or(Vec::new(), |(n, opts)| {
+                            find_in_text(&doc.buffer().line_text(line), n, *opts)
+                        }),
+                        word_bg,
+                    },
                     &colors,
                 )
             ])
@@ -400,22 +441,45 @@ pub fn mono<'a>(s: String) -> iced::widget::Text<'a> {
         .wrapping(Wrapping::None)
 }
 
+/// What one line draws over its text; ranges are chars within the line.
+struct LineMarks<'m> {
+    tokens: &'m [(std::ops::Range<usize>, TokenKind)],
+    squiggles: &'m [(std::ops::Range<usize>, Severity)],
+    found: &'m [(std::ops::Range<usize>, bool)],
+    /// The matched bracket pair, as document offsets.
+    brackets: &'m [usize],
+    /// Other occurrences of the selection or the word at the cursor, and their background.
+    words: &'m [std::ops::Range<usize>],
+    word_bg: iced::Color,
+}
+
 /// One visual line. Selection edges and token boundaries split it into spans of
 /// one `rich_text` (one shaped paragraph per line, not one widget per token);
 /// only carets break it into separate pieces.
 fn render_line<'a, M: 'a>(
     doc: &'a Document,
     line: usize,
-    tokens: &[(std::ops::Range<usize>, TokenKind)],
-    squiggles: &[(std::ops::Range<usize>, Severity)],
-    found: &[(std::ops::Range<usize>, bool)],
+    marks: &LineMarks<'_>,
     colors: &theme::Colors,
 ) -> Element<'a, M> {
+    let LineMarks {
+        tokens,
+        squiggles,
+        found,
+        brackets,
+        words,
+        word_bg,
+    } = *marks;
     let buffer = doc.buffer();
     let start = buffer.char_at(LineCol { line, col: 0 });
     let chars: Vec<char> = buffer.line_text(line).chars().collect();
     let end = start + chars.len();
     let sels = doc.selections().as_slice();
+    let brackets: Vec<std::ops::Range<usize>> = brackets
+        .iter()
+        .filter(|&&b| (start..end).contains(&b))
+        .map(|&b| b - start..b - start + 1)
+        .collect();
 
     let mut cuts = vec![0, chars.len()];
     for s in sels {
@@ -431,6 +495,8 @@ fn render_line<'a, M: 'a>(
         .map(|t| &t.0)
         .chain(squiggles.iter().map(|s| &s.0))
         .chain(found.iter().map(|f| &f.0))
+        .chain(&brackets)
+        .chain(words)
     {
         cuts.extend([range.start.min(chars.len()), range.end.min(chars.len())]);
     }
@@ -478,12 +544,25 @@ fn render_line<'a, M: 'a>(
             .filter(|(r, _)| r.start <= cut && next <= r.end)
             .map(|(_, current)| *current)
             .max();
-        spans.push(match (selected, hit, squiggle) {
+        let covers = |r: &std::ops::Range<usize>| r.start <= cut && next <= r.end;
+        let bracket = brackets.iter().any(covers);
+        let segment = match (selected, hit, squiggle) {
             (true, _, _) => segment.background(colors.selection),
             (false, Some(true), _) => segment.background(colors.find_current),
             (false, Some(false), _) => segment.background(colors.find_match),
+            _ if bracket => segment.background(colors.bracket_match),
+            _ if words.iter().any(covers) => segment.background(word_bg),
             (false, None, Some(severity)) => segment.background(theme::squiggle(severity)),
             (false, None, None) => segment,
+        };
+        spans.push(if bracket {
+            segment.border(Border {
+                color: colors.bracket_match_border,
+                width: 1.0,
+                radius: 0.0.into(),
+            })
+        } else {
+            segment
         });
     }
     pieces.push(paragraph(spans));
@@ -613,6 +692,23 @@ mod tests {
             18
         ); // below last line: its start
         assert_eq!(offset_at(&doc, Point::new(-5.0, -5.0), cell), 0);
+    }
+
+    #[test]
+    fn occurrences_of_the_word_or_selection() {
+        use verdigris_application::{Selection, Selections};
+        let at = |anchor, head| {
+            let mut d = Document::new("foo.bar(foo)\n  \n");
+            d.set_selections(Selections::single(Selection::new(anchor, head)))
+                .unwrap();
+            occurrence_needle(&d).map(|(n, o)| (n, o.whole_word))
+        };
+        assert_eq!(at(1, 1), Some(("foo".into(), true))); // inside a word
+        assert_eq!(at(3, 3), Some(("foo".into(), true))); // right after it, before "."
+        assert_eq!(at(4, 6), Some(("ba".into(), false))); // a selection, any substring
+        assert_eq!(at(14, 14), None); // blank line
+        assert_eq!(at(13, 15), None); // selected whitespace
+        assert_eq!(at(10, 14), None); // across lines
     }
 
     #[test]
