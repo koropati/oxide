@@ -4,6 +4,7 @@
 mod assistant;
 mod editing;
 mod files;
+mod folding;
 mod language;
 mod line_diff;
 mod search;
@@ -21,6 +22,7 @@ pub use editing::Case;
 pub use files::{
     DirEntry, FileError, FileSystem, child_path, list_dir, open, save, workspace_files,
 };
+pub use folding::{hidden_lines, region_at};
 pub use language::{
     CodeAction, CompletionItem, CompletionKind, Completions, Diagnostic, DocumentSymbol,
     LanguageClient, LanguageEvent, Location, Severity, SignatureHelp, TextEdit, WorkspaceSymbol,
@@ -144,9 +146,33 @@ pub enum Command {
         descending: bool,
     },
     JoinLines,
+    /// Ctrl+Shift+[: fold the innermost region at each cursor.
+    Fold,
+    /// Ctrl+Shift+]: unfold the innermost fold at each cursor.
+    Unfold,
+    /// A click on the fold control of a line.
+    ToggleFold(usize),
+    FoldAll,
+    UnfoldAll,
 }
 
 pub fn execute(doc: &mut Document, cmd: Command) -> Result<()> {
+    let folding = matches!(
+        cmd,
+        Command::Fold
+            | Command::Unfold
+            | Command::ToggleFold(_)
+            | Command::FoldAll
+            | Command::UnfoldAll
+    );
+    run_command(doc, cmd)?;
+    if !folding {
+        folding::reveal_cursors(doc);
+    }
+    Ok(())
+}
+
+fn run_command(doc: &mut Document, cmd: Command) -> Result<()> {
     let sels = doc.selections().clone();
     match cmd {
         Command::Type(text) => {
@@ -228,6 +254,14 @@ pub fn execute(doc: &mut Document, cmd: Command) -> Result<()> {
         Command::TransformCase(case) => editing::transform_case(doc, case),
         Command::SortLines { descending } => editing::sort_lines(doc, descending),
         Command::JoinLines => editing::join_lines(doc),
+        Command::Fold => folding::fold(doc),
+        Command::Unfold => folding::unfold(doc),
+        Command::ToggleFold(line) => folding::toggle(doc, line),
+        Command::FoldAll => folding::fold_all(doc),
+        Command::UnfoldAll => {
+            doc.set_folds(Vec::new());
+            Ok(())
+        }
         Command::JumpToBracket => {
             let b = doc.buffer();
             let to = sels

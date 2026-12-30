@@ -8,7 +8,7 @@ use iced::widget::{Space, column, container, rich_text, row, scrollable, span, t
 use iced::{Border, Element, Font, Length, Point, Size};
 use verdigris_application::{
     Command, Diagnostic, Document, FindOptions, Highlighted, LineChange, LineChangeKind, LineCol,
-    Motion, Severity, TokenKind, find_in_text,
+    Motion, Severity, TokenKind, find_in_text, hidden_lines,
 };
 
 use crate::click_area::ClickArea;
@@ -448,6 +448,81 @@ pub fn sticky_view<'a, M: Clone + 'a>(
         .into()
 }
 
+/// Where lines are drawn once folds hide some: line <-> row (each row is one
+/// line height tall).
+pub struct Rows {
+    /// Hidden lines, sorted and merged.
+    hidden: Vec<std::ops::Range<usize>>,
+    lines: usize,
+}
+
+impl Rows {
+    pub fn new(doc: &Document) -> Self {
+        let b = doc.buffer();
+        let mut hidden: Vec<std::ops::Range<usize>> =
+            doc.folds().iter().map(|f| hidden_lines(b, f)).collect();
+        hidden.sort_by_key(|r| r.start);
+        let mut merged: Vec<std::ops::Range<usize>> = Vec::with_capacity(hidden.len());
+        for r in hidden {
+            match merged.last_mut() {
+                Some(last) if r.start <= last.end => last.end = last.end.max(r.end),
+                _ => merged.push(r),
+            }
+        }
+        Self {
+            hidden: merged,
+            lines: b.len_lines(),
+        }
+    }
+
+    /// Rows drawn: lines minus hidden ones.
+    pub fn count(&self) -> usize {
+        self.lines - self.hidden.iter().map(|r| r.len()).sum::<usize>()
+    }
+
+    /// The row `line` is drawn on; a hidden line is on its fold's first line's row.
+    pub fn row(&self, line: usize) -> usize {
+        let mut before = 0;
+        for r in &self.hidden {
+            if r.end <= line {
+                before += r.len();
+            } else if r.start <= line {
+                return (r.start - 1).saturating_sub(before);
+            } else {
+                break;
+            }
+        }
+        line.saturating_sub(before)
+    }
+
+    /// The line drawn on `row` (the last one past the end).
+    pub fn line(&self, row: usize) -> usize {
+        let mut line = row;
+        for r in &self.hidden {
+            if r.start <= line {
+                line += r.len();
+            } else {
+                break;
+            }
+        }
+        line.min(self.lines.saturating_sub(1))
+    }
+
+    /// Does a fold start at `line` (its next lines hidden)?
+    pub fn folded(&self, line: usize) -> bool {
+        self.hidden.iter().any(|r| r.start == line + 1)
+    }
+}
+
+/// The line whose gutter (line numbers and fold control) is under `p`, if `p`
+/// is in the gutter: a click there folds or unfolds.
+pub fn gutter_line(doc: &Document, p: Point, opts: Options) -> Option<usize> {
+    let width = gutter_cols(doc.buffer().len_lines(), opts.line_numbers) as f32 * opts.char_width;
+    let rows = Rows::new(doc);
+    let row = (p.y / opts.line_height).floor().max(0.0) as usize;
+    (p.x < width && row < rows.count()).then(|| rows.line(row))
+}
+
 /// Columns of the line-number gutter (number plus padding), as drawn by `view`.
 /// Without numbers, the padding still leaves room for the quick diff bars.
 fn gutter_cols(lines: usize, numbers: LineNumbers) -> usize {
@@ -511,7 +586,7 @@ pub fn cell_origin(doc: &Document, offset: usize, opts: Options) -> Point {
         .sum();
     Point::new(
         (gutter_cols(buffer.len_lines(), opts.line_numbers) + visual) as f32 * opts.char_width,
-        line as f32 * opts.line_height,
+        Rows::new(doc).row(line) as f32 * opts.line_height,
     )
 }
 
@@ -533,8 +608,10 @@ pub fn col_for_visual(line: &str, visual: usize) -> usize {
 /// rounded to the nearest char boundary. Points past the end clamp.
 pub fn offset_at(doc: &Document, p: Point, opts: Options) -> usize {
     let buffer = doc.buffer();
-    let line = ((p.y / opts.line_height).floor().max(0.0) as usize)
-        .min(buffer.len_lines().saturating_sub(1));
+    let rows = Rows::new(doc);
+    let row =
+        ((p.y / opts.line_height).floor().max(0.0) as usize).min(rows.count().saturating_sub(1));
+    let line = rows.line(row);
     let gutter = gutter_cols(buffer.len_lines(), opts.line_numbers);
     let visual = (p.x / opts.char_width - gutter as f32).round().max(0.0) as usize;
     buffer.char_at(LineCol {
@@ -543,10 +620,10 @@ pub fn offset_at(doc: &Document, p: Point, opts: Options) -> usize {
     })
 }
 
-/// Scroll offset to keep `line` visible, scrolling as little as possible;
-/// `None` when it already is.
-pub fn scroll_target(line: usize, top: f32, height: f32, line_height: f32) -> Option<f32> {
-    let y = line as f32 * line_height;
+/// Scroll offset to keep `row` (see `Rows`) visible, scrolling as little as
+/// possible; `None` when it already is.
+pub fn scroll_target(row: usize, top: f32, height: f32, line_height: f32) -> Option<f32> {
+    let y = row as f32 * line_height;
     if y < top {
         Some(y)
     } else if y + line_height > top + height {
@@ -597,9 +674,11 @@ pub fn view<'a, M: Clone + 'a>(
         unhover: on_unhover,
     } = events;
     let lines = doc.buffer().len_lines();
+    let rows = Rows::new(doc);
+    let total = rows.count();
     let lh = opts.line_height;
-    let first = ((top / lh).floor() as usize).min(lines);
-    let last = (first + (height / lh).ceil() as usize + 2).min(lines);
+    let first = ((top / lh).floor() as usize).min(total);
+    let last = (first + (height / lh).ceil() as usize + 2).min(total);
     let char_width = opts.char_width;
     let gutter = gutter_cols(lines, opts.line_numbers) - 4;
     let primary_line = doc
@@ -631,7 +710,7 @@ pub fn view<'a, M: Clone + 'a>(
         // Keyed by line number: when scrolling shifts the rows, each line keeps its
         // widget state (shaped text), so only newly visible lines get shaped
         // (`lines`, not iced's `keyed_column`: see there).
-        crate::lines::lines((first..last).map(|line| {
+        crate::lines::lines((first..last).map(|row| rows.line(row)).map(|line| {
             let current = cursor_lines.contains(&line);
             let color = if current {
                 colors.line_number_active
@@ -639,27 +718,56 @@ pub fn view<'a, M: Clone + 'a>(
                 colors.line_number
             };
             let label = line_label(line, primary_line, opts.line_numbers);
-            let number: Element<'a, M> = match change_at(changes, line, lines) {
-                None => code(format!("{label:>gutter$}    "), opts)
+            let folded = rows.folded(line);
+            let number: Element<'a, M> = match (change_at(changes, line, lines), folded) {
+                (None, false) => code(format!("{label:>gutter$}    "), opts)
                     .color(color)
                     .into(),
-                // The bar sits in the padding, so the gutter keeps its width.
-                Some(kind) => {
-                    let deleted = kind == LineChangeKind::Deleted;
-                    let bar = container(
-                        Space::new()
-                            .width(if deleted { 6 } else { 3 })
-                            .height(if deleted { 4.0 } else { lh }),
-                    )
-                    .style(move |_| filled(theme::gutter_color(kind)));
+                // The bar and the fold chevron sit in the padding, so the gutter
+                // keeps its width.
+                (kind, folded) => {
+                    let bar: Element<'a, M> = match kind {
+                        Some(kind) => {
+                            let deleted = kind == LineChangeKind::Deleted;
+                            container(
+                                Space::new()
+                                    .width(if deleted { 6 } else { 3 })
+                                    .height(if deleted { 4.0 } else { lh }),
+                            )
+                            .style(move |_| filled(theme::gutter_color(kind)))
+                            .into()
+                        }
+                        None => Space::new().width(3).into(),
+                    };
+                    let chevron: Element<'a, M> = if folded {
+                        theme::icon(theme::glyph::CHEVRON_RIGHT, opts.font_size)
+                            .color(colors.line_number)
+                            .into()
+                    } else {
+                        Space::new().width(0).into()
+                    };
                     // Fixed width, not a `stack` over spaces: stack layers lose
                     // their content inside the scrolled view on the CPU renderer.
                     row![
                         code(format!("{label:>gutter$} "), opts).color(color),
-                        container(bar).padding([0, 3]).width(3.0 * char_width),
+                        container(
+                            row![bar, chevron]
+                                .spacing(2)
+                                .align_y(iced::Alignment::Center)
+                        )
+                        .padding([0, 3])
+                        .width(3.0 * char_width),
                     ]
                     .into()
                 }
+            };
+            // A folded line ends with VS Code's "…" placeholder.
+            let placeholder: Element<'a, M> = if folded {
+                code(" \u{22ef} ".into(), opts)
+                    .color(colors.description_fg)
+                    .into()
+            } else {
+                Space::new().width(0).into()
             };
             let element: Element<'a, M> = container(row![
                 number,
@@ -686,7 +794,8 @@ pub fn view<'a, M: Clone + 'a>(
                     },
                     &colors,
                     opts,
-                )
+                ),
+                placeholder,
             ])
             .width(Length::Fill)
             .style(move |_| {
@@ -703,7 +812,7 @@ pub fn view<'a, M: Clone + 'a>(
             .into();
             (line, element)
         })),
-        Space::new().height((lines - last) as f32 * lh),
+        Space::new().height((total - last) as f32 * lh),
     ];
     let body = ClickArea::new(body, on_press, on_drag, on_double).on_hover(on_hover, on_unhover);
     container(
@@ -1111,6 +1220,47 @@ mod tests {
         };
         assert_eq!(offset_at(&doc, Point::new(70.0, 5.0), off), 3);
         assert_eq!(cell_origin(&doc, 3, off), Point::new(70.0, 0.0));
+    }
+
+    #[test]
+    fn rows_skip_folded_lines() {
+        use verdigris_application::{Command, execute};
+        let mut doc = Document::new("a {\n  b\n  c\n}\nd {\n  e\n}\n");
+        assert_eq!(Rows::new(&doc).count(), 8);
+        // Fold both blocks: lines 1-2 and 5 are hidden.
+        execute(&mut doc, Command::FoldAll).unwrap();
+        let rows = Rows::new(&doc);
+        assert_eq!(rows.count(), 5);
+        let drawn: Vec<usize> = (0..rows.count()).map(|r| rows.line(r)).collect();
+        assert_eq!(drawn, [0, 3, 4, 6, 7]);
+        assert_eq!(
+            (0..8).map(|l| rows.row(l)).collect::<Vec<_>>(),
+            [0, 0, 0, 1, 2, 2, 3, 4]
+        );
+        assert!(rows.folded(0) && rows.folded(4) && !rows.folded(3));
+        assert_eq!(rows.line(99), 7, "past the end: the last line");
+        // Clicks and carets use rows: row 1 is line 3 ("}").
+        let opts = Options {
+            char_width: 10.0,
+            font_size: FONT_SIZE,
+            line_height: LINE_HEIGHT,
+            line_numbers: LineNumbers::On,
+            whitespace: Whitespace::None,
+            tab_size: 4,
+            guide: None,
+            cursor: CursorStyle::Line,
+        };
+        let at = |row: f32| offset_at(&doc, Point::new(0.0, row * LINE_HEIGHT + 1.0), opts);
+        assert_eq!(doc.buffer().line_col(at(1.0)).line, 3);
+        assert_eq!(cell_origin(&doc, at(2.0), opts).y, 2.0 * LINE_HEIGHT);
+        assert_eq!(
+            gutter_line(&doc, Point::new(5.0, 2.5 * LINE_HEIGHT), opts),
+            Some(4)
+        );
+        assert_eq!(
+            gutter_line(&doc, Point::new(500.0, 2.5 * LINE_HEIGHT), opts),
+            None
+        );
     }
 
     #[test]
