@@ -866,16 +866,21 @@ impl Reader {
             encoding: Encoding,
             out: &mut Vec<DocumentSymbol>,
         ) {
-            let range = if v.get("selectionRange").is_some() {
-                &v["selectionRange"]
-            } else if v.get("location").is_some() {
+            let whole = if v.get("location").is_some() {
                 &v["location"]["range"]
             } else {
                 &v["range"]
             };
+            let range = if v.get("selectionRange").is_some() {
+                &v["selectionRange"]
+            } else {
+                whole
+            };
             if let (Some(name), Some(pos)) =
                 (v["name"].as_str(), point(lines, encoding, &range["start"]))
             {
+                let start = point(lines, encoding, &whole["start"]).unwrap_or(pos);
+                let end = point(lines, encoding, &whole["end"]).unwrap_or(pos);
                 out.push(DocumentSymbol {
                     name: name.to_string(),
                     detail: v["detail"]
@@ -884,6 +889,7 @@ impl Reader {
                         .map(Into::into),
                     kind: symbol_kind(v["kind"].as_u64()),
                     pos,
+                    range: start..end,
                     depth,
                 });
             }
@@ -1249,6 +1255,10 @@ mod tests {
                 ("go", 1, 2, CompletionKind::Function)
             ]
         );
+        // The whole range (here `at(2, 4)`), apart from where the name is.
+        assert_eq!(symbols[2].range.start, LineCol { line: 2, col: 4 });
+        assert_eq!(symbols[2].range.end, LineCol { line: 2, col: 5 });
+        assert_eq!(symbols[2].pos, LineCol { line: 2, col: 7 });
         assert_eq!(symbols[2].detail.as_deref(), Some("fn()"));
         // Flat SymbolInformation comes back in document order.
         r.handle(json!({"jsonrpc": "2.0", "id": 3, "result": [

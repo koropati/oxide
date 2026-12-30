@@ -56,8 +56,8 @@ use verdigris_application::{ChatMessage, Role, StashOp, SyncOp};
 use verdigris_application::{
     Commit, CompletionItem, Diagnostic, DiffLine, DiffLineKind, LanguageClient as _, LanguageEvent,
     RepoStatus, Revision, Severity, SignatureHelp, TextEdit, apply_text_edits, commit_staged,
-    next_problem, problem_counts, problems, rank_completions, triggers_completion, unified_diff,
-    word_before_cursor, word_completions,
+    next_problem, problem_counts, problems, rank_completions, symbol_path, triggers_completion,
+    unified_diff, word_before_cursor, word_completions,
 };
 use verdigris_extensions::{
     IconTheme, IconThemeEntry, Settings as UserSettings, ThemeEntry, ThemeKind, ThemeSource,
@@ -7654,12 +7654,10 @@ impl App {
     }
 
     /// Commits that touched the active file (VS Code's Timeline, git source).
-    /// Keep the OUTLINE on the active file: while it is shown, ask its server
-    /// for the symbols when the file or its text changed (one request at a time).
+    /// Keep the active file's symbols (OUTLINE, breadcrumbs) current: ask its
+    /// server when the file or its text changed, one request at a time.
     fn sync_outline(&mut self) {
-        if !(self.outline_open && self.sidebar && self.view == View::Explorer)
-            || self.outline_request.is_some()
-        {
+        if self.outline_request.is_some() {
             return;
         }
         let Some(tab) = self.workspace.active() else {
@@ -7722,6 +7720,7 @@ impl App {
         let note = |s: &'static str| {
             container(text(s).size(12).color(theme::colors().description_fg)).padding([2, 20])
         };
+        let current = self.symbol_path().last().copied();
         let mut list = column![];
         match symbols {
             None if active.is_none() => list = list.push(note("No file selected")),
@@ -7732,7 +7731,8 @@ impl App {
                 ))
             }
             Some(symbols) => {
-                for s in symbols {
+                for (i, s) in symbols.iter().enumerate() {
+                    let at_cursor = current == Some(i);
                     let (glyph, color) = theme::completion_icon(s.kind);
                     let line = row![
                         Space::new().width(8.0 + s.depth as f32 * 12.0),
@@ -7754,7 +7754,9 @@ impl App {
                             .width(Length::Fill)
                             .padding([1, 4])
                             .on_press(Message::PalettePick(target))
-                            .style(|_, status| theme::flat(false, status, theme::colors().fg)),
+                            .style(move |_, status| {
+                                theme::flat(at_cursor, status, theme::colors().fg)
+                            }),
                     );
                 }
             }
@@ -7767,6 +7769,24 @@ impl App {
             Message::Resize(Part::Outline, h)
         })
         .into()
+    }
+
+    /// The symbols around the active cursor, outermost first (indices into the
+    /// active file's outline), when its outline is current.
+    fn symbol_path(&self) -> Vec<usize> {
+        let Some(tab) = self.workspace.active() else {
+            return Vec::new();
+        };
+        let Some((_, _, symbols)) = self
+            .outline
+            .as_ref()
+            .filter(|(p, _, _)| Some(p.as_path()) == tab.path())
+        else {
+            return Vec::new();
+        };
+        let doc = tab.doc();
+        let head = doc.selections().as_slice().last().map_or(0, |s| s.head);
+        symbol_path(symbols, doc.buffer().line_col(head))
     }
 
     fn timeline_view(&self) -> Element<'_, Message> {
@@ -8177,6 +8197,24 @@ impl App {
                     .size(12)
                     .color(theme::colors().breadcrumb_fg),
             );
+        }
+        // Then the symbols around the cursor, as VS Code: `file.rs › impl S › go`.
+        let symbols = self.outline.as_ref().map(|(_, _, s)| s.as_slice());
+        if group == self.focused
+            && let Some(symbols) = symbols
+        {
+            for i in self.symbol_path() {
+                let s = &symbols[i];
+                let (glyph, color) = theme::completion_icon(s.kind);
+                crumbs = crumbs
+                    .push(icon(glyph::CHEVRON_RIGHT, 12).color(theme::colors().breadcrumb_fg))
+                    .push(icon(glyph, 12).color(color))
+                    .push(
+                        text(s.name.clone())
+                            .size(12)
+                            .color(theme::colors().breadcrumb_fg),
+                    );
+            }
         }
         container(crumbs)
             .padding([2, 16])
@@ -11147,6 +11185,7 @@ mod tests {
             detail: None,
             kind: CompletionKind::Function,
             pos: LineCol { line, col: 3 },
+            range: LineCol { line, col: 0 }..LineCol { line, col: 99 },
             depth: 0,
         };
         let found = vec![sym("S", 0), sym("f", 1)];
@@ -11156,6 +11195,9 @@ mod tests {
         // A click on `f` goes there.
         let _ = app.update(Message::PalettePick(Target::Line(2, 4)));
         assert_eq!(selection_of(&app), 13..13);
+        // The breadcrumbs and the highlight follow the symbol at the cursor.
+        assert_eq!(app.symbol_path(), [1]);
+        let _ = app.view();
         // Folded away, it asks nothing more.
         let _ = app.update(Message::ToggleOutline);
         assert!(!app.outline_open);
@@ -11915,6 +11957,7 @@ mod tests {
             detail: None,
             kind: CompletionKind::Function,
             pos: LineCol { line, col: 3 },
+            range: LineCol { line, col: 0 }..LineCol { line, col: 99 },
             depth: 0,
         };
         let outline = vec![symbol("S", 0), symbol("f", 1)];
