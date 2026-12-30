@@ -70,6 +70,14 @@ pub const DEFS: &[Def] = &[
         default: Fallback::Bool(true),
     },
     Def {
+        key: "editor.fontSize",
+        category: "Text Editor",
+        title: "Font Size",
+        description: "The editor's font size in pixels; the line height follows it.",
+        kind: Kind::Number { min: 6, max: 100 },
+        default: Fallback::Number(14),
+    },
+    Def {
         key: "editor.lineNumbers",
         category: "Text Editor",
         title: "Line Numbers",
@@ -271,6 +279,8 @@ pub struct Prefs {
     pub zoom_level: i64,
     pub line_numbers: LineNumbers,
     pub whitespace: Whitespace,
+    /// `editor.fontSize`.
+    pub font_size: u16,
 }
 
 impl std::default::Default for Prefs {
@@ -309,6 +319,7 @@ impl Prefs {
             status_bar: flag("workbench.statusBar.visible"),
             restore_windows: text("window.restoreWindows") != "none",
             zoom_level: number("window.zoomLevel"),
+            font_size: number("editor.fontSize").clamp(6, 100) as u16,
             line_numbers: match text("editor.lineNumbers").as_str() {
                 "off" => LineNumbers::Off,
                 "relative" => LineNumbers::Relative,

@@ -74,7 +74,8 @@ Legenda: ✅ selesai · ⏳ berikutnya · ☐ belum
   - **Menu Accounts** (GitHub CLI, identitas Git, Claude Code, AI chat) dan **menu Manage (⚙)** di bawah activity bar.
 - ✅ Zoom jendela seperti VS Code: View: Zoom In/Out (Ctrl+= / Ctrl+-) dan Reset Zoom, 20% per langkah (-8 sampai 8), disimpan sebagai `window.zoomLevel` dan bisa diatur di Settings
 - ✅ Settings per workspace seperti VS Code: `.vscode/settings.json` folder yang dibuka menimpa settings user (nilai tidak valid jatuh ke milik user), dipantau dan langsung diterapkan saat berubah; file tunggal tidak membacanya
-- ☐ Settings lanjutan: `editor.fontSize`/font family, word wrap, keybindings (Keyboard Shortcuts), tab Workspace di Settings editor, tema dari settings workspace, Settings Sync
+- ✅ `editor.fontSize` seperti VS Code: hanya teks editor (gutter ikut), tinggi baris = round(1,35 × ukuran) sama dengan VS Code, lebar sel diukur ulang sehingga klik, scroll, dan kartu hover/completion tetap tepat; terminal dan workbench tidak berubah
+- ☐ Settings lanjutan: font family, `editor.lineHeight`, ukuran font view diff, word wrap, keybindings (Keyboard Shortcuts), tab Workspace di Settings editor, tema dari settings workspace, Settings Sync
 - ✅ Terminal terintegrasi ([ADR-0008](adr/0008-integrated-terminal.md)): shell login di pseudo-terminal (ConPTY di Windows), tab TERMINAL di panel (Ctrl+`), warna ANSI/256/truecolor dari tema, ukuran mengikuti panel, scrollback, paste Ctrl+Shift+V, di-spawn saat pertama dibuka
 - ✅ View Claude Code: CLI `claude` di terminal secondary side bar ([ADR-0008](adr/0008-integrated-terminal.md))
 - ✅ Panel Claude Code seperti ekstensi VS Code ([ADR-0010](adr/0010-claude-code-panel.md)): CLI `claude` lewat stream-json, kartu tool, pertanyaan izin, mode, model, konteks file/seleksi, riwayat sesi dan resume
