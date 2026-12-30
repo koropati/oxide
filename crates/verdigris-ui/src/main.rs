@@ -50,7 +50,7 @@ use verdigris_application::{
     Reload, SearchHit, Workspace, copy_text, cut, execute, expand_replacement, find_in_document,
     highlight_window, quick_diff, replace_in_document, replace_in_file, search, workspace_files,
 };
-use verdigris_application::{ChatMessage, Role, SyncOp};
+use verdigris_application::{ChatMessage, Role, StashOp, SyncOp};
 use verdigris_application::{
     Commit, CompletionItem, Diagnostic, DiffLine, DiffLineKind, LanguageClient as _, LanguageEvent,
     RepoStatus, Revision, Severity, SignatureHelp, TextEdit, apply_text_edits, commit_staged,
@@ -425,6 +425,13 @@ enum Action {
     GitFetch,
     GitSync,
     GitDiscardAll,
+    GitStash {
+        untracked: bool,
+    },
+    /// Pop or apply `stash@{0}`.
+    GitStashLatest(StashPick),
+    /// Pick a stash to pop, apply or drop.
+    GitStashPick(StashPick),
     RevertFile,
     OpenSettings,
     OpenSettingsJson,
@@ -468,7 +475,7 @@ fn adds_cursor(m: Modifiers) -> bool {
     }
 }
 
-const PALETTE_ONLY: [(&str, Action); 21] = [
+const PALETTE_ONLY: [(&str, Action); 28] = [
     ("View: Close All Editors", Action::CloseAllEditors),
     (
         "View: Close Other Editors in Group",
@@ -502,6 +509,25 @@ const PALETTE_ONLY: [(&str, Action); 21] = [
     ("Git: Fetch", Action::GitFetch),
     ("Git: Sync", Action::GitSync),
     ("Git: Discard All Changes", Action::GitDiscardAll),
+    ("Git: Stash", Action::GitStash { untracked: false }),
+    (
+        "Git: Stash (Include Untracked)",
+        Action::GitStash { untracked: true },
+    ),
+    (
+        "Git: Pop Latest Stash",
+        Action::GitStashLatest(StashPick::Pop),
+    ),
+    (
+        "Git: Apply Latest Stash",
+        Action::GitStashLatest(StashPick::Apply),
+    ),
+    ("Git: Pop Stash...", Action::GitStashPick(StashPick::Pop)),
+    (
+        "Git: Apply Stash...",
+        Action::GitStashPick(StashPick::Apply),
+    ),
+    ("Git: Drop Stash...", Action::GitStashPick(StashPick::Drop)),
 ];
 
 /// (label, keys, action); keys are shown after the platform's primary modifier
@@ -1073,6 +1099,7 @@ enum Message {
     Discard(Vec<PathBuf>),
     /// A pull, push, fetch or sync finished: (what, git's last line or error).
     GitRemoteDone(&'static str, Result<String, String>),
+    StashesLoaded(StashPick, Result<Vec<verdigris_application::Stash>, String>),
     BranchesLoaded(Result<Vec<verdigris_application::Branch>, String>),
     BranchInput(String),
     BranchSubmit,
@@ -1463,7 +1490,8 @@ impl App {
                 | QuickPick::References(_)
                 | QuickPick::Branches(_)
                 | QuickPick::CodeActions(_)
-                | QuickPick::Recent(_),
+                | QuickPick::Recent(_)
+                | QuickPick::Stashes(..),
             )
             | None => Task::none(),
         }
@@ -1593,7 +1621,8 @@ impl App {
                 | QuickPick::References(_)
                 | QuickPick::Branches(_)
                 | QuickPick::CodeActions(_)
-                | QuickPick::Recent(_),
+                | QuickPick::Recent(_)
+                | QuickPick::Stashes(..),
             )
             | None => {}
         }
@@ -2376,6 +2405,31 @@ impl App {
                 }
                 self.refresh_git()
             }
+            Message::StashesLoaded(pick, result) => match result {
+                Ok(stashes) if stashes.is_empty() => {
+                    self.message = "There are no stashes in the repository".into();
+                    Task::none()
+                }
+                Ok(stashes) => {
+                    let choices = stashes
+                        .iter()
+                        .map(|s| (format!("#{}: {}", s.index, s.message), String::new()))
+                        .collect();
+                    self.close_palette();
+                    self.quick_pick = Some(QuickPick::Stashes(pick, stashes));
+                    let title = match pick {
+                        StashPick::Pop => "Pick a stash to pop",
+                        StashPick::Apply => "Pick a stash to apply",
+                        StashPick::Drop => "Pick a stash to drop",
+                    };
+                    self.palette = Some(Palette::pick(title, choices, 0));
+                    operation::focus(palette::INPUT_ID)
+                }
+                Err(e) => {
+                    self.log(format!("git stash list failed: {e}"));
+                    Task::none()
+                }
+            },
             Message::BranchesLoaded(result) => match result {
                 Ok(branches) => {
                     let mut choices = vec![("+ Create new branch...".to_string(), String::new())];
@@ -3150,6 +3204,19 @@ impl App {
                 operation::focus(BRANCH_INPUT_ID)
             }
             Action::GitPull => self.git_remote("pull", &[SyncOp::Pull]),
+            Action::GitStash { untracked } => self.git_stash("stash", StashOp::Push { untracked }),
+            Action::GitStashLatest(pick) => self.git_stash(pick.verb(), pick.op(0)),
+            Action::GitStashPick(pick) => {
+                if self.repo.is_none() {
+                    self.log("This folder isn't a git repository".into());
+                    return Task::none();
+                }
+                let root = self.root();
+                Task::perform(
+                    async move { GitCli.stashes(&root).map_err(|e| e.to_string()) },
+                    move |r| Message::StashesLoaded(pick, r),
+                )
+            }
             Action::GitPush => self.git_remote("push", &[SyncOp::Push]),
             Action::GitFetch => self.git_remote("fetch", &[SyncOp::Fetch]),
             // VS Code's Synchronize Changes: pull, then push.
@@ -3393,6 +3460,24 @@ impl App {
         Task::perform(async move { run().map_err(|e| e.to_string()) }, move |r| {
             Message::GitRemoteDone(what, r)
         })
+    }
+
+    /// Stash, pop, apply or drop in the background, then refresh git status.
+    fn git_stash(&mut self, what: &'static str, op: StashOp) -> Task<Message> {
+        if let Some(busy) = self.git_busy {
+            self.log(format!("git {busy} is still running"));
+            return Task::none();
+        }
+        if self.repo.is_none() {
+            self.log("This folder isn't a git repository".into());
+            return Task::none();
+        }
+        self.git_busy = Some(what);
+        let root = self.root();
+        Task::perform(
+            async move { GitCli.stash(&root, op).map_err(|e| e.to_string()) },
+            move |r| Message::GitRemoteDone(what, r),
+        )
     }
 
     fn git_task(
@@ -4825,6 +4910,15 @@ impl App {
                 match i.checked_sub(1).and_then(|i| branches.into_iter().nth(i)) {
                     None => self.perform(Action::GitCreateBranch),
                     Some(branch) => self.git_task(move |root| GitCli.checkout(&root, &branch)),
+                }
+            }
+            Target::Choice(i) if matches!(self.quick_pick, Some(QuickPick::Stashes(..))) => {
+                let Some(QuickPick::Stashes(pick, stashes)) = self.quick_pick.take() else {
+                    return Task::none();
+                };
+                match stashes.get(i) {
+                    Some(s) => self.git_stash(pick.verb(), pick.op(s.index)),
+                    None => Task::none(),
                 }
             }
             Target::Choice(i) if matches!(self.quick_pick, Some(QuickPick::Recent(_))) => {
@@ -8279,6 +8373,33 @@ enum QuickPick {
     CodeActions(Vec<verdigris_application::CodeAction>),
     /// Open Recent: the folders, in the order shown.
     Recent(Vec<PathBuf>),
+    Stashes(StashPick, Vec<verdigris_application::Stash>),
+}
+
+/// What a picked stash is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StashPick {
+    Pop,
+    Apply,
+    Drop,
+}
+
+impl StashPick {
+    fn verb(self) -> &'static str {
+        match self {
+            Self::Pop => "stash pop",
+            Self::Apply => "stash apply",
+            Self::Drop => "stash drop",
+        }
+    }
+
+    fn op(self, index: usize) -> StashOp {
+        match self {
+            Self::Pop => StashOp::Pop(index),
+            Self::Apply => StashOp::Apply(index),
+            Self::Drop => StashOp::Drop(index),
+        }
+    }
 }
 
 /// Claude Code's model aliases (label, `--model`); `None` keeps the account's default.
@@ -10226,6 +10347,45 @@ mod tests {
         let batch = rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
         assert!(batch.contains(&path), "{batch:?}");
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn stash_commands_pick_a_stash() {
+        use verdigris_application::Stash;
+        let mut app = app();
+        assert!(
+            palette_commands()
+                .iter()
+                .any(|(l, _, _)| l == "Git: Stash (Include Untracked)")
+        );
+        let _ = app.update(Message::Action(Action::GitStash { untracked: false }));
+        assert!(app.message.contains("isn't a git repository"));
+        let _ = app.update(Message::StashesLoaded(StashPick::Pop, Ok(vec![])));
+        assert_eq!(app.message, "There are no stashes in the repository");
+        let list = vec![
+            Stash {
+                index: 0,
+                message: "On main: two".into(),
+            },
+            Stash {
+                index: 1,
+                message: "WIP on main: one".into(),
+            },
+        ];
+        let _ = app.update(Message::StashesLoaded(StashPick::Drop, Ok(list)));
+        let labels: Vec<String> = app
+            .palette
+            .as_ref()
+            .unwrap()
+            .items::<Action>(Path::new("/"), &[])
+            .into_iter()
+            .map(|i| i.label)
+            .collect();
+        assert_eq!(labels, ["#0: On main: two", "#1: WIP on main: one"]);
+        // Picking runs the command for that stash (here: no repository to run in).
+        app.repo = Some(Default::default());
+        let _ = app.update(Message::PalettePick(Target::Choice(1)));
+        assert_eq!(app.git_busy, Some("stash drop"));
     }
 
     #[test]

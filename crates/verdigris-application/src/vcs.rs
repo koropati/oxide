@@ -124,6 +124,30 @@ pub trait VersionControl {
     fn restore(&self, dir: &Path, paths: &[PathBuf]) -> io::Result<()>;
     /// Delete these untracked files.
     fn clean(&self, dir: &Path, paths: &[PathBuf]) -> io::Result<()>;
+    /// The stashes, newest first.
+    fn stashes(&self, dir: &Path) -> io::Result<Vec<Stash>>;
+    /// Stash, or pop, apply or drop a stash; returns the VCS's last line of output.
+    fn stash(&self, dir: &Path, op: StashOp) -> io::Result<String>;
+}
+
+/// One stash (`stash@{index}`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Stash {
+    pub index: usize,
+    /// E.g. "WIP on main: 1a2b3c4 Fix the parser".
+    pub message: String,
+}
+
+/// What `VersionControl::stash` does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StashOp {
+    /// Stash the working tree's changes; untracked files too when asked.
+    Push {
+        untracked: bool,
+    },
+    Pop(usize),
+    Apply(usize),
+    Drop(usize),
 }
 
 /// What `VersionControl::sync` does with the remote.
@@ -257,6 +281,13 @@ mod tests {
         fn create_branch(&self, _dir: &Path, name: &str) -> io::Result<()> {
             self.0.borrow_mut().push(format!("branch {name}"));
             Ok(())
+        }
+        fn stashes(&self, _dir: &Path) -> io::Result<Vec<Stash>> {
+            Ok(Vec::new())
+        }
+        fn stash(&self, _dir: &Path, op: StashOp) -> io::Result<String> {
+            self.0.borrow_mut().push(format!("{op:?}"));
+            Ok(String::new())
         }
         fn sync(&self, _dir: &Path, op: SyncOp) -> io::Result<String> {
             self.0.borrow_mut().push(format!("{op:?}"));
