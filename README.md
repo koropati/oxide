@@ -45,7 +45,7 @@ Brand assets and guidelines: [docs/brand](docs/brand/README.md).
   (Ctrl+,, with a folder's `.vscode/settings.json` applied over yours), window zoom (Ctrl+= / Ctrl+-, `window.zoomLevel`) and sessions restored per folder.
 - **Languages:** tree-sitter highlighting, and through language servers: diagnostics, completion,
   hover, signature help, Go to Definition, references, symbols in the file (Ctrl+Shift+O) and the
-  workspace (Ctrl+T), rename and formatting.
+  workspace (Ctrl+T), Quick Fix and refactorings (Ctrl+.), rename and formatting.
 - **Git:** status in the Explorer, gutter markers, Source Control (stage, commit, discard), branches,
   pull/push/sync, side-by-side diffs, Timeline.
 - **VS Code themes and icon themes:** the built-in themes, `.vsix` files, and Open VSX.
@@ -86,8 +86,8 @@ may block the first run; `xattr -d com.apple.quarantine verdigris-cli` clears th
 
 ### Language servers
 
-Diagnostics, completion, hover, signature help, Go to Definition (F12), Rename Symbol (F2) and
-Format Document (Shift+Alt+F) come from the language server for the file, started the first time
+Diagnostics, completion, hover, signature help, Go to Definition (F12), Rename Symbol (F2),
+Quick Fix (Ctrl+.), Go to Symbol in Workspace (Ctrl+T) and Format Document (Shift+Alt+F) come from the language server for the file, started the first time
 such a file is opened. Install the ones you need and keep them on `PATH`:
 
 | Files | Server | Override |

@@ -100,6 +100,18 @@ pub struct DocumentSymbol {
     pub depth: usize,
 }
 
+/// A fix or refactoring offered for a place in a document (Quick Fix, Ctrl+.).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CodeAction {
+    pub title: String,
+    /// LSP's kind, e.g. "quickfix" or "refactor.extract".
+    pub kind: Option<String>,
+    /// The server's pick for the problem (VS Code's auto fix).
+    pub preferred: bool,
+    /// Edits per file, applied together.
+    pub edits: Vec<(PathBuf, Vec<TextEdit>)>,
+}
+
 /// A match of Go to Symbol in Workspace (Ctrl+T).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkspaceSymbol {
@@ -120,6 +132,8 @@ pub enum LanguageEvent {
     /// Answer to `references`, sorted by file and position.
     References(u64, Vec<Location>),
     Symbols(u64, Vec<DocumentSymbol>),
+    /// Answer to `code_actions`: those that come with their edits, preferred first.
+    CodeActions(u64, Vec<CodeAction>),
     /// Answer to `workspace_symbols`, in the server's order (best first).
     WorkspaceSymbols(u64, Vec<WorkspaceSymbol>),
     Completion(u64, Completions),
@@ -147,6 +161,8 @@ pub trait LanguageClient {
     /// Every use of the symbol at `pos`, its declaration included.
     fn references(&mut self, path: &Path, pos: LineCol) -> u64;
     fn document_symbols(&mut self, path: &Path) -> u64;
+    /// Fixes and refactorings for `range`, given the problems reported there.
+    fn code_actions(&mut self, path: &Path, range: Range<LineCol>, problems: &[Diagnostic]) -> u64;
     /// Symbols across the project whose names match `query`.
     fn workspace_symbols(&mut self, query: &str) -> u64;
     fn completion(&mut self, path: &Path, pos: LineCol) -> u64;
