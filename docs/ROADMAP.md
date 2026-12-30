@@ -127,6 +127,7 @@ Legenda: ✅ selesai · ⏳ berikutnya · ☐ belum
 - ✅ Go to Symbol in Workspace (Ctrl+T, `#` di Quick Open) lewat `workspace/symbol`: server file aktif (atau server yang sedang jalan) ditanya ulang tiap ketikan, jawaban lama dibuang, hasil diberi skor fuzzy dan menampilkan container serta path file
 - ✅ Quick Fix / code action (Ctrl+., "Quick Fix..." di Command Palette): diagnostics yang menyentuh seleksi ikut dikirim, aksi yang membawa edit tampil sebagai quick pick (preferred di atas), edit lintas file diterapkan seperti Rename (satu langkah undo per file); diuji end-to-end dengan clangd
 - ✅ `editor.formatOnSave`: Save meminta Format Document ke language server, menerapkan edit lalu menyimpan; tanpa server, gagal, atau tanpa jawaban dalam 1 detik tetap disimpan apa adanya (edit yang telat dibuang)
+- ✅ Go to Next/Previous Problem seperti VS Code: F8 / Shift+F8 lintas file (menu Go), Alt+F8 / Shift+Alt+F8 di file aktif; urutan panel Problems, berputar, hint dilewati, pesan masalah tampil di status bar
 - ☐ Code action lanjutan: lampu bohlam, `workspace/executeCommand`, `codeAction/resolve`, Refactor... (Ctrl+Shift+R), Source Action
 - ☐ Sinkronisasi inkremental; peek view / panel References, inlay hint, snippet
 - ☐ `verdigris-dap`: launch/attach, breakpoint, step, stack/variables, debug console

@@ -55,7 +55,7 @@ use verdigris_application::{ChatMessage, Role, StashOp, SyncOp};
 use verdigris_application::{
     Commit, CompletionItem, Diagnostic, DiffLine, DiffLineKind, LanguageClient as _, LanguageEvent,
     RepoStatus, Revision, Severity, SignatureHelp, TextEdit, apply_text_edits, commit_staged,
-    problem_counts, problems, rank_completions, triggers_completion, unified_diff,
+    next_problem, problem_counts, problems, rank_completions, triggers_completion, unified_diff,
     word_before_cursor,
 };
 use verdigris_extensions::{
@@ -424,6 +424,11 @@ enum Action {
     ZoomReset,
     GoToSymbol,
     GoToWorkspaceSymbol,
+    /// F8 / Shift+F8 across files, Alt+F8 / Shift+Alt+F8 in the file.
+    Problem {
+        forward: bool,
+        in_files: bool,
+    },
     /// Ctrl+.: the server's fixes and refactorings at the cursor.
     QuickFix,
     FindReferences,
@@ -486,7 +491,21 @@ fn adds_cursor(m: Modifiers) -> bool {
     }
 }
 
-const PALETTE_ONLY: [(&str, Action); 36] = [
+const PALETTE_ONLY: [(&str, Action); 38] = [
+    (
+        "Go to Next Problem in File (Error, Warning, Info)",
+        Action::Problem {
+            forward: true,
+            in_files: false,
+        },
+    ),
+    (
+        "Go to Previous Problem in File (Error, Warning, Info)",
+        Action::Problem {
+            forward: false,
+            in_files: false,
+        },
+    ),
     ("Explorer: New File...", Action::ExplorerNewFile),
     ("Explorer: New Folder...", Action::ExplorerNewFolder),
     ("Explorer: Rename...", Action::ExplorerRename),
@@ -655,6 +674,22 @@ fn menu_items(menu: Menu) -> &'static [(&'static str, &'static str, Action)] {
             ),
             ("Go to Definition", "F12", Action::GoToDefinition),
             ("Go to References", "Shift+F12", Action::FindReferences),
+            (
+                "Next Problem",
+                "F8",
+                Action::Problem {
+                    forward: true,
+                    in_files: true,
+                },
+            ),
+            (
+                "Previous Problem",
+                "Shift+F8",
+                Action::Problem {
+                    forward: false,
+                    in_files: true,
+                },
+            ),
             ("Go to Bracket", "Shift+\\", Action::JumpToBracket),
             ("Rename Symbol", "F2", Action::RenameSymbol),
             ("Focus First Editor Group", "1", Action::FocusGroup(0)),
@@ -732,6 +767,10 @@ fn shortcut_action(key: &Key, m: Modifiers) -> Option<Action> {
         }
         Key::Named(Named::F12) if m.shift() => Some(Action::FindReferences),
         Key::Named(Named::F12) => Some(Action::GoToDefinition),
+        Key::Named(Named::F8) => Some(Action::Problem {
+            forward: !m.shift(),
+            in_files: !m.alt(),
+        }),
         Key::Named(Named::F3) => Some(if m.shift() {
             Action::FindPrev
         } else {
@@ -3616,6 +3655,33 @@ impl App {
                 task
             }
             Action::GoToWorkspaceSymbol => self.open_palette("#"),
+            Action::Problem { forward, in_files } => {
+                let (file, at) = match self.workspace.active() {
+                    Some(tab) => {
+                        let doc = tab.doc();
+                        let head = doc.selections().as_slice().last().map_or(0, |s| s.head);
+                        let file = tab.path().map_or_else(PathBuf::new, Path::to_path_buf);
+                        (file, doc.buffer().line_col(head))
+                    }
+                    None => (PathBuf::new(), LineCol { line: 0, col: 0 }),
+                };
+                let found = next_problem(&self.diagnostics, &file, at, forward, in_files)
+                    .map(|(p, d)| (p.to_path_buf(), d.clone()));
+                let Some((path, d)) = found else {
+                    self.message = "No problems".into();
+                    return Task::none();
+                };
+                let opened =
+                    self.update_inner(Message::OpenAt(path, d.range.start.line, d.range.start.col));
+                let kind = match d.severity {
+                    Severity::Error => "Error",
+                    Severity::Warning => "Warning",
+                    Severity::Information | Severity::Hint => "Info",
+                };
+                let source = d.source.map(|s| format!(" ({s})")).unwrap_or_default();
+                self.message = format!("{kind}: {}{source}", d.message);
+                opened
+            }
             Action::QuickFix => {
                 self.request_code_actions();
                 Task::none()
@@ -10626,6 +10692,48 @@ mod tests {
         LocalFs.write_atomic(&path, b"saved").unwrap();
         let batch = rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
         assert!(batch.contains(&path), "{batch:?}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn f8_walks_problems_across_files() {
+        use verdigris_application::{Diagnostic, Severity};
+        let (dir, mut app, _) =
+            split_app("problems", &[("a.rs", "one\ntwo\n"), ("b.rs", "x\ny\n")]);
+        let f8 = |app: &mut App, m: Modifiers| press(app, Key::Named(Named::F8), m, None);
+        f8(&mut app, Modifiers::empty());
+        assert_eq!(app.message, "No problems");
+        let d = |line, message: &str| {
+            let at = LineCol { line, col: 1 };
+            Diagnostic {
+                range: at..at,
+                severity: Severity::Error,
+                message: message.into(),
+                source: Some("rustc".into()),
+            }
+        };
+        app.diagnostics
+            .insert(dir.join("a.rs"), vec![d(1, "bad a")]);
+        app.diagnostics
+            .insert(dir.join("b.rs"), vec![d(0, "bad b")]);
+        // b.rs is active, its cursor at the start: F8 goes to its problem.
+        f8(&mut app, Modifiers::empty());
+        assert_eq!(app.workspace.active().unwrap().title(), "b.rs");
+        assert_eq!(selection_of(&app), 1..1);
+        assert_eq!(app.message, "Error: bad b (rustc)");
+        // Alt+F8 stays in the file (wrapping onto the same one).
+        f8(&mut app, Modifiers::ALT);
+        assert_eq!(app.workspace.active().unwrap().title(), "b.rs");
+        // F8 again: on to a.rs.
+        f8(&mut app, Modifiers::empty());
+        assert_eq!(app.workspace.active().unwrap().title(), "a.rs");
+        assert_eq!(selection_of(&app), 5..5, "line 2, column 2");
+        f8(&mut app, Modifiers::SHIFT);
+        assert_eq!(
+            app.workspace.active().unwrap().title(),
+            "b.rs",
+            "Shift+F8 goes back"
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 

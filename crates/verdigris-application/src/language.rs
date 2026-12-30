@@ -275,9 +275,93 @@ pub fn problems(all: &HashMap<PathBuf, Vec<Diagnostic>>) -> Vec<(&Path, &Diagnos
     list
 }
 
+/// Go to Next/Previous Problem: the problem after (or before) `at` in `file`,
+/// in Problems panel order, wrapping around; only `file`'s unless `in_files`
+/// (F8), where the next file's first problem follows the last of this one.
+/// Hints are skipped, as VS Code does.
+pub fn next_problem<'a>(
+    all: &'a HashMap<PathBuf, Vec<Diagnostic>>,
+    file: &Path,
+    at: LineCol,
+    forward: bool,
+    in_files: bool,
+) -> Option<(&'a Path, &'a Diagnostic)> {
+    let list: Vec<(&Path, &Diagnostic)> = problems(all)
+        .into_iter()
+        .filter(|(p, d)| d.severity != Severity::Hint && (in_files || *p == file))
+        .collect();
+    let key = |p: &Path, lc: LineCol| (p.to_path_buf(), lc.line, lc.col);
+    let here = key(file, at);
+    let found = if forward {
+        list.iter().find(|(p, d)| key(p, d.range.start) > here)
+    } else {
+        list.iter()
+            .rev()
+            .find(|(p, d)| key(p, d.range.start) < here)
+    };
+    let wrapped = if forward { list.first() } else { list.last() };
+    found.or(wrapped).copied()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn next_problem_in_file_and_across_files() {
+        let d = |line, severity| {
+            let at = LineCol { line, col: 0 };
+            Diagnostic {
+                range: at..at,
+                severity,
+                message: format!("{line}"),
+                source: None,
+            }
+        };
+        let mut all = HashMap::new();
+        all.insert(
+            PathBuf::from("a.rs"),
+            vec![
+                d(5, Severity::Error),
+                d(1, Severity::Warning),
+                d(3, Severity::Hint),
+            ],
+        );
+        all.insert(PathBuf::from("b.rs"), vec![d(2, Severity::Error)]);
+        let at = |line| LineCol { line, col: 0 };
+        let go = |file: &str, line, forward, in_files| {
+            next_problem(&all, Path::new(file), at(line), forward, in_files)
+                .map(|(p, d)| (p.to_string_lossy().into_owned(), d.range.start.line))
+        };
+        assert_eq!(go("a.rs", 0, true, false), Some(("a.rs".into(), 1)));
+        assert_eq!(
+            go("a.rs", 1, true, false),
+            Some(("a.rs".into(), 5)),
+            "the hint is skipped"
+        );
+        assert_eq!(
+            go("a.rs", 5, true, false),
+            Some(("a.rs".into(), 1)),
+            "wraps in the file"
+        );
+        assert_eq!(
+            go("a.rs", 5, true, true),
+            Some(("b.rs".into(), 2)),
+            "on to the next file"
+        );
+        assert_eq!(
+            go("b.rs", 2, true, true),
+            Some(("a.rs".into(), 1)),
+            "and around"
+        );
+        assert_eq!(
+            go("a.rs", 1, false, true),
+            Some(("b.rs".into(), 2)),
+            "backwards wraps too"
+        );
+        assert_eq!(go("c.rs", 0, true, false), None, "no problems here");
+        assert_eq!(go("c.rs", 0, true, true), Some(("a.rs".into(), 1)));
+    }
 
     fn diag(line: usize, severity: Severity) -> Diagnostic {
         let at = LineCol { line, col: 0 };
