@@ -908,6 +908,8 @@ struct App {
     rename: Option<RenameBox>,
     /// Formatting asked for: (request, file, document version then).
     format_request: Option<(u64, PathBuf, u64)>,
+    /// Format on save: the format request, and the tab to save once it is answered.
+    format_then_save: Option<(u64, u64)>,
     /// Quick diff per file, valid for one (document version, `git_gen`).
     diffs: std::cell::RefCell<std::collections::HashMap<PathBuf, QuickDiff>>,
     /// Bracket depth at each line start, per tab: (document version, depths
@@ -1157,6 +1159,8 @@ enum Message {
     SplitButton,
     /// Paths the file watcher saw change, one debounced batch.
     FilesChanged(Vec<PathBuf>),
+    /// Format on save took too long: save as it is.
+    FormatSaveTimeout(u64),
     FindInput(String),
     FindReplaceInput(String),
     FindToggle(FindToggle),
@@ -1298,6 +1302,7 @@ impl App {
             signature_wanted: false,
             rename: None,
             format_request: None,
+            format_then_save: None,
             diffs: Default::default(),
             bracket_depths: Default::default(),
             replace_text: String::new(),
@@ -2669,6 +2674,12 @@ impl App {
                 window::latest().and_then(move |id| window::drag_resize(id, direction))
             }
             Message::FilesChanged(paths) => self.on_files_changed(&paths),
+            Message::FormatSaveTimeout(request) => {
+                if self.format_request.as_ref().is_some_and(|f| f.0 == request) {
+                    self.format_request = None; // late edits must not land after the save
+                }
+                self.save_after_format(request)
+            }
             Message::FindInput(query) => {
                 // Alt+C/W/R reach the focused input as text; they toggle instead.
                 if self.modifiers.alt()
@@ -4144,7 +4155,10 @@ impl App {
                     }
                 }
             }
-            LanguageEvent::Edits(id, files) => self.apply_server_edits(id, files),
+            LanguageEvent::Edits(id, files) => {
+                self.apply_server_edits(id, files);
+                return self.save_after_format(id);
+            }
             LanguageEvent::Failed(id, why) => {
                 let ours = self.format_request.as_ref().is_some_and(|f| f.0 == id)
                     || self.rename.as_ref().is_some_and(|r| r.request == Some(id));
@@ -4154,6 +4168,7 @@ impl App {
                     self.message = why.clone();
                     self.log(format!("{server}: {why}"));
                 }
+                return self.save_after_format(id);
             }
             LanguageEvent::Log(line) => self.log(format!("{server}: {line}")),
             LanguageEvent::Exited(why) => {
@@ -5152,7 +5167,38 @@ impl App {
 
     // LIMIT: saves on the UI thread; move to a Task (ADR-0002).
     /// Save, after the settings' cleanups (as undoable edits, as VS Code does).
+    /// Save the active tab: with `editor.formatOnSave` and a language server,
+    /// format it first and save when the edits arrive (or after a second).
     fn save(&mut self) -> Task<Message> {
+        if self.prefs.format_on_save
+            && self.format_then_save.is_none()
+            && let Some(id) = self.workspace.active().map(|t| t.id())
+            && self.active_client().is_some()
+        {
+            self.format_document();
+            if let Some((request, ..)) = self.format_request {
+                self.format_then_save = Some((request, id));
+                let wait = std::time::Duration::from_secs(1);
+                return timer(wait, Message::FormatSaveTimeout(request));
+            }
+        }
+        self.save_now()
+    }
+
+    /// The format of a format-on-save was answered (or gave up): save its tab.
+    fn save_after_format(&mut self, request: u64) -> Task<Message> {
+        let Some((_, id)) = self.format_then_save.filter(|(r, _)| *r == request) else {
+            return Task::none();
+        };
+        self.format_then_save = None;
+        let Some(index) = self.workspace.index_of(id) else {
+            return Task::none(); // closed meanwhile
+        };
+        self.workspace.activate(index);
+        self.save_now()
+    }
+
+    fn save_now(&mut self) -> Task<Message> {
         let mut tasks = Vec::new();
         if self.prefs.trim_trailing_whitespace {
             tasks.push(self.run(Command::TrimTrailingWhitespace));
@@ -10133,6 +10179,52 @@ mod tests {
         LocalFs.write_atomic(&path, b"saved").unwrap();
         let batch = rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
         assert!(batch.contains(&path), "{batch:?}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn format_on_save_saves_after_the_edits_or_a_timeout() {
+        use verdigris_application::TextEdit;
+        let (dir, mut app, _) = split_app("fmtsave", &[("a.rs", "x")]);
+        let path = dir.join("a.rs");
+        app.write_settings(&[("editor.formatOnSave", Some(Value::from(true)))]);
+        let _ = app.run(Command::InsertText("y".into()));
+        // No language server: saved at once.
+        let _ = app.update(Message::Action(Action::Save));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "yx");
+        // A format in flight: the save waits for its edits, then writes them.
+        let _ = app.run(Command::InsertText("z".into()));
+        let tab = app.workspace.active().unwrap();
+        let version = tab.doc().version();
+        app.format_request = Some((7, path.clone(), version));
+        app.format_then_save = Some((7, tab.id()));
+        let at = |col| LineCol { line: 0, col };
+        let edit = TextEdit {
+            range: at(0)..at(0),
+            text: "// ".into(),
+        };
+        let _ = app.update(Message::Lsp(
+            "rust",
+            LanguageEvent::Edits(7, vec![(path.clone(), vec![edit])]),
+        ));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "// yzx");
+        assert!(app.format_then_save.is_none());
+        // No answer in time: saved as it is, and the late edits are dropped.
+        let _ = app.run(Command::InsertText("!".into()));
+        let tab = app.workspace.active().unwrap();
+        app.format_request = Some((8, path.clone(), tab.doc().version()));
+        app.format_then_save = Some((8, tab.id()));
+        let _ = app.update(Message::FormatSaveTimeout(8));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "// yz!x");
+        let late = TextEdit {
+            range: at(0)..at(1),
+            text: String::new(),
+        };
+        let _ = app.update(Message::Lsp(
+            "rust",
+            LanguageEvent::Edits(8, vec![(path.clone(), vec![late])]),
+        ));
+        assert_eq!(text_of(&app), "// yz!x");
         let _ = std::fs::remove_dir_all(dir);
     }
 
