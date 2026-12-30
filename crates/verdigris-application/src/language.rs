@@ -228,6 +228,59 @@ pub fn triggers_completion(doc: &Document, text: &str) -> bool {
     c == '.' || before == "::"
 }
 
+/// VS Code's word-based suggestions, for a file no language server knows:
+/// every distinct word of the document (two chars or more) but the one being
+/// typed at `anchor`, nearest first.
+// LIMIT: words within 100k chars of the cursor (about 0.8 ms on a 10k-line
+// file, once per word typed); VS Code reads the whole document.
+pub fn word_completions(doc: &Document, anchor: usize) -> Vec<CompletionItem> {
+    const AROUND: usize = 100_000;
+    let b = doc.buffer();
+    let head = doc
+        .selections()
+        .as_slice()
+        .last()
+        .map_or(anchor, |s| s.head);
+    let (from, to) = (
+        anchor.saturating_sub(AROUND),
+        (head + AROUND).min(b.len_chars()),
+    );
+    let Ok(text) = b.slice(from..to) else {
+        return Vec::new();
+    };
+    let mut words: Vec<(usize, &str)> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let (mut start, mut at) = (None, from);
+    for (i, c) in text.char_indices().chain([(text.len(), ' ')]) {
+        match (is_word(c), start) {
+            (true, None) => start = Some((i, at)),
+            (false, Some((byte, offset))) => {
+                start = None;
+                let word = &text[byte..i];
+                if word.chars().nth(1).is_some() && offset != anchor && seen.insert(word) {
+                    words.push((offset.abs_diff(anchor), word));
+                }
+            }
+            _ => {}
+        }
+        at += 1;
+    }
+    words.sort_by_key(|&(distance, _)| distance);
+    words
+        .into_iter()
+        .enumerate()
+        .map(|(rank, (_, word))| CompletionItem {
+            label: word.to_string(),
+            kind: CompletionKind::Other,
+            detail: None,
+            insert: word.to_string(),
+            replace: None,
+            sort: format!("{rank:08}"),
+            filter: word.to_string(),
+        })
+        .collect()
+}
+
 /// Indices of the items matching `typed`, best first (fuzzy score, then the
 /// server's sort order).
 pub fn rank_completions(items: &[CompletionItem], typed: &str) -> Vec<usize> {
@@ -361,6 +414,34 @@ mod tests {
         );
         assert_eq!(go("c.rs", 0, true, false), None, "no problems here");
         assert_eq!(go("c.rs", 0, true, true), Some(("a.rs".into(), 1)));
+    }
+
+    #[test]
+    fn word_suggestions_from_the_document() {
+        let mut d = Document::new("alpha beta alphabet x é_word\nal");
+        let end = d.buffer().len_chars();
+        d.set_selections(verdigris_domain::Selections::single(
+            verdigris_domain::Selection::cursor(end),
+        ))
+        .unwrap();
+        let (anchor, typed) = word_before_cursor(&d);
+        assert_eq!(typed, "al");
+        let items = word_completions(&d, anchor);
+        let labels: Vec<&str> = items.iter().map(|i| i.label.as_str()).collect();
+        assert_eq!(
+            labels,
+            ["é_word", "alphabet", "beta", "alpha"],
+            "nearest first, no `x`, not `al`"
+        );
+        let ranked: Vec<&str> = rank_completions(&items, &typed)
+            .into_iter()
+            .map(|i| items[i].label.as_str())
+            .collect();
+        assert_eq!(
+            ranked,
+            ["alphabet", "alpha"],
+            "equal matches: the nearer first"
+        );
     }
 
     fn diag(line: usize, severity: Severity) -> Diagnostic {

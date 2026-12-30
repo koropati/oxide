@@ -117,6 +117,14 @@ pub const DEFS: &[Def] = &[
         default: Fallback::Bool(true),
     },
     Def {
+        key: "editor.wordBasedSuggestions",
+        category: "Text Editor",
+        title: "Word Based Suggestions",
+        description: "Suggest the document's words while typing in a file no language server handles.",
+        kind: Kind::Choice(&["off", "currentDocument"]),
+        default: Fallback::Text("currentDocument"),
+    },
+    Def {
         key: "editor.guides.indentation",
         category: "Text Editor",
         title: "Guides: Indentation",
@@ -343,6 +351,7 @@ pub struct Prefs {
     pub hot_exit: bool,
     pub format_on_save: bool,
     pub sticky_scroll: bool,
+    pub word_suggestions: bool,
 }
 
 impl std::default::Default for Prefs {
@@ -387,6 +396,7 @@ impl Prefs {
             hot_exit: text("files.hotExit") != "off",
             format_on_save: flag("editor.formatOnSave"),
             sticky_scroll: flag("editor.stickyScroll.enabled"),
+            word_suggestions: text("editor.wordBasedSuggestions") != "off",
             cursor_style: match text("editor.cursorStyle").as_str() {
                 "block" => CursorStyle::Block,
                 "underline" => CursorStyle::Underline,
