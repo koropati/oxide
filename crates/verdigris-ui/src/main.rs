@@ -419,6 +419,7 @@ enum Action {
     OutdentLines,
     ExpandSelection,
     ShrinkSelection,
+    CursorUndo,
     TriggerParameterHints,
     InsertLineBelow,
     InsertLineAbove,
@@ -645,6 +646,7 @@ fn menu_items(menu: Menu) -> &'static [(&'static str, &'static str, Action)] {
         Menu::Selection => &[
             ("Select All", "A", Action::SelectAll),
             ("Select Line", "L", Action::SelectLine),
+            ("Cursor Undo", "U", Action::CursorUndo),
             ("Expand Selection", EXPAND_KEYS, Action::ExpandSelection),
             ("Shrink Selection", SHRINK_KEYS, Action::ShrinkSelection),
             ("Copy Line Up", COPY_LINE_UP, Action::CopyLineUp),
@@ -896,6 +898,7 @@ fn shortcut_action(key: &Key, m: Modifiers) -> Option<Action> {
                 ("[" | "{", true) => Some(Action::Fold),
                 ("]" | "}", true) => Some(Action::Unfold),
                 ("]", false) => Some(Action::IndentLines),
+                ("u", false) => Some(Action::CursorUndo),
                 ("[", false) => Some(Action::OutdentLines),
                 // Shift may turn "=" into "+": both zoom in, as in VS Code.
                 ("=" | "+", _) => Some(Action::ZoomIn),
@@ -1139,6 +1142,10 @@ struct App {
     /// expand or shrink selected: Shrink goes back while that is still selected.
     expand_history: Vec<Vec<(usize, usize)>>,
     expanded: Option<Vec<(usize, usize)>>,
+    /// Cursor Undo: earlier cursors of the active tab (oldest first) while its
+    /// text stays the same, and the cursors seen last: (tab, version, ranges).
+    cursor_history: Vec<Ranges>,
+    cursor_seen: Option<(u64, u64, Ranges)>,
     /// The folder's `.vscode/settings.json`, over the user's; `None` for a single file.
     workspace_settings: Option<UserSettings>,
     prefs: prefs::Prefs,
@@ -1503,6 +1510,8 @@ impl App {
             chord: None,
             expand_history: Vec::new(),
             expanded: None,
+            cursor_history: Vec::new(),
+            cursor_seen: None,
             workspace_settings: None,
             prefs: prefs::Prefs::default(),
             settings_ui: None,
@@ -2026,6 +2035,7 @@ impl App {
         let task = self.update_inner(message);
         self.sync_groups();
         self.sync_find();
+        self.sync_cursor_history();
         self.sync_watch();
         let timeline = self.sync_timeline();
         self.sync_markdown();
@@ -3530,6 +3540,18 @@ impl App {
                 self.expand_history.push(now);
                 let task = self.select(Command::ExpandSelection);
                 self.expanded = Some(self.selection_ranges());
+                task
+            }
+            Action::CursorUndo => {
+                let Some(before) = self.cursor_history.pop() else {
+                    return Task::none();
+                };
+                let task = self.select(Command::Select(before));
+                // Going back isn't a move to remember.
+                self.cursor_seen = self
+                    .workspace
+                    .active()
+                    .map(|t| (t.id(), t.doc().version(), self.selection_ranges()));
                 task
             }
             Action::ShrinkSelection => {
@@ -6333,6 +6355,26 @@ impl App {
         self.editor_options().line_height
     }
 
+    /// Remember cursor moves for Cursor Undo: a change of cursors with the
+    /// same text is one step; an edit or another tab starts over.
+    fn sync_cursor_history(&mut self) {
+        let Some(tab) = self.workspace.active() else {
+            return;
+        };
+        let now = (tab.id(), tab.doc().version(), self.selection_ranges());
+        match self.cursor_seen.take() {
+            Some((id, version, before)) if (id, version) == (now.0, now.1) => {
+                if before != now.2 {
+                    self.cursor_history.push(before);
+                    let excess = self.cursor_history.len().saturating_sub(50);
+                    self.cursor_history.drain(..excess);
+                }
+            }
+            _ => self.cursor_history.clear(),
+        }
+        self.cursor_seen = Some(now);
+    }
+
     /// The active tab's selections as (anchor, head) pairs.
     fn selection_ranges(&self) -> Vec<(usize, usize)> {
         self.workspace.active().map_or_else(Vec::new, |t| {
@@ -8914,6 +8956,9 @@ enum QuickPick {
     Stashes(StashPick, Vec<verdigris_application::Stash>),
 }
 
+/// Selections as (anchor, head) pairs.
+type Ranges = Vec<(usize, usize)>;
+
 /// The Explorer's prompts.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum ExplorerOp {
@@ -10894,6 +10939,26 @@ mod tests {
         LocalFs.write_atomic(&path, b"saved").unwrap();
         let batch = rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
         assert!(batch.contains(&path), "{batch:?}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn cursor_undo_goes_back_through_cursor_moves() {
+        let (dir, mut app, _) = split_app("curundo", &[("a.rs", "abcdef\n")]);
+        let ch = |c: &str| Key::Character(c.into());
+        for pos in [1, 3, 5] {
+            let _ = app.update(Message::PalettePick(Target::Line(1, pos + 1)));
+        }
+        assert_eq!(selection_of(&app), 5..5);
+        press(&mut app, ch("u"), Modifiers::COMMAND, None);
+        assert_eq!(selection_of(&app), 3..3);
+        press(&mut app, ch("u"), Modifiers::COMMAND, None);
+        assert_eq!(selection_of(&app), 1..1);
+        // An edit starts over: nothing to go back to.
+        let _ = app.update(Message::Action(Action::InsertLineBelow));
+        let at = selection_of(&app);
+        press(&mut app, ch("u"), Modifiers::COMMAND, None);
+        assert_eq!(selection_of(&app), at);
         let _ = std::fs::remove_dir_all(dir);
     }
 
