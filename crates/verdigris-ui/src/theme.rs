@@ -149,6 +149,8 @@ colors! {
     bracket3: ["editorBracketHighlight.foreground3"] or dl(0x179fff, 0x7b3814);
     bracket_unexpected: ["editorBracketHighlight.unexpectedBracket.foreground"]
         or same(Color::from_rgba8(0xff, 0x12, 0x12, 0.8));
+    sticky_bg: ["editorStickyScroll.background"] or same(editor_bg);
+    sticky_shadow: ["editorStickyScroll.shadow", "scrollbar.shadow"] or dl(0x000000, 0xdddddd);
     indent_guide: ["editorIndentGuide.background1", "editorIndentGuide.background"]
         or dl(0x404040, 0xd3d3d3);
     whitespace: ["editorWhitespace.foreground"]

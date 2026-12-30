@@ -109,6 +109,14 @@ pub const DEFS: &[Def] = &[
         default: Fallback::Bool(false),
     },
     Def {
+        key: "editor.stickyScroll.enabled",
+        category: "Text Editor",
+        title: "Sticky Scroll",
+        description: "Keep the lines that open the blocks around the top of the editor pinned there while scrolling.",
+        kind: Kind::Bool,
+        default: Fallback::Bool(true),
+    },
+    Def {
         key: "editor.guides.indentation",
         category: "Text Editor",
         title: "Guides: Indentation",
@@ -334,6 +342,7 @@ pub struct Prefs {
     /// `files.hotExit` is not "off".
     pub hot_exit: bool,
     pub format_on_save: bool,
+    pub sticky_scroll: bool,
 }
 
 impl std::default::Default for Prefs {
@@ -377,6 +386,7 @@ impl Prefs {
             bracket_colors: flag("editor.bracketPairColorization.enabled"),
             hot_exit: text("files.hotExit") != "off",
             format_on_save: flag("editor.formatOnSave"),
+            sticky_scroll: flag("editor.stickyScroll.enabled"),
             cursor_style: match text("editor.cursorStyle").as_str() {
                 "block" => CursorStyle::Block,
                 "underline" => CursorStyle::Underline,

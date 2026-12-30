@@ -1161,6 +1161,8 @@ enum Message {
     FilesChanged(Vec<PathBuf>),
     /// Format on save took too long: save as it is.
     FormatSaveTimeout(u64),
+    /// A sticky scroll line was clicked: go to it.
+    StickyClick(usize, usize),
     FindInput(String),
     FindReplaceInput(String),
     FindToggle(FindToggle),
@@ -2674,6 +2676,22 @@ impl App {
                 window::latest().and_then(move |id| window::drag_resize(id, direction))
             }
             Message::FilesChanged(paths) => self.on_files_changed(&paths),
+            Message::StickyClick(group, line) => {
+                self.focus_group(group);
+                let Some(tab) = self.workspace.active_mut() else {
+                    return Task::none();
+                };
+                let pos = tab.doc().buffer().char_at(LineCol { line, col: 0 });
+                let _ = execute(tab.doc_mut(), Command::SetCursor(pos));
+                self.top = line as f32 * self.line_height();
+                redraw_after(operation::scroll_to(
+                    editor::scroll_id(group),
+                    AbsoluteOffset {
+                        x: None,
+                        y: Some(self.top),
+                    },
+                ))
+            }
             Message::FormatSaveTimeout(request) => {
                 if self.format_request.as_ref().is_some_and(|f| f.0 == request) {
                     self.format_request = None; // late edits must not land after the save
@@ -7585,7 +7603,8 @@ impl App {
                 .map_or((0.0, self.height), |g| (g.top, g.height.max(self.height)))
         };
         let depths = self.depths_for(tab, top, height);
-        editor::view(
+        let opts = self.editor_options();
+        let editor = editor::view(
             tab.doc(),
             editor::Marks {
                 spans: self.spans_for(tab).as_deref(),
@@ -7614,7 +7633,34 @@ impl App {
                 hover: Box::new(move |p| Message::EditorHover(group, p)),
                 unhover: Message::EditorUnhover,
             },
-        )
+        );
+        let sticky = self.sticky_for(tab, top);
+        if sticky.is_empty() {
+            return editor;
+        }
+        let pinned = editor::sticky_view(tab.doc(), &sticky, opts, move |line| {
+            Message::StickyClick(group, line)
+        });
+        stack![editor, pinned].into()
+    }
+
+    /// The sticky lines over the editor scrolled to `top`: the blocks around
+    /// the first line the pinned ones leave in view.
+    fn sticky_for(&self, tab: &verdigris_application::Tab, top: f32) -> Vec<usize> {
+        const MAX: usize = 5;
+        if !self.prefs.sticky_scroll || top <= 0.0 {
+            return Vec::new();
+        }
+        let first = (top / self.line_height()).ceil() as usize;
+        let doc = tab.doc();
+        let lines = editor::sticky_lines(doc, first, MAX);
+        // The pinned lines hide as many below them: look past those once.
+        let below = editor::sticky_lines(doc, first + lines.len(), MAX);
+        if below.len() > lines.len() {
+            below
+        } else {
+            lines
+        }
     }
 
     fn empty_editor(&self) -> Element<'_, Message> {
@@ -10179,6 +10225,28 @@ mod tests {
         LocalFs.write_atomic(&path, b"saved").unwrap();
         let batch = rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
         assert!(batch.contains(&path), "{batch:?}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn sticky_scroll_pins_headers_and_jumps_to_them() {
+        let mut text = String::from("fn f() {\n");
+        for i in 0..40 {
+            text.push_str(&format!("    let a{i} = {i};\n"));
+        }
+        text.push_str("}\n");
+        let (dir, mut app, _) = split_app("sticky", &[("a.rs", &text)]);
+        let lh = app.line_height();
+        let tab = app.workspace.active().unwrap();
+        assert!(app.sticky_for(tab, 0.0).is_empty(), "nothing above the top");
+        assert_eq!(app.sticky_for(tab, 10.0 * lh), [0]);
+        app.top = 10.0 * lh;
+        let _ = app.view();
+        let _ = app.update(Message::StickyClick(0, 0));
+        assert_eq!((app.top, selection_of(&app)), (0.0, 0..0));
+        app.write_settings(&[("editor.stickyScroll.enabled", Some(Value::from(false)))]);
+        let tab = app.workspace.active().unwrap();
+        assert!(app.sticky_for(tab, 10.0 * lh).is_empty());
         let _ = std::fs::remove_dir_all(dir);
     }
 

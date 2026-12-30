@@ -274,6 +274,21 @@ impl Buffer {
             .min()
     }
 
+    /// The width of `line`'s indentation in cells (a tab is `tab` cells);
+    /// `None` for a blank line or one past the end. Allocates nothing.
+    pub fn indent(&self, line: usize, tab: usize) -> Option<usize> {
+        let mut cells = 0;
+        for c in self.rope.get_line(line)?.chars() {
+            match c {
+                ' ' => cells += 1,
+                '\t' => cells += tab,
+                '\n' | '\r' => return None,
+                _ => return Some(cells),
+            }
+        }
+        None
+    }
+
     /// Bracket nesting depth at the start of lines `from..to`, given `depth` at
     /// the start of `from`: what bracket pair colorization colors by. A closing
     /// bracket with nothing open doesn't go below 0.
@@ -632,6 +647,17 @@ mod tests {
         let e = Buffer::from_text("{}");
         assert_eq!(e.bracket_jump(1), Some(2));
         assert_eq!(e.bracket_jump(2), Some(1));
+    }
+
+    #[test]
+    fn indentation_in_cells() {
+        let b = Buffer::from_text("a\n    b\n\t c\n   \n\n");
+        assert_eq!(b.indent(0, 4), Some(0));
+        assert_eq!(b.indent(1, 4), Some(4));
+        assert_eq!(b.indent(2, 4), Some(5));
+        assert_eq!(b.indent(3, 4), None, "blank");
+        assert_eq!(b.indent(4, 4), None, "empty");
+        assert_eq!(b.indent(99, 4), None);
     }
 
     #[test]
