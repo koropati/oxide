@@ -4,7 +4,7 @@
 use serde_json::Value;
 use verdigris_extensions::Settings;
 
-use crate::editor::{LineNumbers, Whitespace};
+use crate::editor::{CursorStyle, LineNumbers, Whitespace};
 
 /// How a setting is edited.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -76,6 +76,21 @@ pub const DEFS: &[Def] = &[
         description: "The editor's font size in pixels; the line height follows it.",
         kind: Kind::Number { min: 6, max: 100 },
         default: Fallback::Number(14),
+    },
+    Def {
+        key: "editor.cursorStyle",
+        category: "Text Editor",
+        title: "Cursor Style",
+        description: "The cursor's shape.",
+        kind: Kind::Choice(&[
+            "line",
+            "block",
+            "underline",
+            "line-thin",
+            "block-outline",
+            "underline-thin",
+        ]),
+        default: Fallback::Text("line"),
     },
     Def {
         key: "editor.guides.indentation",
@@ -290,6 +305,7 @@ pub struct Prefs {
     /// `editor.fontSize`.
     pub font_size: u16,
     pub indent_guides: bool,
+    pub cursor_style: CursorStyle,
 }
 
 impl std::default::Default for Prefs {
@@ -330,6 +346,14 @@ impl Prefs {
             zoom_level: number("window.zoomLevel"),
             font_size: number("editor.fontSize").clamp(6, 100) as u16,
             indent_guides: flag("editor.guides.indentation"),
+            cursor_style: match text("editor.cursorStyle").as_str() {
+                "block" => CursorStyle::Block,
+                "underline" => CursorStyle::Underline,
+                "line-thin" => CursorStyle::LineThin,
+                "block-outline" => CursorStyle::BlockOutline,
+                "underline-thin" => CursorStyle::UnderlineThin,
+                _ => CursorStyle::Line,
+            },
             line_numbers: match text("editor.lineNumbers").as_str() {
                 "off" => LineNumbers::Off,
                 "relative" => LineNumbers::Relative,
@@ -407,6 +431,19 @@ mod tests {
         assert!(p.sidebar_right);
         assert_eq!(p.auto_save_delay_ms, 1000, "below the minimum: the default");
         assert!(p.auto_closing, "not a listed choice: the default");
+    }
+
+    #[test]
+    fn editor_look_settings() {
+        let s = settings(
+            r#"{"editor.cursorStyle": "block-outline", "editor.guides.indentation": false}"#,
+        );
+        let p = Prefs::read(&[&s]);
+        assert_eq!(p.cursor_style, CursorStyle::BlockOutline);
+        assert!(!p.indent_guides);
+        let d = Prefs::default();
+        assert_eq!(d.cursor_style, CursorStyle::Line);
+        assert!(d.indent_guides && d.font_size == 14);
     }
 
     #[test]
