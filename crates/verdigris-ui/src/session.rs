@@ -3,6 +3,9 @@
 //! `sessions.json` next to settings.json holds the most recent folders, and
 //! the last layout of any window: what a folder seen for the first time, or a
 //! single file, opens with.
+//!
+//! Hot exit (`files.hotExit`): unsaved text, untitled tabs included, is kept in
+//! backup files beside it and comes back as unsaved changes.
 
 use std::path::{Path, PathBuf};
 
@@ -15,12 +18,26 @@ const MAX_FOLDERS: usize = 30;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct OpenFile {
-    pub path: PathBuf,
+    /// `None` for an untitled tab, which only comes back with a backup.
+    pub path: Option<PathBuf>,
     /// 0-based cursor line and column.
     pub line: usize,
     pub col: usize,
     /// Editor scroll offset, in pixels.
     pub top: f32,
+    /// Its unsaved text, kept at close (hot exit).
+    pub backup: Option<PathBuf>,
+}
+
+/// Where `root`'s hot exit backups are kept: beside the sessions file, one
+/// folder per workspace folder.
+// LIMIT: folders dropped from sessions.json (past MAX_FOLDERS) leave theirs behind.
+pub fn backup_dir(sessions: &Path, root: &Path) -> PathBuf {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    root.hash(&mut h);
+    let dir = sessions.parent().unwrap_or(Path::new("."));
+    dir.join("backups").join(format!("{:016x}", h.finish()))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -56,10 +73,11 @@ impl Session {
         let l = &self.layout;
         json!({
             "files": self.files.iter().map(|f| json!({
-                "path": path(&f.path),
+                "path": f.path.as_deref().map(path),
                 "line": f.line,
                 "col": f.col,
                 "top": f.top,
+                "backup": f.backup.as_deref().map(path),
             })).collect::<Vec<_>>(),
             "active": self.active,
             "expanded": self.expanded.iter().map(|p| path(p)).collect::<Vec<_>>(),
@@ -77,11 +95,14 @@ impl Session {
             .into_iter()
             .flatten()
             .filter_map(|f| {
-                Some(OpenFile {
-                    path: f.get("path")?.as_str()?.into(),
+                let text = |k: &str| f.get(k).and_then(Value::as_str).map(PathBuf::from);
+                let (path, backup) = (text("path"), text("backup"));
+                (path.is_some() || backup.is_some()).then(|| OpenFile {
+                    path,
                     line: num(f, "line").unwrap_or(0),
                     col: num(f, "col").unwrap_or(0),
                     top: f.get("top").and_then(Value::as_f64).unwrap_or(0.0) as f32,
+                    backup,
                 })
             })
             .collect();
@@ -224,12 +245,22 @@ mod tests {
 
     fn sample() -> Session {
         Session {
-            files: vec![OpenFile {
-                path: "/w/src/main.rs".into(),
-                line: 12,
-                col: 4,
-                top: 95.0,
-            }],
+            files: vec![
+                OpenFile {
+                    path: Some("/w/src/main.rs".into()),
+                    line: 12,
+                    col: 4,
+                    top: 95.0,
+                    backup: None,
+                },
+                OpenFile {
+                    path: None,
+                    line: 0,
+                    col: 2,
+                    top: 0.0,
+                    backup: Some("/state/backups/x/1.txt".into()),
+                },
+            ],
             active: Some(0),
             expanded: vec!["/w/src".into()],
             layout: Layout {

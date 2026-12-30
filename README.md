@@ -49,7 +49,8 @@ Brand assets and guidelines: [docs/brand](docs/brand/README.md).
 - **Workbench:** Explorer, tabs that follow their files on disk (reloaded when changed, marked
   "(deleted)" when removed), split editors, Quick Open (Ctrl+P), Command Palette (Ctrl+Shift+P),
   workspace Search and Replace, Markdown and image previews, an integrated terminal, Settings
-  (Ctrl+,, with a folder's `.vscode/settings.json` applied over yours), window zoom (Ctrl+= / Ctrl+-, `window.zoomLevel`) and sessions restored per folder.
+  (Ctrl+,, with a folder's `.vscode/settings.json` applied over yours), window zoom (Ctrl+= / Ctrl+-, `window.zoomLevel`) and sessions restored per folder, unsaved
+  changes and untitled files included (hot exit).
 - **Languages:** tree-sitter highlighting, and through language servers: diagnostics, completion,
   hover, signature help, Go to Definition, references, symbols in the file (Ctrl+Shift+O) and the
   workspace (Ctrl+T), Quick Fix and refactorings (Ctrl+.), rename and formatting.
