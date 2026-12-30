@@ -55,7 +55,8 @@ Brand assets and guidelines: [docs/brand](docs/brand/README.md).
   changes and untitled files included (hot exit).
 - **Languages:** tree-sitter highlighting, and through language servers: diagnostics, completion,
   hover, signature help, Go to Definition, references, symbols in the file (Ctrl+Shift+O) and the
-  workspace (Ctrl+T), Quick Fix and refactorings (Ctrl+.), rename and formatting.
+  workspace (Ctrl+T), Quick Fix and refactorings (Ctrl+.), rename and formatting (also on save with
+  `editor.formatOnSave`).
 - **Git:** status in the Explorer, gutter markers, Source Control (stage, commit, discard), branches,
   pull/push/sync, side-by-side diffs, Timeline.
 - **VS Code themes and icon themes:** the built-in themes, `.vsix` files, and Open VSX.

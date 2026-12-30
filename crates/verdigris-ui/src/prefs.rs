@@ -101,6 +101,14 @@ pub const DEFS: &[Def] = &[
         default: Fallback::Bool(true),
     },
     Def {
+        key: "editor.formatOnSave",
+        category: "Text Editor",
+        title: "Format On Save",
+        description: "Format a file with its language server when saving it.",
+        kind: Kind::Bool,
+        default: Fallback::Bool(false),
+    },
+    Def {
         key: "editor.guides.indentation",
         category: "Text Editor",
         title: "Guides: Indentation",
@@ -325,6 +333,7 @@ pub struct Prefs {
     pub bracket_colors: bool,
     /// `files.hotExit` is not "off".
     pub hot_exit: bool,
+    pub format_on_save: bool,
 }
 
 impl std::default::Default for Prefs {
@@ -367,6 +376,7 @@ impl Prefs {
             indent_guides: flag("editor.guides.indentation"),
             bracket_colors: flag("editor.bracketPairColorization.enabled"),
             hot_exit: text("files.hotExit") != "off",
+            format_on_save: flag("editor.formatOnSave"),
             cursor_style: match text("editor.cursorStyle").as_str() {
                 "block" => CursorStyle::Block,
                 "underline" => CursorStyle::Underline,
