@@ -35,8 +35,9 @@ Brand assets and guidelines: [docs/brand](docs/brand/README.md).
 
 ## What works today
 
-- **Editing:** multi-cursor (Alt+Click, Ctrl+D, Ctrl+Shift+L), line commands (move, copy, delete,
-  comment), auto-closing brackets, bracket matching and Go to Bracket (Ctrl+Shift+\\), highlighted
+- **Editing:** multi-cursor (Alt+Click, Ctrl+D, Ctrl+Shift+L, Add Cursor Above/Below, cursors at
+  line ends with Shift+Alt+I), line commands (move, copy, delete, comment, insert line below/above
+  with Ctrl+Enter / Ctrl+Shift+Enter, sort, join, upper/lower/title case), auto-closing brackets, bracket matching and Go to Bracket (Ctrl+Shift+\\), highlighted
   occurrences of the word or selection under the cursor, Find/Replace with regular expressions
   (Alt+C / Alt+W / Alt+R, `$1` in replacements), Go to Line, grouped undo,
   `editor.fontSize`, `editor.lineNumbers` (on, off, relative, interval) and `editor.renderWhitespace`.

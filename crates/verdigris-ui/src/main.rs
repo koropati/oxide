@@ -45,12 +45,12 @@ use iced::{
 use serde_json::Value;
 use verdigris_application::FileSystem as _;
 use verdigris_application::VersionControl as _;
-use verdigris_application::{ChatMessage, Role, SyncOp};
 use verdigris_application::{
-    Close, Command, FindOptions, Highlighted, LineChange, LineCol, LineEnding, MAX_FILES, Reload,
-    SearchHit, Workspace, copy_text, cut, execute, expand_replacement, find_in_document,
+    Case, Close, Command, FindOptions, Highlighted, LineChange, LineCol, LineEnding, MAX_FILES,
+    Reload, SearchHit, Workspace, copy_text, cut, execute, expand_replacement, find_in_document,
     highlight_window, quick_diff, replace_in_document, replace_in_file, search, workspace_files,
 };
+use verdigris_application::{ChatMessage, Role, SyncOp};
 use verdigris_application::{
     Commit, CompletionItem, Diagnostic, DiffLine, DiffLineKind, LanguageClient as _, LanguageEvent,
     RepoStatus, Revision, Severity, SignatureHelp, TextEdit, apply_text_edits, commit_staged,
@@ -383,6 +383,17 @@ enum Action {
     AddNextOccurrence,
     SelectAllOccurrences,
     JumpToBracket,
+    AddCursorAbove,
+    AddCursorBelow,
+    CursorsAtLineEnds,
+    InsertLineBelow,
+    InsertLineAbove,
+    UpperCase,
+    LowerCase,
+    TitleCase,
+    SortLinesAscending,
+    SortLinesDescending,
+    JoinLines,
     ZoomIn,
     ZoomOut,
     ZoomReset,
@@ -406,8 +417,51 @@ enum Action {
 }
 
 /// Commands only in the palette, as VS Code's Git ones are.
-const PALETTE_ONLY: [(&str, Action); 10] = [
+/// VS Code's keys for these differ per platform.
+const COPY_LINE_UP: &str = if cfg!(any(target_os = "windows", target_os = "macos")) {
+    "Shift+Alt+Up"
+} else {
+    "Ctrl+Shift+Alt+Up"
+};
+const COPY_LINE_DOWN: &str = if cfg!(any(target_os = "windows", target_os = "macos")) {
+    "Shift+Alt+Down"
+} else {
+    "Ctrl+Shift+Alt+Down"
+};
+const CURSOR_ABOVE: &str = if cfg!(target_os = "windows") {
+    "Ctrl+Alt+Up"
+} else if cfg!(target_os = "macos") {
+    "Cmd+Alt+Up"
+} else {
+    "Shift+Alt+Up"
+};
+const CURSOR_BELOW: &str = if cfg!(target_os = "windows") {
+    "Ctrl+Alt+Down"
+} else if cfg!(target_os = "macos") {
+    "Cmd+Alt+Down"
+} else {
+    "Shift+Alt+Down"
+};
+
+/// The modifiers (besides Alt) of Add Cursor Above/Below on this platform.
+fn adds_cursor(m: Modifiers) -> bool {
+    if cfg!(target_os = "windows") {
+        m.control() && !m.shift()
+    } else if cfg!(target_os = "macos") {
+        m.logo() && !m.shift()
+    } else {
+        m.shift() && !m.control()
+    }
+}
+
+const PALETTE_ONLY: [(&str, Action); 16] = [
     ("Quick Fix...", Action::QuickFix),
+    ("Transform to Uppercase", Action::UpperCase),
+    ("Transform to Lowercase", Action::LowerCase),
+    ("Transform to Title Case", Action::TitleCase),
+    ("Sort Lines Ascending", Action::SortLinesAscending),
+    ("Sort Lines Descending", Action::SortLinesDescending),
+    ("Join Lines", Action::JoinLines),
     ("Preferences: Open Settings (UI)", Action::OpenSettings),
     (
         "Preferences: Open Settings (JSON)",
@@ -452,8 +506,8 @@ fn menu_items(menu: Menu) -> &'static [(&'static str, &'static str, Action)] {
         Menu::Selection => &[
             ("Select All", "A", Action::SelectAll),
             ("Select Line", "L", Action::SelectLine),
-            ("Copy Line Up", "Shift+Alt+Up", Action::CopyLineUp),
-            ("Copy Line Down", "Shift+Alt+Down", Action::CopyLineDown),
+            ("Copy Line Up", COPY_LINE_UP, Action::CopyLineUp),
+            ("Copy Line Down", COPY_LINE_DOWN, Action::CopyLineDown),
             ("Move Line Up", "Alt+Up", Action::MoveLineUp),
             ("Move Line Down", "Alt+Down", Action::MoveLineDown),
             ("Add Next Occurrence", "D", Action::AddNextOccurrence),
@@ -461,6 +515,13 @@ fn menu_items(menu: Menu) -> &'static [(&'static str, &'static str, Action)] {
                 "Select All Occurrences",
                 "Shift+L",
                 Action::SelectAllOccurrences,
+            ),
+            ("Add Cursor Above", CURSOR_ABOVE, Action::AddCursorAbove),
+            ("Add Cursor Below", CURSOR_BELOW, Action::AddCursorBelow),
+            (
+                "Add Cursors to Line Ends",
+                "Shift+Alt+I",
+                Action::CursorsAtLineEnds,
             ),
         ],
         Menu::View => &[
@@ -590,9 +651,17 @@ fn shortcut_action(key: &Key, m: Modifiers) -> Option<Action> {
         } else {
             Action::FindNext
         }),
-        // Alt+Up/Down move lines; with Shift (Ctrl+Shift+Alt on Linux) they copy.
+        // Alt+Up/Down move lines; with Shift (Ctrl+Shift+Alt on Linux) they copy;
+        // the platform's other modifier adds a cursor (see `adds_cursor`).
         Key::Named(arrow @ (Named::ArrowUp | Named::ArrowDown)) if m.alt() => {
             let down = *arrow == Named::ArrowDown;
+            if adds_cursor(m) {
+                return Some(if down {
+                    Action::AddCursorBelow
+                } else {
+                    Action::AddCursorAbove
+                });
+            }
             Some(match (m.shift(), down) {
                 (true, false) => Action::CopyLineUp,
                 (true, true) => Action::CopyLineDown,
@@ -605,6 +674,16 @@ fn shortcut_action(key: &Key, m: Modifiers) -> Option<Action> {
             Some(Action::GoToLine)
         }
         Key::Named(Named::F2) => Some(Action::RenameSymbol),
+        Key::Named(Named::Enter) if m.command() && !m.alt() => Some(if m.shift() {
+            Action::InsertLineAbove
+        } else {
+            Action::InsertLineBelow
+        }),
+        Key::Character(c)
+            if m.alt() && m.shift() && !m.command() && c.eq_ignore_ascii_case("i") =>
+        {
+            Some(Action::CursorsAtLineEnds)
+        }
         // VS Code's Format Document on Windows and macOS (Linux's Ctrl+Shift+I is below).
         Key::Character(c)
             if m.alt() && m.shift() && !m.command() && c.eq_ignore_ascii_case("f") =>
@@ -2746,6 +2825,17 @@ impl App {
             Action::AddNextOccurrence => self.select(Command::AddNextOccurrence),
             Action::SelectAllOccurrences => self.select(Command::SelectAllOccurrences),
             Action::JumpToBracket => self.select(Command::JumpToBracket),
+            Action::AddCursorAbove => self.select(Command::AddCursorVertical { down: false }),
+            Action::AddCursorBelow => self.select(Command::AddCursorVertical { down: true }),
+            Action::CursorsAtLineEnds => self.select(Command::CursorsAtLineEnds),
+            Action::InsertLineBelow => self.run(Command::InsertLine { below: true }),
+            Action::InsertLineAbove => self.run(Command::InsertLine { below: false }),
+            Action::UpperCase => self.run(Command::TransformCase(Case::Upper)),
+            Action::LowerCase => self.run(Command::TransformCase(Case::Lower)),
+            Action::TitleCase => self.run(Command::TransformCase(Case::Title)),
+            Action::SortLinesAscending => self.run(Command::SortLines { descending: false }),
+            Action::SortLinesDescending => self.run(Command::SortLines { descending: true }),
+            Action::JoinLines => self.run(Command::JoinLines),
             Action::Copy => match self.workspace.active() {
                 Some(tab) => iced::clipboard::write(copy_text(tab.doc())),
                 None => Task::none(),
@@ -10279,12 +10369,12 @@ mod tests {
 
         press(&mut app, Key::Named(Named::ArrowDown), Modifiers::ALT, None);
         assert_eq!(text_of(&app), "one\nthree\ntwo");
-        press(
-            &mut app,
-            Key::Named(Named::ArrowUp),
-            Modifiers::ALT | Modifiers::SHIFT,
-            None,
-        );
+        let copy = if cfg!(any(target_os = "windows", target_os = "macos")) {
+            Modifiers::ALT | Modifiers::SHIFT
+        } else {
+            Modifiers::ALT | Modifiers::SHIFT | Modifiers::CTRL
+        };
+        press(&mut app, Key::Named(Named::ArrowUp), copy, None);
         assert_eq!(text_of(&app), "one\nthree\ntwo\ntwo");
         press(
             &mut app,
@@ -10312,6 +10402,64 @@ mod tests {
             None,
         );
         assert_eq!(selection_of(&app), 10..13, "Ctrl+D selects the word");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn cursor_and_line_commands_have_vs_codes_keys() {
+        let (dir, mut app, _) = split_app("cursors", &[("a.rs", "b x\na y\n")]);
+        let arrow = |down| {
+            Key::Named(if down {
+                Named::ArrowDown
+            } else {
+                Named::ArrowUp
+            })
+        };
+        let cursor_mods = if cfg!(target_os = "windows") {
+            Modifiers::CTRL | Modifiers::ALT
+        } else if cfg!(target_os = "macos") {
+            Modifiers::LOGO | Modifiers::ALT
+        } else {
+            Modifiers::SHIFT | Modifiers::ALT
+        };
+        assert_eq!(
+            shortcut_action(&arrow(true), cursor_mods),
+            Some(Action::AddCursorBelow)
+        );
+        assert_eq!(
+            shortcut_action(&arrow(false), cursor_mods),
+            Some(Action::AddCursorAbove)
+        );
+        let enter = Key::Named(Named::Enter);
+        assert_eq!(
+            shortcut_action(&enter, Modifiers::COMMAND),
+            Some(Action::InsertLineBelow)
+        );
+        assert_eq!(
+            shortcut_action(&enter, Modifiers::COMMAND | Modifiers::SHIFT),
+            Some(Action::InsertLineAbove)
+        );
+        assert_eq!(
+            shortcut_action(&enter, Modifiers::empty()),
+            None,
+            "Enter types"
+        );
+        let i = Key::Character("I".into());
+        assert_eq!(
+            shortcut_action(&i, Modifiers::SHIFT | Modifiers::ALT),
+            Some(Action::CursorsAtLineEnds)
+        );
+        // Through the app: a cursor below, then both words upper-cased.
+        let _ = app.update(Message::Action(Action::AddCursorBelow));
+        let _ = app.update(Message::Action(Action::UpperCase));
+        assert_eq!(text_of(&app), "B x\nA y\n");
+        let _ = app.update(Message::Action(Action::SortLinesAscending));
+        assert_eq!(text_of(&app), "A y\nB x\n");
+        let _ = app.update(Message::Action(Action::JoinLines));
+        assert_eq!(text_of(&app), "A y B x\n");
+        let _ = app.update(Message::Action(Action::InsertLineAbove));
+        assert_eq!(text_of(&app), "\nA y B x\n");
+        assert!(palette_commands().iter().any(|(l, _, _)| l == "Join Lines"));
         let _ = std::fs::remove_dir_all(dir);
     }
 
