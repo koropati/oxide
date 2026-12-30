@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use verdigris_application::{DirEntry, FileSystem};
 
+mod trash;
 mod watch;
 pub use watch::DirWatcher;
 
@@ -50,6 +51,10 @@ impl FileSystem for LocalFs {
             fs::create_dir_all(dir)?;
         }
         fs::rename(from, to)
+    }
+
+    fn trash(&self, path: &Path) -> io::Result<()> {
+        trash::trash(path)
     }
 
     fn remove(&self, path: &Path) -> io::Result<()> {
