@@ -38,8 +38,8 @@ Brand assets and guidelines: [docs/brand](docs/brand/README.md).
 - **Editing:**
   - multi-cursor: Alt+Click, Ctrl+D, Ctrl+Shift+L, Add Cursor Above/Below, cursors at line ends
     (Shift+Alt+I);
-  - line commands: move, copy, delete, comment, insert line below/above (Ctrl+Enter /
-    Ctrl+Shift+Enter), sort, join, upper/lower/title case;
+  - line commands: move, copy, delete, comment, indent/outdent (Ctrl+] / Ctrl+[), insert line
+    below/above (Ctrl+Enter / Ctrl+Shift+Enter), sort, join, upper/lower/title case;
   - brackets: auto-closing, pair colorization, matching, Go to Bracket (Ctrl+Shift+\\);
   - highlighted occurrences of the word or selection under the cursor;
   - Find/Replace with regular expressions (Alt+C / Alt+W / Alt+R, `$1` in replacements), Go to
