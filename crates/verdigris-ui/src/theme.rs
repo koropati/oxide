@@ -144,6 +144,8 @@ colors! {
         or same(Color::from_rgba8(0xea, 0x5c, 0x00, 0x55 as f32 / 255.0));
     /// The find widget's current match.
     find_current: ["editor.findMatchBackground"] or dl(0x515c6a, 0xa8ac94);
+    whitespace: ["editorWhitespace.foreground"]
+        or (Color::from_rgba8(0xe3, 0xe4, 0xe2, 0.16), Color::from_rgba8(0x33, 0x33, 0x33, 0.2));
     bracket_match: ["editorBracketMatch.background"] or same(Color::from_rgba8(0x00, 0x64, 0x00, 0.1));
     bracket_match_border: ["editorBracketMatch.border"] or dl(0x888888, 0xb9b9b9);
     /// Other occurrences of the word at the cursor.

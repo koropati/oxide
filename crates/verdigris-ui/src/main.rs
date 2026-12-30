@@ -1502,7 +1502,7 @@ impl App {
                 let Some(tab) = self.workspace.active() else {
                     return Task::none();
                 };
-                let pos = editor::offset_at(tab.doc(), point, self.char_width);
+                let pos = editor::offset_at(tab.doc(), point, self.editor_options());
                 // VS Code: Alt+Click adds a cursor (Option on macOS), Shift+Click extends.
                 let cmd = if modifiers.alt() {
                     Command::AddCursor(pos)
@@ -1517,7 +1517,7 @@ impl App {
                 let Some(tab) = self.workspace.active() else {
                     return Task::none();
                 };
-                let pos = editor::offset_at(tab.doc(), point, self.char_width);
+                let pos = editor::offset_at(tab.doc(), point, self.editor_options());
                 self.run(Command::SelectTo(pos))
             }
             Message::Escape => {
@@ -1558,7 +1558,7 @@ impl App {
                 let Some(tab) = self.workspace.active() else {
                     return Task::none();
                 };
-                let pos = editor::offset_at(tab.doc(), point, self.char_width);
+                let pos = editor::offset_at(tab.doc(), point, self.editor_options());
                 self.run(Command::SelectWordAt(pos))
             }
             Message::ReplaceInput(text) => {
@@ -3915,10 +3915,10 @@ impl App {
         };
         let doc = tab.doc();
         let lines = doc.buffer().len_lines();
-        let offset = editor::offset_at(doc, point, self.char_width);
+        let offset = editor::offset_at(doc, point, self.editor_options());
         let word = doc.buffer().word_range_at(offset);
         // Below the last line or past a line's end is not over any word.
-        let cell = editor::cell_origin(doc, word.end, self.char_width);
+        let cell = editor::cell_origin(doc, word.end, self.editor_options());
         if word.is_empty() || point.y >= lines as f32 * LINE_HEIGHT || point.x > cell.x {
             return;
         }
@@ -5179,6 +5179,14 @@ impl App {
             self.log(e.to_string());
         }
         self.reload_settings();
+    }
+
+    fn editor_options(&self) -> editor::Options {
+        editor::Options {
+            char_width: self.char_width,
+            line_numbers: self.prefs.line_numbers,
+            whitespace: self.prefs.whitespace,
+        }
     }
 
     fn workspace_settings_path(&self) -> PathBuf {
@@ -6823,7 +6831,7 @@ impl App {
     fn popups(&self, tab: &verdigris_application::Tab) -> Vec<Element<'_, Message>> {
         let doc = tab.doc();
         let place = |offset: usize, card, height, above| {
-            let cell = editor::cell_origin(doc, offset, self.char_width);
+            let cell = editor::cell_origin(doc, offset, self.editor_options());
             place_card(cell.x, cell.y - self.top, self.height, card, height, above)
         };
         let mut layers = Vec::new();
@@ -6890,7 +6898,7 @@ impl App {
                     .map_or(&[], |f| f.found.as_slice()),
                 current: self.find.as_ref().and_then(|f| f.current),
             },
-            self.char_width,
+            self.editor_options(),
             top,
             height,
             editor::Events {

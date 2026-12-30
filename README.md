@@ -37,7 +37,8 @@ Brand assets and guidelines: [docs/brand](docs/brand/README.md).
 
 - **Editing:** multi-cursor (Alt+Click, Ctrl+D, Ctrl+Shift+L), line commands (move, copy, delete,
   comment), auto-closing brackets, bracket matching and Go to Bracket (Ctrl+Shift+\\), highlighted
-  occurrences of the word or selection under the cursor, Find/Replace, Go to Line, grouped undo.
+  occurrences of the word or selection under the cursor, Find/Replace, Go to Line, grouped undo,
+  `editor.lineNumbers` (on, off, relative, interval) and `editor.renderWhitespace`.
 - **Workbench:** Explorer, tabs that follow their files on disk (reloaded when changed, marked
   "(deleted)" when removed), split editors, Quick Open (Ctrl+P), Command Palette (Ctrl+Shift+P),
   workspace Search and Replace, Markdown and image previews, an integrated terminal, Settings
