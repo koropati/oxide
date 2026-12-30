@@ -66,7 +66,6 @@ use verdigris_lsp::LspClient;
 use verdigris_syntax::TreeSitter;
 use verdigris_terminal::Terminal;
 
-use editor::LINE_HEIGHT;
 use explorer::Explorer;
 use palette::{Palette, Target};
 use sash::{Edge, Sash};
@@ -850,8 +849,10 @@ struct App {
     // LIMIT: one scroll position shared by all tabs (reset on switch); keep one per tab.
     top: f32,
     height: f32,
-    /// Measured monospace cell width, for mapping clicks to columns.
+    /// Measured monospace cell widths, for mapping clicks to columns: the
+    /// terminal's (at the default font size) and the editor's (at `editor.fontSize`).
     char_width: f32,
+    editor_char_width: f32,
     /// Left edge of each menu title, where its dropdown opens.
     menu_x: [f32; MENUS.len()],
     highlighter: TreeSitter,
@@ -1179,7 +1180,8 @@ impl App {
             logo: image::Handle::from_rgba(64, 64, ICON_RGBA),
             top: 0.0,
             height: 1200.0,
-            char_width: editor::measure_char_width(),
+            char_width: editor::measure_char_width(editor::FONT_SIZE),
+            editor_char_width: editor::measure_char_width(editor::FONT_SIZE),
             menu_x: menu_offsets(),
             highlighter: TreeSitter::default(),
             highlights: Default::default(),
@@ -1196,6 +1198,7 @@ impl App {
             app.workspace_settings = Some(UserSettings::load(&app.workspace_settings_path()));
         }
         app.prefs = app.read_prefs();
+        app.editor_char_width = editor::measure_char_width(f32::from(app.prefs.font_size));
         let mut restore = Task::none();
         if let Some(sessions) = app.config.sessions.clone() {
             // The last layout of any window, then the folder's own over it.
@@ -2475,8 +2478,9 @@ impl App {
                 };
                 let pos = tab.doc().buffer().char_at(LineCol { line, col });
                 let _ = execute(tab.doc_mut(), Command::SetCursor(pos));
-                self.height = self.height.max(LINE_HEIGHT);
-                let y = (line as f32 * LINE_HEIGHT - self.height / 3.0).max(0.0);
+                let lh = self.line_height();
+                self.height = self.height.max(lh);
+                let y = (line as f32 * lh - self.height / 3.0).max(0.0);
                 self.top = y;
                 Task::batch([
                     opened,
@@ -3949,7 +3953,7 @@ impl App {
         let word = doc.buffer().word_range_at(offset);
         // Below the last line or past a line's end is not over any word.
         let cell = editor::cell_origin(doc, word.end, self.editor_options());
-        if word.is_empty() || point.y >= lines as f32 * LINE_HEIGHT || point.x > cell.x {
+        if word.is_empty() || point.y >= lines as f32 * self.line_height() || point.x > cell.x {
             return;
         }
         let pos = doc.buffer().line_col(word.start);
@@ -4893,7 +4897,7 @@ impl App {
             return Task::none();
         };
         let line = doc.buffer().line_col(last.head).line;
-        match editor::scroll_target(line, self.top, self.height) {
+        match editor::scroll_target(line, self.top, self.height, self.line_height()) {
             Some(y) => redraw_after(operation::scroll_to(
                 editor::scroll_id(self.focused),
                 AbsoluteOffset {
@@ -4915,10 +4919,11 @@ impl App {
             return Task::none();
         };
         let line = doc.buffer().line_col(last.head).line;
-        if editor::scroll_target(line, self.top, self.height).is_none() {
+        let lh = self.line_height();
+        if editor::scroll_target(line, self.top, self.height, lh).is_none() {
             return Task::none();
         }
-        let y = (line as f32 * LINE_HEIGHT - self.height / 2.0).max(0.0);
+        let y = (line as f32 * lh - self.height / 2.0).max(0.0);
         redraw_after(operation::scroll_to(
             editor::scroll_id(self.focused),
             AbsoluteOffset {
@@ -5270,11 +5275,18 @@ impl App {
     }
 
     fn editor_options(&self) -> editor::Options {
+        let font_size = f32::from(self.prefs.font_size);
         editor::Options {
-            char_width: self.char_width,
+            char_width: self.editor_char_width,
+            font_size,
+            line_height: editor::line_height_for(font_size),
             line_numbers: self.prefs.line_numbers,
             whitespace: self.prefs.whitespace,
         }
+    }
+
+    fn line_height(&self) -> f32 {
+        self.editor_options().line_height
     }
 
     fn workspace_settings_path(&self) -> PathBuf {
@@ -5303,6 +5315,9 @@ impl App {
     /// it, so the menu toggles (which write them) and the file agree.
     fn apply_prefs(&mut self) {
         let new = self.read_prefs();
+        if new.font_size != self.prefs.font_size {
+            self.editor_char_width = editor::measure_char_width(f32::from(new.font_size));
+        }
         if new.sidebar_right != self.prefs.sidebar_right {
             self.sidebar_right = new.sidebar_right;
         }
@@ -5639,7 +5654,7 @@ impl App {
             editor::scroll_id(self.focused),
             AbsoluteOffset {
                 x: 0.0,
-                y: LINE_HEIGHT,
+                y: self.line_height(),
             },
         ))
     }
@@ -6792,8 +6807,9 @@ impl App {
         let path = tab.path()?;
         let version = tab.doc().version();
         let lines = tab.doc().buffer().len_lines();
-        let first = ((self.top / LINE_HEIGHT).floor().max(0.0) as usize).min(lines);
-        let visible = first..(first + (self.height / LINE_HEIGHT).ceil() as usize + 2).min(lines);
+        let lh = self.line_height();
+        let first = ((self.top / lh).floor().max(0.0) as usize).min(lines);
+        let visible = first..(first + (self.height / lh).ceil() as usize + 2).min(lines);
         let mut cache = self.highlights.borrow_mut();
         if let Some((v, hl)) = cache.get(path)
             && *v == version
@@ -6920,7 +6936,16 @@ impl App {
         let doc = tab.doc();
         let place = |offset: usize, card, height, above| {
             let cell = editor::cell_origin(doc, offset, self.editor_options());
-            place_card(cell.x, cell.y - self.top, self.height, card, height, above)
+            let line = self.line_height();
+            place_card(
+                cell.x,
+                cell.y - self.top,
+                line,
+                self.height,
+                card,
+                height,
+                above,
+            )
         };
         let mut layers = Vec::new();
         if let Some(r) = &self.rename {
@@ -7945,26 +7970,24 @@ fn find_view(find: &FindWidget) -> Element<'_, Message> {
         .into()
 }
 
+/// A hover or completion card beside the cursor's line, at `top` and `line` tall.
 fn place_card(
     x: f32,
     top: f32,
+    line: f32,
     view: f32,
     card: Element<'_, Message>,
     height: f32,
     above: bool,
 ) -> Element<'_, Message> {
     let x = Space::new().width(x.max(0.0));
-    let fits_below = top + LINE_HEIGHT + height <= view || top < height;
+    let fits_below = top + line + height <= view || top < height;
     if above && top >= height.min(120.0) || !fits_below {
         // Bottom-aligned in the space above the line, so it sits right on it.
         let space = container(card).height(top.max(0.0)).align_y(Alignment::End);
         column![row![x, space]].into()
     } else {
-        column![
-            Space::new().height((top + LINE_HEIGHT).max(0.0)),
-            row![x, card]
-        ]
-        .into()
+        column![Space::new().height((top + line).max(0.0)), row![x, card]].into()
     }
 }
 
@@ -9133,6 +9156,25 @@ mod tests {
     }
 
     #[test]
+    fn editor_font_size_scales_lines_and_cells() {
+        let mut app = app();
+        let small = app.editor_options();
+        assert_eq!((small.font_size, small.line_height), (14.0, 19.0));
+        app.write_settings(&[("editor.fontSize", Some(Value::from(20)))]);
+        let big = app.editor_options();
+        assert_eq!((big.font_size, big.line_height), (20.0, 27.0));
+        assert!(big.char_width > small.char_width, "measured again");
+        assert_eq!(
+            app.char_width, small.char_width,
+            "the terminal keeps its size"
+        );
+        // A click on line 2 lands there at the new line height.
+        let doc = verdigris_application::Document::new("a\nbc\n");
+        let p = iced::Point::new(1000.0, 27.0 * 1.5);
+        assert_eq!(editor::offset_at(&doc, p, big), 4);
+    }
+
+    #[test]
     fn zoom_steps_by_20_percent_and_resets() {
         let mut app = app();
         let zoom = |app: &mut App, action| {
@@ -9157,10 +9199,23 @@ mod tests {
 
     /// `cat` stands in for the CLI: it takes our JSON lines and prints them
     /// back (which parse to nothing), so writes succeed and nothing is billed.
+    /// Wrapped in a script that ignores the CLI's flags: `cat -p` would exit at
+    /// once, and a write racing that exit failed with a broken pipe.
     #[cfg(unix)]
     fn claude_app() -> App {
+        use std::os::unix::fs::PermissionsExt;
+        static FAKE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+        // Written once, before any test runs it: executing a file that another
+        // thread is still writing fails with "text file busy".
+        let fake = FAKE.get_or_init(|| {
+            let path =
+                std::env::temp_dir().join(format!("verdigris-fake-claude-{}", std::process::id()));
+            std::fs::write(&path, "#!/bin/sh\nexec cat\n").unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            path
+        });
         let mut app = app();
-        app.config.claude = Some(Some(PathBuf::from("/bin/cat")));
+        app.config.claude = Some(Some(fake.clone()));
         let _ = app.update(Message::Action(Action::ShowClaudeCode));
         app
     }

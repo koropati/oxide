@@ -14,8 +14,15 @@ use verdigris_application::{
 use crate::click_area::ClickArea;
 use crate::theme::{self, filled};
 
+/// The default editor font size and line height, also used by the terminal and
+/// the other code views (which don't follow `editor.fontSize`).
 pub const LINE_HEIGHT: f32 = 19.0;
 pub const FONT_SIZE: f32 = 14.0;
+
+/// VS Code's line height for a font size when `editor.lineHeight` is 0.
+pub fn line_height_for(font_size: f32) -> f32 {
+    (font_size * 1.35).round()
+}
 /// The scrollable of editor group `group`; each split keeps its own scroll.
 pub fn scroll_id(group: usize) -> String {
     format!("editor-{group}")
@@ -91,8 +98,8 @@ pub fn key_command(key: &Key, m: Modifiers, text: Option<&str>) -> Option<Comman
 
 /// Width of one monospace cell, measured with the font the system actually
 /// resolves `Font::MONOSPACE` to (DejaVu Sans Mono, Menlo, Consolas...).
-pub fn measure_char_width() -> f32 {
-    (text_width("0123456789", FONT_SIZE, Font::MONOSPACE) / 10.0).max(1.0)
+pub fn measure_char_width(font_size: f32) -> f32 {
+    (text_width("0123456789", font_size, Font::MONOSPACE) / 10.0).max(1.0)
 }
 
 /// Width of `content` on one line, shaped with the font the system resolves `font` to.
@@ -145,6 +152,9 @@ pub enum Whitespace {
 pub struct Options {
     /// One monospace cell (see `measure_char_width`).
     pub char_width: f32,
+    /// `editor.fontSize`, and the line height that goes with it.
+    pub font_size: f32,
+    pub line_height: f32,
     pub line_numbers: LineNumbers,
     pub whitespace: Whitespace,
 }
@@ -325,7 +335,7 @@ pub fn cell_origin(doc: &Document, offset: usize, opts: Options) -> Point {
         .sum();
     Point::new(
         (gutter_cols(buffer.len_lines(), opts.line_numbers) + visual) as f32 * opts.char_width,
-        line as f32 * LINE_HEIGHT,
+        line as f32 * opts.line_height,
     )
 }
 
@@ -343,12 +353,12 @@ pub fn col_for_visual(line: &str, visual: usize) -> usize {
 }
 
 /// Document offset under a point in the text area's coordinates (as reported
-/// by `ClickArea`): rows from `LINE_HEIGHT`, columns from the measured cell width,
+/// by `ClickArea`): rows from the line height, columns from the measured cell width,
 /// rounded to the nearest char boundary. Points past the end clamp.
 pub fn offset_at(doc: &Document, p: Point, opts: Options) -> usize {
     let buffer = doc.buffer();
-    let line =
-        ((p.y / LINE_HEIGHT).floor().max(0.0) as usize).min(buffer.len_lines().saturating_sub(1));
+    let line = ((p.y / opts.line_height).floor().max(0.0) as usize)
+        .min(buffer.len_lines().saturating_sub(1));
     let gutter = gutter_cols(buffer.len_lines(), opts.line_numbers);
     let visual = (p.x / opts.char_width - gutter as f32).round().max(0.0) as usize;
     buffer.char_at(LineCol {
@@ -359,12 +369,12 @@ pub fn offset_at(doc: &Document, p: Point, opts: Options) -> usize {
 
 /// Scroll offset to keep `line` visible, scrolling as little as possible;
 /// `None` when it already is.
-pub fn scroll_target(line: usize, top: f32, height: f32) -> Option<f32> {
-    let y = line as f32 * LINE_HEIGHT;
+pub fn scroll_target(line: usize, top: f32, height: f32, line_height: f32) -> Option<f32> {
+    let y = line as f32 * line_height;
     if y < top {
         Some(y)
-    } else if y + LINE_HEIGHT > top + height {
-        Some(y + LINE_HEIGHT - height)
+    } else if y + line_height > top + height {
+        Some(y + line_height - height)
     } else {
         None
     }
@@ -410,8 +420,9 @@ pub fn view<'a, M: Clone + 'a>(
         unhover: on_unhover,
     } = events;
     let lines = doc.buffer().len_lines();
-    let first = ((top / LINE_HEIGHT).floor() as usize).min(lines);
-    let last = (first + (height / LINE_HEIGHT).ceil() as usize + 2).min(lines);
+    let lh = opts.line_height;
+    let first = ((top / lh).floor() as usize).min(lines);
+    let last = (first + (height / lh).ceil() as usize + 2).min(lines);
     let char_width = opts.char_width;
     let gutter = gutter_cols(lines, opts.line_numbers) - 4;
     let primary_line = doc
@@ -439,7 +450,7 @@ pub fn view<'a, M: Clone + 'a>(
         _ => colors.word_highlight,
     };
     let body = column![
-        Space::new().height(first as f32 * LINE_HEIGHT),
+        Space::new().height(first as f32 * lh),
         // Keyed by line number: when scrolling shifts the rows, each line keeps its
         // widget state (shaped text), so only newly visible lines get shaped
         // (`lines`, not iced's `keyed_column`: see there).
@@ -452,20 +463,22 @@ pub fn view<'a, M: Clone + 'a>(
             };
             let label = line_label(line, primary_line, opts.line_numbers);
             let number: Element<'a, M> = match change_at(changes, line, lines) {
-                None => mono(format!("{label:>gutter$}    ")).color(color).into(),
+                None => code(format!("{label:>gutter$}    "), opts)
+                    .color(color)
+                    .into(),
                 // The bar sits in the padding, so the gutter keeps its width.
                 Some(kind) => {
                     let deleted = kind == LineChangeKind::Deleted;
                     let bar = container(
                         Space::new()
                             .width(if deleted { 6 } else { 3 })
-                            .height(if deleted { 4.0 } else { LINE_HEIGHT }),
+                            .height(if deleted { 4.0 } else { lh }),
                     )
                     .style(move |_| filled(theme::gutter_color(kind)));
                     // Fixed width, not a `stack` over spaces: stack layers lose
                     // their content inside the scrolled view on the CPU renderer.
                     row![
-                        mono(format!("{label:>gutter$} ")).color(color),
+                        code(format!("{label:>gutter$} "), opts).color(color),
                         container(bar).padding([0, 3]).width(3.0 * char_width),
                     ]
                     .into()
@@ -488,6 +501,7 @@ pub fn view<'a, M: Clone + 'a>(
                         whitespace: opts.whitespace,
                     },
                     &colors,
+                    opts,
                 )
             ])
             .width(Length::Fill)
@@ -505,7 +519,7 @@ pub fn view<'a, M: Clone + 'a>(
             .into();
             (line, element)
         })),
-        Space::new().height((lines - last) as f32 * LINE_HEIGHT),
+        Space::new().height((lines - last) as f32 * lh),
     ];
     let body = ClickArea::new(body, on_press, on_drag, on_double).on_hover(on_hover, on_unhover);
     container(
@@ -516,6 +530,15 @@ pub fn view<'a, M: Clone + 'a>(
             .width(Length::Fill),
     )
     .into()
+}
+
+/// Text in the editor's font and size.
+fn code<'a>(s: String, opts: Options) -> iced::widget::Text<'a> {
+    text(s)
+        .font(Font::MONOSPACE)
+        .size(opts.font_size)
+        .line_height(LineHeight::Absolute(opts.line_height.into()))
+        .wrapping(Wrapping::None)
 }
 
 pub fn mono<'a>(s: String) -> iced::widget::Text<'a> {
@@ -547,6 +570,7 @@ fn render_line<'a, M: 'a>(
     line: usize,
     marks: &LineMarks<'_>,
     colors: &theme::Colors,
+    opts: Options,
 ) -> Element<'a, M> {
     let LineMarks {
         tokens,
@@ -603,9 +627,9 @@ fn render_line<'a, M: 'a>(
     let mut spans: Vec<text::Span<'a, (), Font>> = Vec::new();
     for (i, &cut) in cuts.iter().enumerate() {
         if sels.iter().any(|s| s.head == start + cut) {
-            pieces.push(paragraph(std::mem::take(&mut spans)));
+            pieces.push(paragraph(std::mem::take(&mut spans), opts));
             pieces.push(
-                container(Space::new().width(2).height(LINE_HEIGHT))
+                container(Space::new().width(2).height(opts.line_height))
                     .style(move |_| filled(theme::colors().cursor))
                     .into(),
             );
@@ -666,15 +690,15 @@ fn render_line<'a, M: 'a>(
             segment
         });
     }
-    pieces.push(paragraph(spans));
-    row(pieces).height(LINE_HEIGHT).into()
+    pieces.push(paragraph(spans, opts));
+    row(pieces).height(opts.line_height).into()
 }
 
-fn paragraph<'a, M: 'a>(spans: Vec<text::Span<'a, (), Font>>) -> Element<'a, M> {
+fn paragraph<'a, M: 'a>(spans: Vec<text::Span<'a, (), Font>>, opts: Options) -> Element<'a, M> {
     rich_text(spans)
         .font(Font::MONOSPACE)
-        .size(FONT_SIZE)
-        .line_height(LineHeight::Absolute(LINE_HEIGHT.into()))
+        .size(opts.font_size)
+        .line_height(LineHeight::Absolute(opts.line_height.into()))
         .wrapping(Wrapping::None)
         .into()
 }
@@ -763,7 +787,7 @@ mod tests {
     #[test]
     fn monospace_cell_width_is_measured() {
         // 14 px monospace fonts are ~7-9 px wide; 0 or a proportional fallback would break clicks.
-        let w = measure_char_width();
+        let w = measure_char_width(FONT_SIZE);
         assert!((5.0..12.0).contains(&w), "measured {w}");
     }
 
@@ -782,6 +806,8 @@ mod tests {
         let doc = Document::new("fn main() {\n    x\n}");
         let opts = Options {
             char_width: 10.0,
+            font_size: FONT_SIZE,
+            line_height: LINE_HEIGHT,
             line_numbers: LineNumbers::On,
             whitespace: Whitespace::None,
         };
@@ -829,11 +855,19 @@ mod tests {
     }
 
     #[test]
+    fn line_height_follows_the_font_size_as_in_vs_code() {
+        assert_eq!(line_height_for(FONT_SIZE), LINE_HEIGHT);
+        assert_eq!(line_height_for(20.0), 27.0);
+        assert_eq!(line_height_for(10.0), 14.0);
+        assert!(measure_char_width(20.0) > measure_char_width(FONT_SIZE));
+    }
+
+    #[test]
     fn scroll_target_scrolls_minimally() {
-        assert_eq!(scroll_target(5, 0.0, 400.0), None); // visible
-        assert_eq!(scroll_target(0, 100.0, 400.0), Some(0.0)); // above: align top
+        assert_eq!(scroll_target(5, 0.0, 400.0, LINE_HEIGHT), None); // visible
+        assert_eq!(scroll_target(0, 100.0, 400.0, LINE_HEIGHT), Some(0.0)); // above: align top
         assert_eq!(
-            scroll_target(30, 0.0, 400.0),
+            scroll_target(30, 0.0, 400.0, LINE_HEIGHT),
             Some(30.0 * LINE_HEIGHT + LINE_HEIGHT - 400.0)
         ); // below
     }
