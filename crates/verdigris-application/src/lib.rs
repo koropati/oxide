@@ -28,8 +28,8 @@ pub use line_diff::{
     DiffLine, DiffLineKind, LineChange, LineChangeKind, line_changes, quick_diff, unified_diff,
 };
 pub use search::{
-    FindOptions, MAX_FILES, SearchHit, find_in_document, find_in_text, fuzzy_match,
-    replace_in_document, replace_in_file, replace_matches, search,
+    FindOptions, MAX_FILES, SearchHit, expand_replacement, find_in_document, find_in_text,
+    fuzzy_match, replace_in_document, replace_in_file, replace_matches, search,
 };
 pub use syntax::{
     ByteToken, Highlighted, LineSpans, SyntaxHighlighter, TokenKind, highlight_window, line_spans,
@@ -122,11 +122,8 @@ pub enum Command {
     TrimTrailingWhitespace,
     /// `files.insertFinalNewline` on save.
     InsertFinalNewline,
-    /// The find widget's Replace All: replace these char ranges as one step.
-    ReplaceAll {
-        ranges: Vec<Range<usize>>,
-        text: String,
-    },
+    /// The find widget's Replace All: each char range with its text, as one step.
+    ReplaceAll(Vec<(Range<usize>, String)>),
     /// Ctrl+Shift+\: each cursor to its matching bracket (see `Buffer::bracket_jump`).
     JumpToBracket,
 }
@@ -200,7 +197,13 @@ pub fn execute(doc: &mut Document, cmd: Command) -> Result<()> {
         Command::TypePlain(text) => insert(doc, &text, Some(UndoGroup::Typing)),
         Command::TrimTrailingWhitespace => editing::trim_trailing_whitespace(doc),
         Command::InsertFinalNewline => editing::insert_final_newline(doc),
-        Command::ReplaceAll { ranges, text } => search::replace_matches(doc, &ranges, &text),
+        Command::ReplaceAll(edits) => {
+            let edits = edits
+                .into_iter()
+                .map(|(r, t)| Edit::replace(r, t))
+                .collect();
+            doc.apply(Transaction::new(edits)?)
+        }
         Command::JumpToBracket => {
             let b = doc.buffer();
             let to = sels

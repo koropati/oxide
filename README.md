@@ -37,7 +37,8 @@ Brand assets and guidelines: [docs/brand](docs/brand/README.md).
 
 - **Editing:** multi-cursor (Alt+Click, Ctrl+D, Ctrl+Shift+L), line commands (move, copy, delete,
   comment), auto-closing brackets, bracket matching and Go to Bracket (Ctrl+Shift+\\), highlighted
-  occurrences of the word or selection under the cursor, Find/Replace, Go to Line, grouped undo,
+  occurrences of the word or selection under the cursor, Find/Replace with regular expressions
+  (Alt+C / Alt+W / Alt+R, `$1` in replacements), Go to Line, grouped undo,
   `editor.fontSize`, `editor.lineNumbers` (on, off, relative, interval) and `editor.renderWhitespace`.
 - **Workbench:** Explorer, tabs that follow their files on disk (reloaded when changed, marked
   "(deleted)" when removed), split editors, Quick Open (Ctrl+P), Command Palette (Ctrl+Shift+P),
@@ -58,7 +59,7 @@ Clean Architecture, enforced by the crate graph:
 | Crate | Layer | Depends on |
 |---|---|---|
 | `verdigris-domain` | Entities: rope buffer, transactions, multi-cursor selections, grapheme-aware navigation, grouped undo/redo | `ropey`, `thiserror`, `unicode-segmentation` only |
-| `verdigris-application` | Use cases: `Command` + `execute()`, `open`/`save`, `FileSystem` port | `verdigris-domain`, `thiserror` |
+| `verdigris-application` | Use cases: `Command` + `execute()`, `open`/`save`, `FileSystem` port | `verdigris-domain`, `thiserror`, `regex` |
 | `verdigris-fs` | Infrastructure: local disk adapter with atomic saves and gitignore-aware listing | `verdigris-application`, `ignore` |
 | `verdigris-cli` | Presentation: headless runner | `verdigris-application`, `verdigris-fs` |
 | `verdigris-syntax` | Infrastructure: syntax highlighting adapter | `verdigris-application`, `tree-sitter` |

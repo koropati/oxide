@@ -48,8 +48,8 @@ use verdigris_application::VersionControl as _;
 use verdigris_application::{ChatMessage, Role, SyncOp};
 use verdigris_application::{
     Close, Command, FindOptions, Highlighted, LineChange, LineCol, LineEnding, MAX_FILES, Reload,
-    SearchHit, Workspace, copy_text, cut, execute, find_in_document, highlight_window, quick_diff,
-    replace_in_document, replace_in_file, search, workspace_files,
+    SearchHit, Workspace, copy_text, cut, execute, expand_replacement, find_in_document,
+    highlight_window, quick_diff, replace_in_document, replace_in_file, search, workspace_files,
 };
 use verdigris_application::{
     Commit, CompletionItem, Diagnostic, DiffLine, DiffLineKind, LanguageClient as _, LanguageEvent,
@@ -207,7 +207,30 @@ struct Accounts {
 enum FindToggle {
     MatchCase,
     WholeWord,
+    Regex,
     Replace,
+}
+
+/// Alt+C, Alt+W and Alt+R toggle the find widget's options, as in VS Code.
+fn find_toggle_key(c: &str) -> Option<FindToggle> {
+    match c.to_ascii_lowercase().as_str() {
+        "c" => Some(FindToggle::MatchCase),
+        "w" => Some(FindToggle::WholeWord),
+        "r" => Some(FindToggle::Regex),
+        _ => None,
+    }
+}
+
+/// The one char typed into `old` to make `new`, if that is all that changed.
+fn inserted_char(old: &str, new: &str) -> Option<String> {
+    let same = old
+        .chars()
+        .zip(new.chars())
+        .take_while(|(a, b)| a == b)
+        .count();
+    let mut rest = new.chars().skip(same);
+    let c = rest.next()?;
+    (rest.eq(old.chars().skip(same))).then(|| c.to_string())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2333,6 +2356,14 @@ impl App {
                 if let Some(action) = shortcut_action(&key, modifiers) {
                     return self.perform(action);
                 }
+                if self.find.is_some()
+                    && modifiers.alt()
+                    && !modifiers.control()
+                    && let Key::Character(c) = &key
+                    && let Some(toggle) = find_toggle_key(c)
+                {
+                    return self.update_inner(Message::FindToggle(toggle));
+                }
                 if let Some(find) = self.find.as_mut().filter(|f| f.focus.is_some()) {
                     // Tab moves between the find and replace inputs; other keys the
                     // inputs let through (arrows) stay out of the document.
@@ -2396,6 +2427,16 @@ impl App {
             }
             Message::FilesChanged(paths) => self.on_files_changed(&paths),
             Message::FindInput(query) => {
+                // Alt+C/W/R reach the focused input as text; they toggle instead.
+                if self.modifiers.alt()
+                    && let Some(toggle) = self
+                        .find
+                        .as_ref()
+                        .and_then(|f| inserted_char(&f.query, &query))
+                        .and_then(|c| find_toggle_key(&c))
+                {
+                    return self.update_inner(Message::FindToggle(toggle));
+                }
                 if let Some(find) = &mut self.find {
                     find.query = query;
                     find.focus = Some(FIND_INPUT_ID);
@@ -2417,6 +2458,7 @@ impl App {
                 match toggle {
                     FindToggle::MatchCase => find.opts.match_case ^= true,
                     FindToggle::WholeWord => find.opts.whole_word ^= true,
+                    FindToggle::Regex => find.opts.regex ^= true,
                     FindToggle::Replace => {
                         find.replace = match find.replace {
                             Some(_) => None,
@@ -2444,12 +2486,24 @@ impl App {
                 let Some(find) = &self.find else {
                     return Task::none();
                 };
-                let ranges = find.found.clone();
+                let Some(tab) = self.workspace.active() else {
+                    return Task::none();
+                };
                 let text = find.replace.clone().unwrap_or_default();
-                if ranges.is_empty() {
+                let buffer = tab.doc().buffer();
+                let edits: Vec<_> = find
+                    .found
+                    .iter()
+                    .map(|r| {
+                        let matched = buffer.slice(r.clone()).unwrap_or_default();
+                        let with = expand_replacement(&matched, &find.query, find.opts, &text);
+                        (r.clone(), with)
+                    })
+                    .collect();
+                if edits.is_empty() {
                     return Task::none();
                 }
-                self.run(Command::ReplaceAll { ranges, text })
+                self.run(Command::ReplaceAll(edits))
             }
             Message::FindClose => {
                 self.find = None;
@@ -5598,15 +5652,21 @@ impl App {
         let Some(find) = &self.find else {
             return Task::none();
         };
-        let text = find.replace.clone().unwrap_or_default();
         let current = find.current.and_then(|i| find.found.get(i)).cloned();
         let selected = self
             .workspace
             .active()
             .and_then(|t| t.doc().selections().as_slice().last().map(|s| s.range()));
-        if current.is_none() || current != selected {
+        let (Some(range), true) = (current.clone(), current == selected) else {
             return self.find_step(true);
-        }
+        };
+        let matched = self
+            .workspace
+            .active()
+            .and_then(|t| t.doc().buffer().slice(range).ok())
+            .unwrap_or_default();
+        let replacement = find.replace.as_deref().unwrap_or_default();
+        let text = expand_replacement(&matched, &find.query, find.opts, replacement);
         let edit = self.run(Command::InsertText(text));
         Task::batch([edit, self.find_step(true)])
     }
@@ -7891,13 +7951,19 @@ fn find_view(find: &FindWidget) -> Element<'_, Message> {
             glyph::CASE_SENSITIVE,
             find.opts.match_case,
             Message::FindToggle(FindToggle::MatchCase),
-            "Match Case",
+            "Match Case (Alt+C)",
         ),
         toggle(
             glyph::WHOLE_WORD,
             find.opts.whole_word,
             Message::FindToggle(FindToggle::WholeWord),
-            "Match Whole Word",
+            "Match Whole Word (Alt+W)",
+        ),
+        toggle(
+            glyph::REGEX,
+            find.opts.regex,
+            Message::FindToggle(FindToggle::Regex),
+            "Use Regular Expression (Alt+R)",
         ),
         container(text(count).size(12).color(if no_results {
             theme::colors().error
@@ -10157,6 +10223,46 @@ mod tests {
 
         let _ = app.update(Message::Escape);
         assert!(app.find.is_none());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn regex_find_and_replace_with_captures() {
+        let (dir, mut app, _) = split_app("regex", &[("a.rs", "a1 b22 c\n")]);
+        let _ = app.update(Message::Action(Action::Replace));
+        let _ = app.update(Message::FindInput(r"([a-z])(\d+)".into()));
+        let count = |app: &App| app.find.as_ref().unwrap().found.len();
+        assert_eq!(count(&app), 0, "literal text by default");
+        // Alt+R typed in the focused input toggles regex, without typing an "r".
+        app.modifiers = Modifiers::ALT;
+        let _ = app.update(Message::FindInput(r"([a-z])(\d+)r".into()));
+        app.modifiers = Modifiers::empty();
+        let find = app.find.as_ref().unwrap();
+        assert!(find.opts.regex && find.query == r"([a-z])(\d+)");
+        assert_eq!(count(&app), 2);
+        let _ = app.view();
+        let _ = app.update(Message::FindReplaceInput("$2$1".into()));
+        let _ = app.update(Message::FindReplaceOne); // the toggle selected the first match
+        assert_eq!(text_of(&app), "1a b22 c\n");
+        let _ = app.update(Message::FindReplaceAll);
+        assert_eq!(text_of(&app), "1a 22b c\n");
+        // From the editor, Alt+W toggles whole word and types nothing.
+        let _ = app.update(Message::EditorPress(
+            0,
+            iced::Point::ORIGIN,
+            Modifiers::empty(),
+        ));
+        press(
+            &mut app,
+            Key::Character("w".into()),
+            Modifiers::ALT,
+            Some("w"),
+        );
+        assert!(app.find.as_ref().unwrap().opts.whole_word);
+        assert_eq!(text_of(&app), "1a 22b c\n");
+        assert_eq!(inserted_char("ab", "acb").as_deref(), Some("c"));
+        assert_eq!(inserted_char("ab", "abc").as_deref(), Some("c"));
+        assert_eq!(inserted_char("ab", "xab x"), None);
         let _ = std::fs::remove_dir_all(dir);
     }
 

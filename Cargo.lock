@@ -3541,6 +3541,7 @@ name = "verdigris-application"
 version = "0.4.0"
 dependencies = [
  "criterion",
+ "regex",
  "thiserror 2.0.24",
  "verdigris-domain",
 ]

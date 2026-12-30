@@ -135,15 +135,71 @@ fn find(haystack: &str, needle: &str) -> Option<usize> {
     h.windows(n.len()).position(|w| w.eq_ignore_ascii_case(n))
 }
 
-/// The find widget's toggles (VS Code's Alt+C and Alt+W).
+/// The find widget's toggles (VS Code's Alt+C, Alt+W and Alt+R).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct FindOptions {
     pub match_case: bool,
     pub whole_word: bool,
+    /// The query is a regular expression (the `regex` crate's syntax, ADR-0014).
+    pub regex: bool,
+}
+
+/// The query as a regex, with the options applied; `None` if it doesn't compile.
+fn compile(query: &str, opts: FindOptions) -> Option<regex::Regex> {
+    let pattern = if opts.whole_word {
+        format!(r"\b(?:{query})\b")
+    } else {
+        query.to_string()
+    };
+    regex::RegexBuilder::new(&pattern)
+        .case_insensitive(!opts.match_case)
+        .multi_line(true)
+        .size_limit(1 << 22)
+        .build()
+        .ok()
+}
+
+/// Every non-empty regex match in `text`, as char ranges.
+fn regex_matches(text: &str, query: &str, opts: FindOptions) -> Vec<Range<usize>> {
+    let Some(re) = compile(query, opts) else {
+        return Vec::new();
+    };
+    let (mut byte, mut ch) = (0, 0);
+    re.find_iter(text)
+        .filter(|m| !m.is_empty())
+        .map(|m| {
+            ch += text[byte..m.start()].chars().count();
+            let len = m.as_str().chars().count();
+            byte = m.start();
+            ch..ch + len
+        })
+        .collect()
+}
+
+/// What replaces `matched` (one match of `query`): the replacement as typed,
+/// or in regex mode with `$0`, `$1`, `${name}`, `\n` and `\t` expanded.
+// LIMIT: the match is expanded on its own, so `^`/`$` and `\b` in the query see
+// it without its surroundings; captures are what VS Code users rely on.
+pub fn expand_replacement(
+    matched: &str,
+    query: &str,
+    opts: FindOptions,
+    replacement: &str,
+) -> String {
+    if !opts.regex {
+        return replacement.to_string();
+    }
+    let Some(caps) = compile(query, opts).and_then(|re| re.captures(matched)) else {
+        return replacement.to_string();
+    };
+    let template = replacement.replace("\\n", "\n").replace("\\t", "\t");
+    let mut out = String::new();
+    caps.expand(&template, &mut out);
+    out
 }
 
 /// Every match of `query` in the document, as char ranges, for the find widget.
-// LIMIT: no regex; ignoring case folds ASCII only, as `search` does.
+// LIMIT: in plain text, ignoring case folds ASCII only, as `search` does (regex folds Unicode).
 pub fn find_in_document(doc: &Document, query: &str, opts: FindOptions) -> Vec<Range<usize>> {
     find_in_text(&doc.buffer().to_string(), query, opts)
 }
@@ -153,6 +209,9 @@ pub fn find_in_text(text: &str, query: &str, opts: FindOptions) -> Vec<Range<usi
     let mut out = Vec::new();
     if query.is_empty() {
         return out;
+    }
+    if opts.regex {
+        return regex_matches(text, query, opts);
     }
     let is_word = |c: char| c.is_alphanumeric() || c == '_';
     let (mut byte, mut ch, mut from) = (0, 0, 0);
@@ -235,6 +294,48 @@ mod tests {
     use crate::DirEntry;
 
     #[test]
+    fn regex_find_with_options_and_captures() {
+        let opts = |match_case, whole_word| FindOptions {
+            match_case,
+            whole_word,
+            regex: true,
+        };
+        let one = |r: Range<usize>| vec![r];
+        // Char offsets past multi-byte text; case folds Unicode.
+        let text = "añ Foo1 foo22\nfoo";
+        assert_eq!(
+            find_in_text(text, r"foo\d+", opts(false, false)),
+            [3..7, 8..13]
+        );
+        assert_eq!(find_in_text(text, r"foo\d+", opts(true, false)), one(8..13));
+        assert_eq!(
+            find_in_text(text, r"^foo", opts(false, false)),
+            one(14..17),
+            "per line"
+        );
+        assert_eq!(
+            find_in_text(text, "fo", opts(false, true)),
+            Vec::<Range<usize>>::new()
+        );
+        assert_eq!(find_in_text("ÁÉ", "áé", opts(false, false)), one(0..2));
+        // Invalid patterns and empty matches find nothing.
+        assert!(find_in_text(text, "(", opts(false, false)).is_empty());
+        assert!(find_in_text(text, "x*", opts(false, false)).is_empty());
+        // Replacements expand captures, \n and \t; plain mode keeps the text.
+        let o = opts(true, false);
+        assert_eq!(
+            expand_replacement("foo22", r"(\w+?)(\d+)", o, "${2}_$1"),
+            "22_foo"
+        );
+        assert_eq!(
+            expand_replacement("ab", "(a)(b)", o, r"$2\n$1\t$0"),
+            "b\na\tab"
+        );
+        let plain = FindOptions::default();
+        assert_eq!(expand_replacement("ab", "(a)", plain, "$1"), "$1");
+    }
+
+    #[test]
     fn find_in_document_with_options() {
         let doc = Document::new("Foo foo_bar fOO añfoo");
         let find = |q, match_case, whole_word| {
@@ -244,6 +345,7 @@ mod tests {
                 FindOptions {
                     match_case,
                     whole_word,
+                    regex: false,
                 },
             )
         };
