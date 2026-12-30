@@ -15,7 +15,7 @@ use std::thread;
 use serde_json::{Value, json};
 use verdigris_application::{
     CompletionItem, CompletionKind, Completions, Diagnostic, DocumentSymbol, LanguageClient,
-    LanguageEvent, LineCol, Location, Severity, SignatureHelp, TextEdit,
+    LanguageEvent, LineCol, Location, Severity, SignatureHelp, TextEdit, WorkspaceSymbol,
 };
 
 pub use protocol::{Encoding, path_to_uri, uri_to_path};
@@ -120,6 +120,7 @@ enum Pending {
     References,
     /// Outline of this document.
     Symbols(PathBuf),
+    WorkspaceSymbols,
     Completion(PathBuf),
     Hover,
     Signature,
@@ -220,6 +221,7 @@ impl LspClient {
                     "name": root.file_name().map(|n| n.to_string_lossy()).unwrap_or_default(),
                 }],
                 "capabilities": {
+                    "workspace": {"symbol": {}},
                     // UTF-32 columns are char columns; UTF-16 is the fallback every server has.
                     "general": {"positionEncodings": ["utf-32", "utf-16"]},
                     "textDocument": {
@@ -374,6 +376,11 @@ impl LanguageClient for LspClient {
         self.send_request("textDocument/documentSymbol", params, kind)
     }
 
+    fn workspace_symbols(&mut self, query: &str) -> u64 {
+        let params = json!({ "query": query });
+        self.send_request("workspace/symbol", params, Pending::WorkspaceSymbols)
+    }
+
     fn completion(&mut self, path: &Path, pos: LineCol) -> u64 {
         let pending = Pending::Completion(path.to_path_buf());
         self.request("textDocument/completion", path, pos, pending)
@@ -520,6 +527,9 @@ impl Reader {
                 LanguageEvent::References(id, found)
             }
             Pending::Symbols(path) => LanguageEvent::Symbols(id, self.symbols(&path, result)),
+            Pending::WorkspaceSymbols => {
+                LanguageEvent::WorkspaceSymbols(id, self.workspace_symbols(result))
+            }
             Pending::Completion(path) => {
                 LanguageEvent::Completion(id, self.completions(&path, result))
             }
@@ -715,6 +725,57 @@ impl Reader {
             }));
         }
         out
+    }
+
+    /// `SymbolInformation[]` or `WorkspaceSymbol[]`, in the answer's order.
+    /// Each file's text is read once to convert positions.
+    // LIMIT: a `WorkspaceSymbol` without a range lands on the file's first line;
+    // `workspaceSymbol/resolve` would give its position.
+    fn workspace_symbols(&self, result: &Value) -> Vec<WorkspaceSymbol> {
+        let encoding = self.shared.encoding();
+        let items = result.as_array().map_or(&[][..], Vec::as_slice);
+        let mut files: Vec<(PathBuf, Vec<(usize, &Value)>)> = Vec::new();
+        for (i, item) in items.iter().enumerate() {
+            let Some(path) = item["location"]["uri"].as_str().and_then(uri_to_path) else {
+                continue;
+            };
+            match files.iter_mut().find(|(p, _)| *p == path) {
+                Some((_, found)) => found.push((i, item)),
+                None => files.push((path, vec![(i, item)])),
+            }
+        }
+        let mut out: Vec<(usize, WorkspaceSymbol)> = Vec::new();
+        for (path, found) in files {
+            let converted: Vec<(usize, WorkspaceSymbol)> = self.shared.with_text(&path, |text| {
+                let lines = protocol::lines(text);
+                found
+                    .iter()
+                    .filter_map(|&(i, item)| {
+                        let start = &item["location"]["range"]["start"];
+                        let pos =
+                            point(&lines, encoding, start).unwrap_or(LineCol { line: 0, col: 0 });
+                        Some((
+                            i,
+                            WorkspaceSymbol {
+                                name: item["name"].as_str()?.to_string(),
+                                container: item["containerName"]
+                                    .as_str()
+                                    .filter(|c| !c.is_empty())
+                                    .map(Into::into),
+                                kind: symbol_kind(item["kind"].as_u64()),
+                                location: Location {
+                                    path: path.clone(),
+                                    pos,
+                                },
+                            },
+                        ))
+                    })
+                    .collect()
+            });
+            out.extend(converted);
+        }
+        out.sort_by_key(|(i, _)| *i);
+        out.into_iter().map(|(_, s)| s).collect()
     }
 
     /// `DocumentSymbol[]` (a tree, flattened depth first) or the older flat
@@ -949,6 +1010,62 @@ mod tests {
         assert_eq!(ds[0].range.end, LineCol { line: 1, col: 16 });
         assert_eq!(ds[0].severity, Severity::Warning);
         assert_eq!(ds[0].source.as_deref(), Some("rustc"));
+    }
+
+    #[test]
+    fn workspace_symbols_keep_the_server_order() {
+        let (mut r, events, _) = reader();
+        r.shared
+            .pending
+            .lock()
+            .unwrap()
+            .insert(7, (Pending::WorkspaceSymbols, Value::Null, 1));
+        let mut texts = r.shared.texts.lock().unwrap();
+        texts.insert(
+            "/p/a.rs".into(),
+            "struct Foo;
+"
+            .into(),
+        );
+        texts.insert(
+            "/p/b.rs".into(),
+            "fn foo() {}
+"
+            .into(),
+        );
+        drop(texts);
+        let at = |line, character| json!({"start": {"line": line, "character": character}, "end": {"line": line, "character": character + 1}});
+        r.handle(json!({"jsonrpc": "2.0", "id": 7, "result": [
+            {"name": "foo", "kind": 12, "location": {"uri": "file:///p/b.rs", "range": at(0, 3)}},
+            {"name": "Foo", "kind": 23, "containerName": "a", "location": {"uri": "file:///p/a.rs", "range": at(0, 7)}},
+            // A WorkspaceSymbol without a range: the file's start.
+            {"name": "foo2", "kind": 12, "location": {"uri": "file:///p/b.rs"}},
+            {"name": "nowhere", "kind": 12, "location": {}},
+        ]}));
+        let LanguageEvent::WorkspaceSymbols(7, found) = events.recv().unwrap() else {
+            unreachable!()
+        };
+        let got: Vec<_> = found
+            .iter()
+            .map(|s| {
+                (
+                    s.name.as_str(),
+                    s.container.as_deref(),
+                    s.location.path.to_str().unwrap(),
+                    s.location.pos,
+                )
+            })
+            .collect();
+        let lc = |line, col| LineCol { line, col };
+        assert_eq!(
+            got,
+            [
+                ("foo", None, "/p/b.rs", lc(0, 3)),
+                ("Foo", Some("a"), "/p/a.rs", lc(0, 7)),
+                ("foo2", None, "/p/b.rs", lc(0, 0)),
+            ]
+        );
+        assert_eq!(found[1].kind, CompletionKind::Type);
     }
 
     #[test]

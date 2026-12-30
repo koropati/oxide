@@ -43,7 +43,8 @@ Brand assets and guidelines: [docs/brand](docs/brand/README.md).
   workspace Search and Replace, Markdown and image previews, an integrated terminal, Settings
   (Ctrl+,), window zoom (Ctrl+= / Ctrl+-, `window.zoomLevel`) and sessions restored per folder.
 - **Languages:** tree-sitter highlighting, and through language servers: diagnostics, completion,
-  hover, signature help, Go to Definition, references, symbols, rename and formatting.
+  hover, signature help, Go to Definition, references, symbols in the file (Ctrl+Shift+O) and the
+  workspace (Ctrl+T), rename and formatting.
 - **Git:** status in the Explorer, gutter markers, Source Control (stage, commit, discard), branches,
   pull/push/sync, side-by-side diffs, Timeline.
 - **VS Code themes and icon themes:** the built-in themes, `.vsix` files, and Open VSX.

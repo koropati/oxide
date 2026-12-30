@@ -100,6 +100,16 @@ pub struct DocumentSymbol {
     pub depth: usize,
 }
 
+/// A match of Go to Symbol in Workspace (Ctrl+T).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkspaceSymbol {
+    pub name: String,
+    /// The module, type or namespace it is declared in.
+    pub container: Option<String>,
+    pub kind: CompletionKind,
+    pub location: Location,
+}
+
 /// What a language server reports back.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LanguageEvent {
@@ -110,6 +120,8 @@ pub enum LanguageEvent {
     /// Answer to `references`, sorted by file and position.
     References(u64, Vec<Location>),
     Symbols(u64, Vec<DocumentSymbol>),
+    /// Answer to `workspace_symbols`, in the server's order (best first).
+    WorkspaceSymbols(u64, Vec<WorkspaceSymbol>),
     Completion(u64, Completions),
     /// Markdown (or plain text); `None` when there is nothing to show.
     Hover(u64, Option<String>),
@@ -135,6 +147,8 @@ pub trait LanguageClient {
     /// Every use of the symbol at `pos`, its declaration included.
     fn references(&mut self, path: &Path, pos: LineCol) -> u64;
     fn document_symbols(&mut self, path: &Path) -> u64;
+    /// Symbols across the project whose names match `query`.
+    fn workspace_symbols(&mut self, query: &str) -> u64;
     fn completion(&mut self, path: &Path, pos: LineCol) -> u64;
     fn hover(&mut self, path: &Path, pos: LineCol) -> u64;
     fn signature_help(&mut self, path: &Path, pos: LineCol) -> u64;

@@ -105,7 +105,8 @@ Legenda: ✅ selesai · ⏳ berikutnya · ☐ belum
 - ✅ Completion (saat mengetik, `.`/`::`, Ctrl+Space; filter fuzzy lokal; ikon dan warna simbol VS Code) dan hover (mouse diam 400 ms, signature + dokumentasi)
 - ✅ Format Document (Shift+Alt+F / Ctrl+Shift+I), Rename Symbol (F2, lintas file sebagai tab belum disimpan, satu langkah undo per file), signature help saat mengetik argumen
 - ✅ Go to Symbol in Editor (Ctrl+Shift+O, `@` di Quick Open, outline bertingkat) dan Go to References (Shift+F12, satu hasil langsung lompat, lebih dari satu sebagai quick pick berisi baris kodenya); clangd (C/C++) dan gopls (Go) terdaftar sebagai server
-- ☐ Sinkronisasi inkremental; peek view / panel References, Go to Symbol in Workspace (Ctrl+T), code action, inlay hint, snippet
+- ✅ Go to Symbol in Workspace (Ctrl+T, `#` di Quick Open) lewat `workspace/symbol`: server file aktif (atau server yang sedang jalan) ditanya ulang tiap ketikan, jawaban lama dibuang, hasil diberi skor fuzzy dan menampilkan container serta path file
+- ☐ Sinkronisasi inkremental; peek view / panel References, code action, inlay hint, snippet
 - ☐ `verdigris-dap`: launch/attach, breakpoint, step, stack/variables, debug console
 - ☐ Konfigurasi server dari `settings.json` / `launch.json` gaya VS Code
 
