@@ -70,6 +70,8 @@ Legenda: ✅ selesai · ⏳ berikutnya · ☐ belum
 - ✅ Cursor Undo (Ctrl+U, menu Selection, `cursorUndo`): kembali ke posisi kursor sebelumnya selama teks tidak berubah (50 langkah)
 - ✅ Seleksi kolom (Shift+Alt+drag) seperti VS Code: satu seleksi per baris pada kolom visual yang sama (tab 4 sel), baris yang lebih pendek mendapat kursor di ujungnya
 - ☐ Seleksi kolom dengan keyboard (Ctrl+Shift+Alt+panah), Cursor Redo, smart select dari tree-sitter/LSP
+- ✅ Enter dengan auto-indent seperti VS Code: baris baru mempertahankan indentasi, satu level lebih dalam setelah `{` `[` `(` atau `:` di akhir, dan di antara pasangan (`{|}`) penutup pindah ke barisnya sendiri dengan kursor di baris terindentasi di tengah; mengikuti `editor.tabSize`/`insertSpaces`, multi-cursor, satu langkah undo
+- ☐ Aturan indentasi/onEnter per bahasa (mis. lanjutan komentar `*`, outdent `else`/`}` saat diketik)
 - ☐ Bracket lanjutan: rescan inkremental dari baris yang diedit, indent guide aktif (blok kursor disorot), match di setiap kursor, abaikan bracket di string/komentar
 - ✅ Find dengan regex ([ADR-0014](adr/0014-regex-find.md)): toggle Use Regular Expression, Alt+C/Alt+W/Alt+R (juga saat mengetik di input find), Match Case dan Whole Word tetap berlaku, `^`/`$` per baris, Replace dan Replace All mengekspansi `$0`/`$1`/`${name}`, `\n`, `\t`; pola tidak valid = tidak ada hasil; waktu linear (crate `regex`)
 - ✅ Search workspace (Ctrl+Shift+F) dengan toggle Match Case, Match Whole Word, dan Use Regular Expression seperti VS Code; Replace All mengekspansi `$1` dalam mode regex (file terbuka di buffer, lainnya di disk). `Matcher` mengompilasi regex sekali untuk semua baris semua file

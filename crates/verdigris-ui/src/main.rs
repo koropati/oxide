@@ -3022,6 +3022,9 @@ impl App {
                     }
                     // Indentation from the settings (editor.tabSize, insertSpaces).
                     Some(Command::Tab(_)) => self.run(Command::Tab(self.prefs.indent_unit())),
+                    Some(Command::InsertNewline) => {
+                        self.run(Command::Enter(self.prefs.indent_unit()))
+                    }
                     Some(Command::Outdent(_)) => self.run(Command::Outdent(self.prefs.tab_size)),
                     Some(cmd) => self.run(cmd),
                     None => Task::none(),
@@ -10979,6 +10982,26 @@ mod tests {
         LocalFs.write_atomic(&path, b"saved").unwrap();
         let batch = rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
         assert!(batch.contains(&path), "{batch:?}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn enter_indents_like_vs_code() {
+        let (dir, mut app, _) = split_app("enter", &[("a.rs", "fn a() {}\n")]);
+        let _ = app.run(Command::SetCursor(8)); // between { and }
+        press(&mut app, Key::Named(Named::Enter), Modifiers::empty(), None);
+        assert_eq!(text_of(&app), "fn a() {\n    \n}\n");
+        assert_eq!(selection_of(&app), 13..13);
+        // editor.tabSize applies.
+        app.write_settings(&[("editor.tabSize", Some(Value::from(2)))]);
+        press(
+            &mut app,
+            Key::Character("(".into()),
+            Modifiers::empty(),
+            Some("("),
+        );
+        press(&mut app, Key::Named(Named::Enter), Modifiers::empty(), None);
+        assert_eq!(text_of(&app), "fn a() {\n    (\n      \n    )\n}\n");
         let _ = std::fs::remove_dir_all(dir);
     }
 

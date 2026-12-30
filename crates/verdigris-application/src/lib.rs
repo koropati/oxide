@@ -69,8 +69,11 @@ pub enum Command {
     Type(String),
     /// Paste or programmatic insert at every cursor; always its own undo step.
     InsertText(String),
-    /// Enter: inserts the document's line ending.
+    /// A line break in the document's line ending, nothing more (the CLI's `newline`).
     InsertNewline,
+    /// Enter in the editor: a line break indented as VS Code does (see
+    /// `editing::enter`), with this indentation unit.
+    Enter(String),
     /// Backspace.
     DeleteBackward,
     /// Delete key.
@@ -258,6 +261,7 @@ fn run_command(doc: &mut Document, cmd: Command) -> Result<()> {
         Command::InsertLine { below } => editing::insert_line(doc, below),
         Command::CursorsAtLineEnds => editing::cursors_at_line_ends(doc),
         Command::IndentLines(unit) => editing::indent_lines(doc, &unit),
+        Command::Enter(unit) => editing::enter(doc, &unit),
         Command::ExpandSelection => editing::expand_selection(doc),
         Command::Select(ranges) => {
             let sels = ranges

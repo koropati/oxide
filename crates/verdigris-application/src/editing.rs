@@ -228,6 +228,60 @@ pub(crate) fn tab(doc: &mut Document, unit: &str) -> Result<()> {
     doc.apply_grouped(Transaction::new(edits)?, UndoGroup::Typing)
 }
 
+/// Enter in the editor, as VS Code's indentation rules: the new line keeps
+/// the current one's indentation, one `unit` deeper after an opening bracket
+/// or a trailing `:`; between a bracket pair (`{|}`) the closer moves to its
+/// own line and the cursor sits on an indented line between them.
+// LIMIT: bracket and colon rules for every language; VS Code reads each
+// language's own indentation and onEnter rules.
+pub(crate) fn enter(doc: &mut Document, unit: &str) -> Result<()> {
+    let b = doc.buffer();
+    let eol = doc.line_ending().as_str();
+    let mut edits = Vec::new();
+    let mut cursors = Vec::new();
+    let mut shift: isize = 0;
+    for s in doc.selections().iter() {
+        let (start, end) = (s.start(), s.end());
+        let line = b.line_col(start).line;
+        let line_start = line_start(b, line);
+        let text = b.line_text(line);
+        let before: String = text.chars().take(start - line_start).collect();
+        let indent: String = before
+            .chars()
+            .take_while(|c| *c == ' ' || *c == '\t')
+            .collect();
+        let after_line = b.line_col(end).line;
+        let after: String = b
+            .line_text(after_line)
+            .chars()
+            .skip(end - self::line_start(b, after_line))
+            .collect();
+        let last = before.trim_end().chars().last();
+        let next = after.trim_start().chars().next();
+        let opens = matches!(last, Some('{' | '[' | '(' | ':'));
+        let pair = matches!(
+            (last, next),
+            (Some('{'), Some('}')) | (Some('['), Some(']')) | (Some('('), Some(')'))
+        );
+        let inner = if opens {
+            format!("{indent}{unit}")
+        } else {
+            indent.clone()
+        };
+        let insert = if pair {
+            format!("{eol}{inner}{eol}{indent}")
+        } else {
+            format!("{eol}{inner}")
+        };
+        let cursor =
+            start as isize + shift + (eol.chars().count() + inner.chars().count()) as isize;
+        cursors.push(Selection::cursor(cursor.max(0) as usize));
+        shift += insert.chars().count() as isize - (end - start) as isize;
+        edits.push(Edit::replace(start..end, insert));
+    }
+    doc.apply_selecting(Transaction::new(edits)?, None, Selections::new(cursors)?)
+}
+
 /// Indent Line (Ctrl+]): `unit` at the start of every selected line, with or
 /// without a selection (Tab with an empty selection inserts spaces instead).
 pub(crate) fn indent_lines(doc: &mut Document, unit: &str) -> Result<()> {
@@ -826,6 +880,47 @@ mod tests {
 
     fn heads(d: &Document) -> Vec<usize> {
         d.selections().iter().map(|s| s.head).collect()
+    }
+
+    #[test]
+    fn enter_keeps_and_adds_indentation() {
+        let enter = |text: &str, at: usize| {
+            let mut d = doc(text, &[(at, at)]);
+            execute(&mut d, Command::Enter("    ".into())).unwrap();
+            (super::tests::text(&d), heads(&d)[0])
+        };
+        assert_eq!(
+            enter("    x", 5),
+            ("    x\n    ".into(), 10),
+            "keeps the indentation"
+        );
+        assert_eq!(
+            enter("fn a() {", 8),
+            ("fn a() {\n    ".into(), 13),
+            "deeper after an opening brace"
+        );
+        assert_eq!(
+            enter("if x:", 5),
+            ("if x:\n    ".into(), 10),
+            "deeper after :"
+        );
+        assert_eq!(
+            enter("  f({})", 5),
+            ("  f({\n      \n  })".into(), 12),
+            "between a pair: the closer on its own line"
+        );
+        assert_eq!(
+            enter("ab", 1),
+            ("a\nb".into(), 2),
+            "in the middle of a word"
+        );
+        // A selection is replaced; several cursors each get their own line.
+        let mut d = doc("  a\n  b", &[(2, 3), (7, 7)]);
+        execute(&mut d, Command::Enter("  ".into())).unwrap();
+        assert_eq!(text(&d), "  \n  \n  b\n  ");
+        assert_eq!(heads(&d), [5, 12]);
+        d.undo().unwrap();
+        assert_eq!(text(&d), "  a\n  b", "one undo step");
     }
 
     #[test]
