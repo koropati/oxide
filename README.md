@@ -58,7 +58,7 @@ Brand assets and guidelines: [docs/brand](docs/brand/README.md).
   workspace (Ctrl+T), Quick Fix and refactorings (Ctrl+.), rename and formatting (also on save with
   `editor.formatOnSave`).
 - **Git:** status in the Explorer, gutter markers, Source Control (stage, commit, discard), branches,
-  pull/push/sync, side-by-side diffs, Timeline.
+  pull/push/sync, stash (stash, pop, apply, drop), side-by-side diffs, Timeline.
 - **VS Code themes and icon themes:** the built-in themes, `.vsix` files, and Open VSX.
 - **AI:** a chat side bar (Anthropic or any OpenAI-compatible server) and a Claude Code panel.
 

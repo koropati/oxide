@@ -6,7 +6,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use verdigris_application::{
-    Branch, ChangeKind, Commit, FileChange, RepoStatus, Revision, SyncOp, VersionControl,
+    Branch, ChangeKind, Commit, FileChange, RepoStatus, Revision, Stash, StashOp, SyncOp,
+    VersionControl,
 };
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -338,6 +339,30 @@ impl VersionControl for GitCli {
         run(cmd).map(drop)
     }
 
+    fn stashes(&self, dir: &Path) -> io::Result<Vec<Stash>> {
+        let mut cmd = git(dir);
+        cmd.args(["stash", "list", "-z", "--format=%gd%x1f%gs"]);
+        Ok(parse_stashes(&run(cmd)?))
+    }
+
+    fn stash(&self, dir: &Path, op: StashOp) -> io::Result<String> {
+        let mut cmd = git(dir);
+        match op {
+            StashOp::Push { untracked: false } => cmd.args(["stash", "push"]),
+            StashOp::Push { untracked: true } => cmd.args(["stash", "push", "--include-untracked"]),
+            StashOp::Pop(i) => cmd.args(["stash", "pop", &format!("stash@{{{i}}}")]),
+            StashOp::Apply(i) => cmd.args(["stash", "apply", &format!("stash@{{{i}}}")]),
+            StashOp::Drop(i) => cmd.args(["stash", "drop", &format!("stash@{{{i}}}")]),
+        };
+        let out = run(cmd)?;
+        Ok(String::from_utf8_lossy(&out)
+            .lines()
+            .rfind(|l| !l.trim().is_empty())
+            .unwrap_or_default()
+            .trim()
+            .to_string())
+    }
+
     fn history(&self, dir: &Path, file: &Path, limit: usize) -> io::Result<Vec<Commit>> {
         let mut cmd = git(dir);
         cmd.args([
@@ -350,6 +375,25 @@ impl VersionControl for GitCli {
         .arg(file);
         Ok(parse_log(&run(cmd)?))
     }
+}
+
+/// `git stash list -z --format=%gd%x1f%gs`: `stash@{N}` and the subject per entry.
+pub fn parse_stashes(out: &[u8]) -> Vec<Stash> {
+    String::from_utf8_lossy(out)
+        .split('\0')
+        .filter_map(|entry| {
+            let (name, message) = entry.split_once('\x1f')?;
+            let index = name
+                .strip_prefix("stash@{")?
+                .strip_suffix('}')?
+                .parse()
+                .ok()?;
+            Some(Stash {
+                index,
+                message: message.trim().to_string(),
+            })
+        })
+        .collect()
 }
 
 /// The name and email git commits as (`user.name`, `user.email`), if set.
@@ -586,6 +630,60 @@ u UU N... 100644 100644 100644 100644 a b c both.txt\0\
         assert!(!a.join("new.txt").exists());
         assert!(vcs.status(&a).unwrap().unwrap().changes.is_empty());
         let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn stashes_parse_and_round_trip_in_a_real_repository() {
+        assert_eq!(
+            parse_stashes(b"stash@{0}\x1fOn main: two\0stash@{1}\x1fWIP on main: 1a2b one\0junk\0"),
+            [
+                Stash {
+                    index: 0,
+                    message: "On main: two".into()
+                },
+                Stash {
+                    index: 1,
+                    message: "WIP on main: 1a2b one".into()
+                },
+            ]
+        );
+        if Command::new("git").arg("--version").output().is_err() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("verdigris-git-stash-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sh = |args: &[&str]| assert!(git(&dir).args(args).output().unwrap().status.success());
+        sh(&["init", "-q", "-b", "main"]);
+        sh(&["config", "user.name", "Test"]);
+        sh(&["config", "user.email", "test@example.com"]);
+        sh(&["config", "commit.gpgsign", "false"]);
+        let file = dir.join("a.txt");
+        std::fs::write(&file, "one\n").unwrap();
+        sh(&["add", "."]);
+        sh(&["commit", "-q", "-m", "init"]);
+        let vcs = GitCli;
+        assert!(vcs.stashes(&dir).unwrap().is_empty());
+        std::fs::write(&file, "two\n").unwrap();
+        std::fs::write(dir.join("new.txt"), "n").unwrap();
+        vcs.stash(&dir, StashOp::Push { untracked: false }).unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "one\n");
+        assert!(dir.join("new.txt").exists(), "untracked stays");
+        vcs.stash(&dir, StashOp::Push { untracked: true }).unwrap();
+        assert!(!dir.join("new.txt").exists());
+        let list = vcs.stashes(&dir).unwrap();
+        assert_eq!(list.iter().map(|s| s.index).collect::<Vec<_>>(), [0, 1]);
+        assert!(list[1].message.contains("init"), "{list:?}");
+        vcs.stash(&dir, StashOp::Apply(1)).unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "two\n");
+        assert_eq!(vcs.stashes(&dir).unwrap().len(), 2, "apply keeps it");
+        vcs.stash(&dir, StashOp::Drop(1)).unwrap();
+        sh(&["checkout", "--", "a.txt"]);
+        vcs.stash(&dir, StashOp::Pop(0)).unwrap();
+        assert!(dir.join("new.txt").exists());
+        assert!(vcs.stashes(&dir).unwrap().is_empty());
+        assert!(vcs.stash(&dir, StashOp::Pop(0)).is_err(), "nothing to pop");
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
