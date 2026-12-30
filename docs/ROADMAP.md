@@ -93,6 +93,8 @@ Legenda: ✅ selesai · ⏳ berikutnya · ☐ belum
 - ✅ Konflik saat save: file yang berubah di disk sejak dibuka atau disimpan tidak ditimpa diam-diam; bar di atas editor menawarkan Compare (disk ↔ perubahan Anda), Overwrite, dan Revert; File: Revert File
 - ✅ Penanda tab "(deleted)" seperti VS Code: file yang dihapus di disk tetap terbuka dengan nama dicoret, tanpa jadi "belum disimpan"; hilang saat file kembali (mis. git checkout) atau disimpan ulang
 - ✅ File: New Window (Ctrl+Shift+N, proses baru), Open File... (Ctrl+O) dan Open Folder... lewat prompt path di aplikasi (`~` dan path relatif folder), Open Recent... (Ctrl+R, folder dari `sessions.json`, terbaru dulu); membuka folder mengganti jendela ini seperti VS Code (sesi dan hot exit disimpan dulu)
+- ✅ Kelola tab seperti VS Code: Close All Editors, Close Other Editors, Close Editors to the Right, Close Saved Editors (Command Palette; tab dengan perubahan belum disimpan tetap terbuka), Reopen Closed Editor (Ctrl+Shift+T, 20 terakhir, kembali ke posisi kursor), klik tengah menutup tab
+- ☐ Menu konteks tab (klik kanan), pin tab, preview tab (italic)
 - ☐ Dialog file native
 - ✅ Syntax highlighting tree-sitter (Rust, TOML, JSON, Python, JS/JSX, TS/TSX, Bash) dengan warna token VS Code, per jendela layar ([ADR-0004](adr/0004-syntax-highlighting.md)); ketik 6,4 ms/frame
 - ✅ Regresi scroll diperbaiki: 89,5 → 20,8 ms/frame di 1080p (editor lama 18,3 ms). Penyebab: dua lapisan latar penuh di bawah teks yang di-scroll; renderer CPU mengisinya ulang tiap frame. Latar editor kini jadi warna dasar jendela (tema)
