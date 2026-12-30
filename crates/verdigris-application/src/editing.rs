@@ -241,6 +241,89 @@ pub(crate) fn indent_lines(doc: &mut Document, unit: &str) -> Result<()> {
     doc.apply(Transaction::new(edits)?)
 }
 
+/// Expand Selection (Shift+Alt+Right): each selection grows to the smallest
+/// enclosing unit: the word, a string's contents then the string, a bracket
+/// pair's contents then the pair, the line's text then the line, the document.
+// LIMIT: by text, as VS Code's word-based fallback; syntax trees (tree-sitter,
+// LSP selectionRange) would add statements and blocks.
+pub(crate) fn expand_selection(doc: &mut Document) -> Result<()> {
+    let b = doc.buffer();
+    let sels: Vec<Selection> = doc
+        .selections()
+        .iter()
+        .map(|s| {
+            let r = grow(b, s.range());
+            Selection::new(r.start, r.end)
+        })
+        .collect();
+    doc.set_selections(Selections::new(sels)?)
+}
+
+/// The smallest unit strictly around `r` (see `expand_selection`).
+fn grow(b: &Buffer, r: Range<usize>) -> Range<usize> {
+    let mut found: Vec<Range<usize>> = Vec::new();
+    let word = b
+        .word_at(r.start)
+        .or_else(|| r.start.checked_sub(1).and_then(|p| b.word_at(p)));
+    found.extend(word);
+    found.extend(quoted(b, &r));
+    let mut probe = r.clone();
+    for _ in 0..64 {
+        let Some((o, c)) = b.enclosing_pair(probe.clone()) else {
+            break;
+        };
+        found.push(o + 1..c);
+        found.push(o..c + 1);
+        if o < r.start || c + 1 > r.end {
+            break;
+        }
+        probe = o..c + 1;
+    }
+    let (first, last) = (b.line_col(r.start).line, b.line_col(r.end).line);
+    let text_start = line_start(b, first) + indent_of(&b.line_text(first));
+    found.push(text_start..content_end(b, last));
+    found.push(line_start(b, first)..b.next_line_start(content_end(b, last)));
+    found.push(0..b.len_chars());
+    found
+        .into_iter()
+        .filter(|c| c.start <= r.start && r.end <= c.end && *c != r)
+        .min_by_key(|c| c.len())
+        .unwrap_or(r)
+}
+
+/// The strings on `r`'s line around it: (contents, with quotes) per pair of
+/// the same quote char, a backslash escaping the next char.
+fn quoted(b: &Buffer, r: &Range<usize>) -> Vec<Range<usize>> {
+    let line = b.line_col(r.start).line;
+    if b.line_col(r.end).line != line {
+        return Vec::new();
+    }
+    let start = line_start(b, line);
+    let mut out = Vec::new();
+    let mut open: Option<(char, usize)> = None;
+    let mut escaped = false;
+    for (i, c) in b.line_text(line).chars().enumerate() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match (c, open) {
+            ('\\', _) => escaped = true,
+            ('"' | '\'' | '`', None) => open = Some((c, start + i)),
+            (c, Some((q, at))) if c == q => {
+                let end = start + i;
+                if at < r.start + 1 && r.end <= end {
+                    out.push(at + 1..end);
+                    out.push(at..end + 1);
+                }
+                open = None;
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
 /// Shift+Tab: remove one level of indentation (a tab, or spaces back to the
 /// previous multiple of `width`) from every selected line.
 pub(crate) fn outdent(doc: &mut Document, width: usize) -> Result<()> {
@@ -754,6 +837,35 @@ mod tests {
         let mut d = doc("a\n\nb", &[(0, 4)]);
         execute(&mut d, Command::IndentLines("\t".into())).unwrap();
         assert_eq!(text(&d), "\ta\n\n\tb", "empty lines stay empty");
+    }
+
+    #[test]
+    fn expand_selection_grows_by_units() {
+        let text = "    let s = f(\"hello world\", [a, b]);\nnext";
+        let mut d = doc(text, &[(22, 22)]); // in "world"
+        let mut steps = Vec::new();
+        for _ in 0..8 {
+            execute(&mut d, Command::ExpandSelection).unwrap();
+            let r = d.selections().as_slice()[0].range();
+            steps.push(d.buffer().slice(r).unwrap());
+        }
+        assert_eq!(
+            steps,
+            [
+                "world",
+                "hello world",
+                "\"hello world\"",
+                "\"hello world\", [a, b]",
+                "(\"hello world\", [a, b])",
+                "let s = f(\"hello world\", [a, b]);",
+                "    let s = f(\"hello world\", [a, b]);\n",
+                text,
+            ]
+        );
+        // From inside brackets with no word at the cursor.
+        let mut d = doc("[ a ]", &[(1, 1)]);
+        execute(&mut d, Command::ExpandSelection).unwrap();
+        assert_eq!(d.selections().as_slice()[0].range(), 1..4);
     }
 
     #[test]

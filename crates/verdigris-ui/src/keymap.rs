@@ -294,6 +294,8 @@ const COMMANDS: &[(&str, Action)] = &[
     ),
     ("editor.action.joinLines", Action::JoinLines),
     ("editor.action.indentLines", Action::IndentLines),
+    ("editor.action.smartSelect.expand", Action::ExpandSelection),
+    ("editor.action.smartSelect.shrink", Action::ShrinkSelection),
     ("editor.action.outdentLines", Action::OutdentLines),
     (
         "editor.action.triggerParameterHints",

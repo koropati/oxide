@@ -336,6 +336,25 @@ impl Buffer {
         out
     }
 
+    /// The innermost bracket pair around `range` (any of `()[]{}`), as its
+    /// opening and closing offsets: `range` lies within `open + 1..close`.
+    pub fn enclosing_pair(&self, range: Range<usize>) -> Option<(usize, usize)> {
+        BRACKETS
+            .iter()
+            .filter_map(|&(open, close)| {
+                let mut from = range.start;
+                loop {
+                    let o = self.scan_open(from, open, close)?;
+                    let c = self.scan_close(o + 1, open, close)?;
+                    if c >= range.end {
+                        return Some((o, c));
+                    }
+                    from = o; // that pair ends inside the range: look further out
+                }
+            })
+            .max_by_key(|&(o, _)| o)
+    }
+
     /// The unmatched `close` at or after `from`.
     fn scan_close(&self, from: usize, open: char, close: char) -> Option<usize> {
         if from > self.len_chars() {
@@ -680,6 +699,20 @@ mod tests {
         let depths = b.line_bracket_depths(0, 0, 5001);
         assert_eq!(depths.len(), 5001);
         assert!(depths.iter().enumerate().all(|(i, &d)| d as usize == i));
+    }
+
+    #[test]
+    fn enclosing_pairs_innermost_first() {
+        let b = Buffer::from_text("f(a, [b + c], {d})");
+        assert_eq!(b.enclosing_pair(7..8), Some((5, 11)), "[b + c]");
+        assert_eq!(b.enclosing_pair(6..11), Some((5, 11)), "its whole content");
+        assert_eq!(
+            b.enclosing_pair(5..12),
+            Some((1, 17)),
+            "the pair itself: the (...) around"
+        );
+        assert_eq!(b.enclosing_pair(3..15), Some((1, 17)), "across pairs");
+        assert_eq!(b.enclosing_pair(0..1), None);
     }
 
     #[test]
