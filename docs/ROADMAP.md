@@ -65,7 +65,8 @@ Legenda: ✅ selesai · ⏳ berikutnya · ☐ belum
 - ☐ Folding lanjutan: folding range dari LSP, chevron saat hover, lompat melewati lipatan dengan panah, lipatan disimpan di sesi
 - ☐ Sticky scroll lanjutan: warna sintaks di baris yang dipin, folding range dari language server
 - ✅ Indent Line / Outdent Line (Ctrl+] / Ctrl+[, menu Edit) untuk baris terpilih dengan atau tanpa seleksi; Trigger Parameter Hints (Ctrl+Shift+Space) meminta signature help; Ctrl+Space hanya tanpa Shift
-- ☐ Cursor Undo (Ctrl+U), Expand/Shrink Selection (Shift+Alt+→/←), seleksi kolom (Shift+Alt+drag)
+- ✅ Expand/Shrink Selection (Shift+Alt+→/←, Ctrl+Shift+Cmd di macOS, menu Selection): kata → isi string → string → isi bracket → bracket → teks baris → baris → dokumen; Shrink kembali lewat riwayat selama seleksi tidak berubah
+- ☐ Cursor Undo (Ctrl+U), seleksi kolom (Shift+Alt+drag), smart select dari tree-sitter/LSP
 - ☐ Bracket lanjutan: rescan inkremental dari baris yang diedit, indent guide aktif (blok kursor disorot), match di setiap kursor, abaikan bracket di string/komentar
 - ✅ Find dengan regex ([ADR-0014](adr/0014-regex-find.md)): toggle Use Regular Expression, Alt+C/Alt+W/Alt+R (juga saat mengetik di input find), Match Case dan Whole Word tetap berlaku, `^`/`$` per baris, Replace dan Replace All mengekspansi `$0`/`$1`/`${name}`, `\n`, `\t`; pola tidak valid = tidak ada hasil; waktu linear (crate `regex`)
 - ✅ Search workspace (Ctrl+Shift+F) dengan toggle Match Case, Match Whole Word, dan Use Regular Expression seperti VS Code; Replace All mengekspansi `$1` dalam mode regex (file terbuka di buffer, lainnya di disk). `Matcher` mengompilasi regex sekali untuk semua baris semua file

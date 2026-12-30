@@ -417,6 +417,8 @@ enum Action {
     CursorsAtLineEnds,
     IndentLines,
     OutdentLines,
+    ExpandSelection,
+    ShrinkSelection,
     TriggerParameterHints,
     InsertLineBelow,
     InsertLineAbove,
@@ -490,6 +492,17 @@ const CURSOR_BELOW: &str = if cfg!(target_os = "windows") {
     "Cmd+Alt+Down"
 } else {
     "Shift+Alt+Down"
+};
+
+const EXPAND_KEYS: &str = if cfg!(target_os = "macos") {
+    "Ctrl+Shift+Cmd+Right"
+} else {
+    "Shift+Alt+Right"
+};
+const SHRINK_KEYS: &str = if cfg!(target_os = "macos") {
+    "Ctrl+Shift+Cmd+Left"
+} else {
+    "Shift+Alt+Left"
 };
 
 /// The modifiers (besides Alt) of Add Cursor Above/Below on this platform.
@@ -632,6 +645,8 @@ fn menu_items(menu: Menu) -> &'static [(&'static str, &'static str, Action)] {
         Menu::Selection => &[
             ("Select All", "A", Action::SelectAll),
             ("Select Line", "L", Action::SelectLine),
+            ("Expand Selection", EXPAND_KEYS, Action::ExpandSelection),
+            ("Shrink Selection", SHRINK_KEYS, Action::ShrinkSelection),
             ("Copy Line Up", COPY_LINE_UP, Action::CopyLineUp),
             ("Copy Line Down", COPY_LINE_DOWN, Action::CopyLineDown),
             ("Move Line Up", "Alt+Up", Action::MoveLineUp),
@@ -822,6 +837,21 @@ fn shortcut_action(key: &Key, m: Modifiers) -> Option<Action> {
             Some(Action::GoToLine)
         }
         Key::Named(Named::F2) => Some(Action::RenameSymbol),
+        // Expand/Shrink Selection: Shift+Alt+Right/Left, Ctrl+Shift+Cmd on macOS
+        // (where Shift+Option+arrows select words).
+        Key::Named(arrow @ (Named::ArrowLeft | Named::ArrowRight))
+            if if cfg!(target_os = "macos") {
+                m.control() && m.shift() && m.logo()
+            } else {
+                m.alt() && m.shift() && !m.control()
+            } =>
+        {
+            Some(if *arrow == Named::ArrowRight {
+                Action::ExpandSelection
+            } else {
+                Action::ShrinkSelection
+            })
+        }
         Key::Named(Named::Enter) if m.command() && !m.alt() => Some(if m.shift() {
             Action::InsertLineAbove
         } else {
@@ -1105,6 +1135,10 @@ struct App {
     keymap: keymap::Keymap,
     /// The first key of a chord, waiting for the second.
     chord: Option<keymap::Stroke>,
+    /// Expand Selection's earlier selections (oldest first), and what the last
+    /// expand or shrink selected: Shrink goes back while that is still selected.
+    expand_history: Vec<Vec<(usize, usize)>>,
+    expanded: Option<Vec<(usize, usize)>>,
     /// The folder's `.vscode/settings.json`, over the user's; `None` for a single file.
     workspace_settings: Option<UserSettings>,
     prefs: prefs::Prefs,
@@ -1467,6 +1501,8 @@ impl App {
             user_settings: UserSettings::load(Path::new("")),
             keymap: keymap::Keymap::default(),
             chord: None,
+            expand_history: Vec::new(),
+            expanded: None,
             workspace_settings: None,
             prefs: prefs::Prefs::default(),
             settings_ui: None,
@@ -3486,6 +3522,27 @@ impl App {
             Action::AddCursorBelow => self.select(Command::AddCursorVertical { down: true }),
             Action::CursorsAtLineEnds => self.select(Command::CursorsAtLineEnds),
             Action::IndentLines => self.run(Command::IndentLines(self.prefs.indent_unit())),
+            Action::ExpandSelection => {
+                let now = self.selection_ranges();
+                if self.expanded.as_ref() != Some(&now) {
+                    self.expand_history.clear();
+                }
+                self.expand_history.push(now);
+                let task = self.select(Command::ExpandSelection);
+                self.expanded = Some(self.selection_ranges());
+                task
+            }
+            Action::ShrinkSelection => {
+                if self.expanded.as_ref() != Some(&self.selection_ranges()) {
+                    self.expand_history.clear();
+                    return Task::none();
+                }
+                let Some(before) = self.expand_history.pop() else {
+                    return Task::none();
+                };
+                self.expanded = Some(before.clone());
+                self.select(Command::Select(before))
+            }
             Action::OutdentLines => self.run(Command::Outdent(self.prefs.tab_size)),
             Action::TriggerParameterHints => {
                 self.signature_wanted = true;
@@ -6274,6 +6331,17 @@ impl App {
 
     fn line_height(&self) -> f32 {
         self.editor_options().line_height
+    }
+
+    /// The active tab's selections as (anchor, head) pairs.
+    fn selection_ranges(&self) -> Vec<(usize, usize)> {
+        self.workspace.active().map_or_else(Vec::new, |t| {
+            t.doc()
+                .selections()
+                .iter()
+                .map(|s| (s.anchor, s.head))
+                .collect()
+        })
     }
 
     /// keybindings.json (again): what can't be read goes to the Output log.
@@ -10826,6 +10894,33 @@ mod tests {
         LocalFs.write_atomic(&path, b"saved").unwrap();
         let batch = rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
         assert!(batch.contains(&path), "{batch:?}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn expand_and_shrink_selection() {
+        let (dir, mut app, _) = split_app("smart", &[("a.rs", "f(ab, c)\n")]);
+        let mods = if cfg!(target_os = "macos") {
+            Modifiers::CTRL | Modifiers::SHIFT | Modifiers::LOGO
+        } else {
+            Modifiers::SHIFT | Modifiers::ALT
+        };
+        let right = Key::Named(Named::ArrowRight);
+        let left = Key::Named(Named::ArrowLeft);
+        let _ = app.run(Command::SetCursor(3)); // in "ab"
+        press(&mut app, right.clone(), mods, None);
+        assert_eq!(selection_of(&app), 2..4, "ab");
+        press(&mut app, right.clone(), mods, None);
+        assert_eq!(selection_of(&app), 2..7, "the parentheses' contents");
+        press(&mut app, left.clone(), mods, None);
+        assert_eq!(selection_of(&app), 2..4, "back to ab");
+        press(&mut app, left.clone(), mods, None);
+        assert_eq!(selection_of(&app), 3..3, "back to the cursor");
+        // Moving the cursor forgets the history: Shrink does nothing then.
+        press(&mut app, right.clone(), mods, None);
+        let _ = app.run(Command::SetCursor(0));
+        press(&mut app, left, mods, None);
+        assert_eq!(selection_of(&app), 0..0);
         let _ = std::fs::remove_dir_all(dir);
     }
 
