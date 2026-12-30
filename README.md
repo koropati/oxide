@@ -44,7 +44,8 @@ Brand assets and guidelines: [docs/brand](docs/brand/README.md).
   - highlighted occurrences of the word or selection under the cursor;
   - Find/Replace with regular expressions (Alt+C / Alt+W / Alt+R, `$1` in replacements), Go to
     Line, grouped undo;
-  - code folding (Ctrl+Shift+[ / ], gutter clicks, Fold All), sticky scroll, indent guides, `editor.cursorStyle`, `editor.fontSize`, `editor.lineNumbers` (on, off,
+  - code folding (Ctrl+Shift+[ / ], gutter clicks, Fold All; remembered per folder), sticky scroll,
+    indent guides, `editor.cursorStyle`, `editor.fontSize`, `editor.lineNumbers` (on, off,
     relative, interval) and `editor.renderWhitespace`.
 - **Workbench:** New Window (Ctrl+Shift+N), Open File (Ctrl+O), Open Folder, Open Recent (Ctrl+R),
   Explorer (New File, New Folder, Rename, Delete to the trash or permanently, Collapse, Copy Path), tabs that follow their files on disk (reloaded when changed, marked

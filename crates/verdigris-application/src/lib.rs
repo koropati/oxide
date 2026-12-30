@@ -363,6 +363,36 @@ fn commit(doc: &mut Document, tx: Transaction, group: Option<UndoGroup>) -> Resu
     }
 }
 
+/// Up/Down landed at `pos`: if a fold hides it, go on past the fold (above:
+/// to its first line; below: to the line after it), at the goal column, as
+/// VS Code's cursor jumps over folded code.
+fn past_folds(doc: &Document, mut pos: usize, goal: usize, down: bool) -> usize {
+    let b = doc.buffer();
+    for _ in 0..doc.folds().len() {
+        let hiding = doc.folds().iter().filter(|f| f.start < pos && pos <= f.end);
+        let fold = if down {
+            hiding.max_by_key(|f| f.end)
+        } else {
+            hiding.min_by_key(|f| f.start)
+        };
+        let Some(fold) = fold else {
+            break;
+        };
+        pos = if down {
+            b.vertical(fold.end, goal, true)
+        } else {
+            b.char_at(LineCol {
+                line: b.line_col(fold.start).line,
+                col: goal,
+            })
+        };
+        if down && pos == b.len_chars() && pos <= fold.end {
+            return fold.start; // nothing below the fold: stay on its first line
+        }
+    }
+    pos
+}
+
 fn move_cursors(doc: &mut Document, motion: Motion, extend: bool) -> Result<()> {
     let b = doc.buffer();
     let moved = doc.selections().iter().map(|s| {
@@ -376,8 +406,14 @@ fn move_cursors(doc: &mut Document, motion: Motion, extend: bool) -> Result<()> 
         let (head, goal) = match motion {
             Motion::Left => (b.prev_boundary(s.head), None),
             Motion::Right => (b.next_boundary(s.head), None),
-            Motion::Up => (b.vertical(s.head, goal(), false), Some(goal())),
-            Motion::Down => (b.vertical(s.head, goal(), true), Some(goal())),
+            Motion::Up => (
+                past_folds(doc, b.vertical(s.head, goal(), false), goal(), false),
+                Some(goal()),
+            ),
+            Motion::Down => (
+                past_folds(doc, b.vertical(s.head, goal(), true), goal(), true),
+                Some(goal()),
+            ),
             Motion::WordLeft => (b.prev_word_start(s.head), None),
             Motion::WordRight => (b.next_word_end(s.head), None),
             Motion::LineStart => (b.smart_home(s.head), None),

@@ -184,6 +184,34 @@ mod tests {
     const CODE: &str = "fn a() {\n    if x {\n        y;\n\n    }\n    z;\n}\n\nfn b() {}\n";
 
     #[test]
+    fn up_and_down_jump_over_folds() {
+        let mut d = Document::new(CODE);
+        let line = |d: &Document| d.buffer().line_col(d.selections().as_slice()[0].head).line;
+        execute(&mut d, Command::ToggleFold(1)).unwrap(); // hides line 2
+        let at = d.buffer().char_at(LineCol { line: 1, col: 4 });
+        execute(&mut d, Command::SetCursor(at)).unwrap();
+        let down = || Command::Move {
+            motion: crate::Motion::Down,
+            extend: false,
+        };
+        let up = || Command::Move {
+            motion: crate::Motion::Up,
+            extend: false,
+        };
+        execute(&mut d, down()).unwrap();
+        assert_eq!(line(&d), 3, "over the folded line");
+        assert_eq!(d.folds().len(), 1, "the fold stays closed");
+        execute(&mut d, up()).unwrap();
+        assert_eq!(line(&d), 1, "back onto the fold's first line");
+        // A fold at the end of the text: Down stays on its first line.
+        let mut d = Document::new("a\n  b\n  c");
+        execute(&mut d, Command::FoldAll).unwrap();
+        execute(&mut d, Command::SetCursor(0)).unwrap();
+        execute(&mut d, down()).unwrap();
+        assert_eq!((line(&d), d.folds().len()), (0, 1));
+    }
+
+    #[test]
     fn regions_by_indentation() {
         let b = Buffer::from_text(CODE);
         assert_eq!(regions(&b), [(0, 5), (1, 2)]);
