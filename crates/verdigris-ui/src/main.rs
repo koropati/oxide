@@ -366,6 +366,8 @@ enum Action {
     ZoomReset,
     GoToSymbol,
     GoToWorkspaceSymbol,
+    /// Ctrl+.: the server's fixes and refactorings at the cursor.
+    QuickFix,
     FindReferences,
     NewTerminal,
     KillTerminal,
@@ -382,7 +384,8 @@ enum Action {
 }
 
 /// Commands only in the palette, as VS Code's Git ones are.
-const PALETTE_ONLY: [(&str, Action); 9] = [
+const PALETTE_ONLY: [(&str, Action); 10] = [
+    ("Quick Fix...", Action::QuickFix),
     ("Preferences: Open Settings (UI)", Action::OpenSettings),
     (
         "Preferences: Open Settings (JSON)",
@@ -621,6 +624,7 @@ fn shortcut_action(key: &Key, m: Modifiers) -> Option<Action> {
                 ("l", true) => Some(Action::SelectAllOccurrences),
                 ("o", true) => Some(Action::GoToSymbol),
                 ("t", false) => Some(Action::GoToWorkspaceSymbol),
+                (".", false) => Some(Action::QuickFix),
                 (",", false) => Some(Action::OpenSettings),
                 _ => None,
             }
@@ -727,6 +731,7 @@ struct App {
     symbols_request: Option<u64>,
     /// The latest `#` query sent; older answers are dropped.
     workspace_symbols_request: Option<u64>,
+    code_actions_request: Option<u64>,
     panel_tab: PanelTab,
     /// The panel's terminal and Claude Code's, each started when first shown.
     /// The panel's terminals (never empty; an unstarted one has no `term`).
@@ -1104,6 +1109,7 @@ impl App {
             references_request: None,
             symbols_request: None,
             workspace_symbols_request: None,
+            code_actions_request: None,
             git_busy: None,
             confirm_discard: None,
             branch_input: None,
@@ -1286,7 +1292,8 @@ impl App {
                 | QuickPick::ClaudeHistory(_)
                 | QuickPick::ClaudeModel
                 | QuickPick::References(_)
-                | QuickPick::Branches(_),
+                | QuickPick::Branches(_)
+                | QuickPick::CodeActions(_),
             )
             | None => Task::none(),
         }
@@ -1318,7 +1325,8 @@ impl App {
                 | QuickPick::ClaudeHistory(_)
                 | QuickPick::ClaudeModel
                 | QuickPick::References(_)
-                | QuickPick::Branches(_),
+                | QuickPick::Branches(_)
+                | QuickPick::CodeActions(_),
             )
             | None => {}
         }
@@ -2914,6 +2922,10 @@ impl App {
                 task
             }
             Action::GoToWorkspaceSymbol => self.open_palette("#"),
+            Action::QuickFix => {
+                self.request_code_actions();
+                Task::none()
+            }
             Action::FindReferences => {
                 match self.active_client() {
                     Some((client, path, pos)) => {
@@ -3695,6 +3707,24 @@ impl App {
                     palette.symbols = Some(symbols);
                 }
             }
+            LanguageEvent::CodeActions(id, actions) => {
+                if self.code_actions_request != Some(id) {
+                    return Task::none();
+                }
+                self.code_actions_request = None;
+                if actions.is_empty() {
+                    self.message = "No code actions available".into();
+                    return Task::none();
+                }
+                let choices = actions
+                    .iter()
+                    .map(|a| (a.title.clone(), a.kind.clone().unwrap_or_default()))
+                    .collect();
+                self.close_palette();
+                self.quick_pick = Some(QuickPick::CodeActions(actions));
+                self.palette = Some(Palette::pick("Quick Fix", choices, 0));
+                return operation::focus(palette::INPUT_ID);
+            }
             LanguageEvent::WorkspaceSymbols(id, found) => {
                 if self.workspace_symbols_request != Some(id) {
                     return Task::none();
@@ -4055,6 +4085,24 @@ impl App {
             return;
         }
         self.rename = None;
+        let (changed, count) = self.apply_workspace_edit(&files, "Rename");
+        let plural = |n: usize, word: &str| format!("{n} {word}{}", if n == 1 { "" } else { "s" });
+        self.message = format!(
+            "Renamed {} in {} (unsaved)",
+            plural(count, "occurrence"),
+            plural(changed, "file")
+        );
+        self.log(self.message.clone());
+    }
+
+    /// A server's edits across files, one undo step per file, opening the
+    /// files that aren't open (as unsaved tabs). The active tab stays active.
+    /// Returns the files and edits applied; failures are logged under `what`.
+    fn apply_workspace_edit(
+        &mut self,
+        files: &[(PathBuf, Vec<TextEdit>)],
+        what: &str,
+    ) -> (usize, usize) {
         let back = self.workspace.active_index();
         let (mut changed, mut count) = (0, 0);
         for (path, edits) in files.iter().filter(|(_, e)| !e.is_empty()) {
@@ -4067,7 +4115,7 @@ impl App {
                 Some(i) => self.workspace.activate(i),
                 None => {
                     if let Err(e) = self.workspace.open(&LocalFs, path) {
-                        self.log(format!("Rename: {e}"));
+                        self.log(format!("{what}: {e}"));
                         continue;
                     }
                 }
@@ -4080,23 +4128,49 @@ impl App {
                     changed += 1;
                     count += edits.len();
                 }
-                Err(e) => self.log(format!("Rename in {}: {e}", path.display())),
+                Err(e) => self.log(format!("{what} in {}: {e}", path.display())),
             }
         }
         if let Some(i) = back {
             self.workspace.activate(i);
         }
-        let plural = |n: usize, word: &str| format!("{n} {word}{}", if n == 1 { "" } else { "s" });
-        self.message = format!(
-            "Renamed {} in {} (unsaved)",
-            plural(count, "occurrence"),
-            plural(changed, "file")
-        );
-        self.log(self.message.clone());
+        (changed, count)
     }
 
-    /// Ask the active file's server for its outline; without one, `@` shows
-    /// "No symbols" instead of loading forever.
+    /// Ctrl+.: ask the active file's server for actions over the selection (or
+    /// at the cursor), passing the problems that touch it.
+    fn request_code_actions(&mut self) {
+        let Some(tab) = self.workspace.active() else {
+            return;
+        };
+        let Some(path) = tab.path().map(Path::to_path_buf) else {
+            return;
+        };
+        let doc = tab.doc();
+        let Some(sel) = doc.selections().as_slice().last() else {
+            return;
+        };
+        let range = doc.buffer().line_col(sel.start())..doc.buffer().line_col(sel.end());
+        let key = |p: LineCol| (p.line, p.col);
+        let problems: Vec<Diagnostic> = self
+            .diagnostics
+            .get(&path)
+            .into_iter()
+            .flatten()
+            .filter(|d| {
+                key(d.range.start) <= key(range.end) && key(range.start) <= key(d.range.end)
+            })
+            .cloned()
+            .collect();
+        let Some((name, _)) = self.lsp_synced.get(&path) else {
+            self.message = "No code actions available".into();
+            return;
+        };
+        if let Some(client) = self.lsp.get_mut(name) {
+            self.code_actions_request = Some(client.code_actions(&path, range, &problems));
+        }
+    }
+
     /// `#` in Quick Open: ask the active file's server (else any running one)
     /// for the query; each keystroke asks again, as VS Code does.
     // LIMIT: one server answers; VS Code merges every provider's matches.
@@ -4129,6 +4203,8 @@ impl App {
         }
     }
 
+    /// Ask the active file's server for its outline; without one, `@` shows
+    /// "No symbols" instead of loading forever.
     fn request_symbols(&mut self) {
         let request = self
             .active_client()
@@ -4344,6 +4420,18 @@ impl App {
                     None => self.perform(Action::GitCreateBranch),
                     Some(branch) => self.git_task(move |root| GitCli.checkout(&root, &branch)),
                 }
+            }
+            Target::Choice(i) if matches!(self.quick_pick, Some(QuickPick::CodeActions(_))) => {
+                let Some(QuickPick::CodeActions(actions)) = self.quick_pick.take() else {
+                    return Task::none();
+                };
+                if let Some(action) = actions.into_iter().nth(i) {
+                    let (_, count) = self.apply_workspace_edit(&action.edits, "Quick Fix");
+                    if count > 0 {
+                        self.message = action.title;
+                    }
+                }
+                self.scroll_to_cursor()
             }
             Target::Choice(i) if matches!(self.quick_pick, Some(QuickPick::References(_))) => {
                 let Some(QuickPick::References(found)) = self.quick_pick.take() else {
@@ -7525,6 +7613,8 @@ enum QuickPick {
     References(Vec<verdigris_application::Location>),
     /// Checkout to...: "Create new branch..." then these.
     Branches(Vec<verdigris_application::Branch>),
+    /// Quick Fix: the actions, in the order shown.
+    CodeActions(Vec<verdigris_application::CodeAction>),
 }
 
 /// Claude Code's model aliases (label, `--model`); `None` keeps the account's default.
@@ -9282,6 +9372,45 @@ mod tests {
     fn selection_of(app: &App) -> std::ops::Range<usize> {
         let doc = app.workspace.active().unwrap().doc();
         doc.selections().as_slice().last().unwrap().range()
+    }
+
+    #[test]
+    fn quick_fix_lists_the_servers_actions_and_applies_one() {
+        use verdigris_application::{CodeAction, TextEdit};
+        let (dir, mut app, _) = split_app("fix", &[("a.rs", "let x = 1;\n")]);
+        assert_eq!(
+            shortcut_action(&Key::Character(".".into()), Modifiers::COMMAND),
+            Some(Action::QuickFix)
+        );
+        let _ = app.update(Message::Action(Action::QuickFix));
+        assert_eq!(app.message, "No code actions available", "no server");
+        app.code_actions_request = Some(5);
+        let _ = app.update(Message::Lsp("rust", LanguageEvent::CodeActions(5, vec![])));
+        assert_eq!(app.message, "No code actions available");
+        let at = |col| LineCol { line: 0, col };
+        let fix = CodeAction {
+            title: "Prefix with _".into(),
+            kind: Some("quickfix".into()),
+            preferred: true,
+            edits: vec![(
+                dir.join("a.rs"),
+                vec![TextEdit {
+                    range: at(4)..at(5),
+                    text: "_x".into(),
+                }],
+            )],
+        };
+        app.code_actions_request = Some(6);
+        let _ = app.update(Message::Lsp(
+            "rust",
+            LanguageEvent::CodeActions(6, vec![fix]),
+        ));
+        assert!(app.palette.is_some(), "a quick pick of the actions");
+        let _ = app.view();
+        let _ = app.update(Message::PalettePick(Target::Choice(0)));
+        assert_eq!(text_of(&app), "let _x = 1;\n");
+        assert_eq!(app.message, "Prefix with _");
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

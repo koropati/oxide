@@ -14,8 +14,9 @@ use std::thread;
 
 use serde_json::{Value, json};
 use verdigris_application::{
-    CompletionItem, CompletionKind, Completions, Diagnostic, DocumentSymbol, LanguageClient,
-    LanguageEvent, LineCol, Location, Severity, SignatureHelp, TextEdit, WorkspaceSymbol,
+    CodeAction, CompletionItem, CompletionKind, Completions, Diagnostic, DocumentSymbol,
+    LanguageClient, LanguageEvent, LineCol, Location, Severity, SignatureHelp, TextEdit,
+    WorkspaceSymbol,
 };
 
 pub use protocol::{Encoding, path_to_uri, uri_to_path};
@@ -121,6 +122,7 @@ enum Pending {
     /// Outline of this document.
     Symbols(PathBuf),
     WorkspaceSymbols,
+    CodeActions,
     Completion(PathBuf),
     Hover,
     Signature,
@@ -239,6 +241,15 @@ impl LspClient {
                         }},
                         "formatting": {},
                         "rename": {},
+                        // Literal actions carry their edits; bare commands (which need
+                        // workspace/executeCommand) are skipped.
+                        "codeAction": {
+                            "codeActionLiteralSupport": {"codeActionKind": {"valueSet": [
+                                "", "quickfix", "refactor", "refactor.extract", "refactor.inline",
+                                "refactor.rewrite", "source", "source.organizeImports",
+                            ]}},
+                            "isPreferredSupport": true,
+                        },
                     },
                 },
             },
@@ -374,6 +385,48 @@ impl LanguageClient for LspClient {
         let params = json!({"textDocument": {"uri": path_to_uri(path)}});
         let kind = Pending::Symbols(path.to_path_buf());
         self.send_request("textDocument/documentSymbol", params, kind)
+    }
+
+    fn code_actions(
+        &mut self,
+        path: &Path,
+        range: std::ops::Range<LineCol>,
+        problems: &[Diagnostic],
+    ) -> u64 {
+        let encoding = self.shared.encoding();
+        let at = |lines: &[&str], p: LineCol| {
+            let character = encoding.to_protocol(lines.get(p.line).copied().unwrap_or(""), p.col);
+            json!({"line": p.line, "character": character})
+        };
+        let (range, diagnostics) = self.shared.with_text(path, |text| {
+            let lines = protocol::lines(text);
+            let span = |r: &std::ops::Range<LineCol>| {
+                json!({"start": at(&lines, r.start), "end": at(&lines, r.end)})
+            };
+            let diagnostics: Vec<Value> = problems
+                .iter()
+                .map(|d| {
+                    json!({
+                        "range": span(&d.range),
+                        "severity": match d.severity {
+                            Severity::Error => 1,
+                            Severity::Warning => 2,
+                            Severity::Information => 3,
+                            Severity::Hint => 4,
+                        },
+                        "message": d.message,
+                        "source": d.source,
+                    })
+                })
+                .collect();
+            (span(&range), diagnostics)
+        });
+        let params = json!({
+            "textDocument": {"uri": path_to_uri(path)},
+            "range": range,
+            "context": {"diagnostics": diagnostics, "triggerKind": 1},
+        });
+        self.send_request("textDocument/codeAction", params, Pending::CodeActions)
     }
 
     fn workspace_symbols(&mut self, query: &str) -> u64 {
@@ -527,6 +580,7 @@ impl Reader {
                 LanguageEvent::References(id, found)
             }
             Pending::Symbols(path) => LanguageEvent::Symbols(id, self.symbols(&path, result)),
+            Pending::CodeActions => LanguageEvent::CodeActions(id, self.code_action_list(result)),
             Pending::WorkspaceSymbols => {
                 LanguageEvent::WorkspaceSymbols(id, self.workspace_symbols(result))
             }
@@ -725,6 +779,30 @@ impl Reader {
             }));
         }
         out
+    }
+
+    /// `(Command | CodeAction)[]`: the actions that carry edits, preferred
+    /// first. Disabled actions and bare commands are dropped.
+    // LIMIT: no workspace/executeCommand or codeAction/resolve, so actions that
+    // only run a command on the server aren't offered.
+    fn code_action_list(&self, result: &Value) -> Vec<CodeAction> {
+        let mut actions: Vec<CodeAction> = result
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|a| a.get("disabled").is_none())
+            .filter_map(|a| {
+                let edits = self.workspace_edit(a.get("edit")?);
+                (!edits.iter().all(|(_, e)| e.is_empty())).then(|| CodeAction {
+                    title: a["title"].as_str().unwrap_or_default().to_string(),
+                    kind: a["kind"].as_str().map(Into::into),
+                    preferred: a["isPreferred"].as_bool().unwrap_or(false),
+                    edits,
+                })
+            })
+            .collect();
+        actions.sort_by_key(|a| !a.preferred); // stable: the server's order otherwise
+        actions
     }
 
     /// `SymbolInformation[]` or `WorkspaceSymbol[]`, in the answer's order.
@@ -1013,6 +1091,45 @@ mod tests {
     }
 
     #[test]
+    fn code_actions_with_edits_preferred_first() {
+        let (mut r, events, _) = reader();
+        r.shared
+            .pending
+            .lock()
+            .unwrap()
+            .insert(4, (Pending::CodeActions, Value::Null, 1));
+        r.shared
+            .texts
+            .lock()
+            .unwrap()
+            .insert("/p/a.rs".into(), "let x = 1;\n".into());
+        let edit = |text: &str| {
+            json!({"changes": {"file:///p/a.rs": [{
+                "range": {"start": {"line": 0, "character": 4}, "end": {"line": 0, "character": 5}},
+                "newText": text,
+            }]}})
+        };
+        r.handle(json!({"jsonrpc": "2.0", "id": 4, "result": [
+            {"title": "Run command", "command": "rust-analyzer.run"},
+            {"title": "Rename to _x", "kind": "refactor.rewrite", "edit": edit("_x")},
+            {"title": "Disabled", "kind": "refactor", "edit": edit("y"), "disabled": {"reason": "no"}},
+            {"title": "Prefix with _", "kind": "quickfix", "isPreferred": true, "edit": edit("_x")},
+            {"title": "Needs resolve", "kind": "refactor", "data": {}},
+        ]}));
+        let LanguageEvent::CodeActions(4, actions) = events.recv().unwrap() else {
+            unreachable!()
+        };
+        let titles: Vec<_> = actions.iter().map(|a| a.title.as_str()).collect();
+        assert_eq!(titles, ["Prefix with _", "Rename to _x"]);
+        assert!(actions[0].preferred);
+        assert_eq!(actions[0].kind.as_deref(), Some("quickfix"));
+        let (path, edits) = &actions[0].edits[0];
+        assert_eq!(path, &PathBuf::from("/p/a.rs"));
+        assert_eq!(edits[0].text, "_x");
+        assert_eq!(edits[0].range.start, LineCol { line: 0, col: 4 });
+    }
+
+    #[test]
     fn workspace_symbols_keep_the_server_order() {
         let (mut r, events, _) = reader();
         r.shared
@@ -1247,6 +1364,81 @@ mod tests {
         );
         let names: Vec<String> = outline.unwrap().into_iter().map(|s| s.name).collect();
         assert_eq!(names, ["target", "main"]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Quick fixes and workspace symbols against a real clangd when
+    /// VERDIGRIS_TEST_CLANGD names one.
+    #[test]
+    fn clangd_quick_fix_and_workspace_symbols() {
+        let Ok(program) = std::env::var("VERDIGRIS_TEST_CLANGD") else {
+            return;
+        };
+        let dir = std::env::temp_dir().join(format!("verdigris-clangd-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = std::fs::canonicalize(&dir).unwrap().join("a.c");
+        let text = "int answer(void) { return 42 }\n";
+        std::fs::write(&file, text).unwrap();
+        let (tx, rx) = mpsc::channel();
+        let spec = ServerSpec {
+            name: "clangd",
+            program,
+            args: &[],
+        };
+        let mut client = LspClient::start(&spec, &dir, move |e| {
+            let _ = tx.send(e);
+        })
+        .unwrap();
+        client.did_open(&file, 1, text.into());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        let wait = |pred: &mut dyn FnMut(LanguageEvent) -> bool| {
+            while std::time::Instant::now() < deadline {
+                if let Ok(e) = rx.recv_timeout(std::time::Duration::from_secs(1))
+                    && pred(e)
+                {
+                    return true;
+                }
+            }
+            false
+        };
+        let mut problems = Vec::new();
+        assert!(wait(&mut |e| match e {
+            LanguageEvent::Diagnostics(p, ds) if p == file && !ds.is_empty() => {
+                problems = ds;
+                true
+            }
+            _ => false,
+        }));
+        let range = problems[0].range.clone();
+        let id = client.code_actions(&file, range, &problems);
+        let mut actions = Vec::new();
+        assert!(wait(&mut |e| match e {
+            LanguageEvent::CodeActions(i, a) if i == id => {
+                actions = a;
+                true
+            }
+            _ => false,
+        }));
+        let fix = actions
+            .iter()
+            .find(|a| a.title.contains(';'))
+            .expect("insert ';'");
+        assert_eq!(fix.edits[0].1[0].text, ";");
+        let id = client.workspace_symbols("answ");
+        let mut found = Vec::new();
+        assert!(wait(&mut |e| match e {
+            LanguageEvent::WorkspaceSymbols(i, s) if i == id => {
+                found = s;
+                true
+            }
+            _ => false,
+        }));
+        assert!(
+            found
+                .iter()
+                .any(|s| s.name == "answer" && s.location.path == file),
+            "{found:?}"
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 
