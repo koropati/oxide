@@ -590,6 +590,43 @@ pub fn cell_origin(doc: &Document, offset: usize, opts: Options) -> Point {
     )
 }
 
+/// The line and visual column under a point (for column selection).
+pub fn grid_at(doc: &Document, p: Point, opts: Options) -> (usize, usize) {
+    let rows = Rows::new(doc);
+    let row =
+        ((p.y / opts.line_height).floor().max(0.0) as usize).min(rows.count().saturating_sub(1));
+    let gutter = gutter_cols(doc.buffer().len_lines(), opts.line_numbers);
+    let col = (p.x / opts.char_width - gutter as f32).round().max(0.0) as usize;
+    (rows.line(row), col)
+}
+
+/// Column (box) selection from one (line, visual column) to another: one
+/// selection per line between them, over the same columns; a shorter line
+/// gets an empty one at its end, as in VS Code.
+pub fn box_selection(
+    doc: &Document,
+    from: (usize, usize),
+    to: (usize, usize),
+) -> Vec<(usize, usize)> {
+    let b = doc.buffer();
+    let lines = from.0.min(to.0)..=from.0.max(to.0);
+    let mut out: Vec<(usize, usize)> = lines
+        .map(|line| {
+            let text = b.line_text(line);
+            let start = b.char_at(LineCol { line, col: 0 });
+            (
+                start + col_for_visual(&text, from.1),
+                start + col_for_visual(&text, to.1),
+            )
+        })
+        .collect();
+    // The line the drag is on goes last: it is the primary cursor.
+    if to.0 < from.0 {
+        out.reverse();
+    }
+    out
+}
+
 /// Char index on a line for a visual column, counting tabs as 4 cells like the renderer.
 // LIMIT: wide (CJK) and combining chars count as one cell; use display widths with the goal column fix.
 pub fn col_for_visual(line: &str, visual: usize) -> usize {
@@ -1220,6 +1257,34 @@ mod tests {
         };
         assert_eq!(offset_at(&doc, Point::new(70.0, 5.0), off), 3);
         assert_eq!(cell_origin(&doc, 3, off), Point::new(70.0, 0.0));
+    }
+
+    #[test]
+    fn box_selection_per_line() {
+        let doc = Document::new("abcdef\nab\n\tabcd");
+        assert_eq!(
+            box_selection(&doc, (0, 1), (2, 5)),
+            [(1, 5), (8, 9), (11, 12)],
+            "the tab is 4 cells: column 5 is after `a`"
+        );
+        // Upwards: the same ranges, the dragged-to line last; a short line gets
+        // an empty one at its end.
+        assert_eq!(box_selection(&doc, (1, 4), (0, 2)), [(9, 9), (4, 2)]);
+        let opts = Options {
+            char_width: 10.0,
+            font_size: FONT_SIZE,
+            line_height: LINE_HEIGHT,
+            line_numbers: LineNumbers::On,
+            whitespace: Whitespace::None,
+            tab_size: 4,
+            guide: None,
+            cursor: CursorStyle::Line,
+        };
+        let x = (gutter_cols(3, LineNumbers::On) as f32 + 3.0) * 10.0;
+        assert_eq!(
+            grid_at(&doc, Point::new(x, LINE_HEIGHT * 1.5), opts),
+            (1, 3)
+        );
     }
 
     #[test]

@@ -37,7 +37,8 @@ Brand assets and guidelines: [docs/brand](docs/brand/README.md).
 
 - **Editing:**
   - multi-cursor: Alt+Click, Ctrl+D, Ctrl+Shift+L, Add Cursor Above/Below, cursors at line ends
-    (Shift+Alt+I); Expand/Shrink Selection (Shift+Alt+Right/Left); Cursor Undo (Ctrl+U);
+    (Shift+Alt+I), column selection (Shift+Alt+drag); Expand/Shrink Selection (Shift+Alt+Right/Left);
+    Cursor Undo (Ctrl+U);
   - line commands: move, copy, delete, comment, indent/outdent (Ctrl+] / Ctrl+[), insert line
     below/above (Ctrl+Enter / Ctrl+Shift+Enter), sort, join, upper/lower/title case;
   - brackets: auto-closing, pair colorization, matching, Go to Bracket (Ctrl+Shift+\\);
