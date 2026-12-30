@@ -390,6 +390,64 @@ fn change_at(changes: &[LineChange], line: usize, lines: usize) -> Option<LineCh
         .map(|c| c.kind)
 }
 
+/// Sticky scroll: the lines that open the blocks around `top` (the first line
+/// in view), outermost first, at most `max`. Blocks come from indentation, as
+/// VS Code finds them for languages without a folding provider.
+// LIMIT: looks 2000 lines up; folding ranges from the language server would
+// also catch blocks whose header is less indented than usual.
+pub fn sticky_lines(doc: &Document, top: usize, max: usize) -> Vec<usize> {
+    let b = doc.buffer();
+    let lines = b.len_lines();
+    let Some(mut indent) = (top..lines.min(top + 50)).find_map(|l| b.indent(l, 4)) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for l in (top.saturating_sub(2000)..top).rev() {
+        if indent == 0 {
+            break;
+        }
+        if let Some(i) = b.indent(l, 4).filter(|&i| i < indent) {
+            out.push(l);
+            indent = i;
+        }
+    }
+    out.reverse();
+    out.truncate(max);
+    out
+}
+
+/// The sticky lines over the top of the editor, each a click away.
+pub fn sticky_view<'a, M: Clone + 'a>(
+    doc: &'a Document,
+    lines: &[usize],
+    opts: Options,
+    on_click: impl Fn(usize) -> M,
+) -> Element<'a, M> {
+    let colors = theme::colors();
+    let gutter = gutter_cols(doc.buffer().len_lines(), opts.line_numbers) - 4;
+    let rows = lines.iter().map(|&line| -> Element<'a, M> {
+        let label = match opts.line_numbers {
+            LineNumbers::Off => String::new(),
+            _ => (line + 1).to_string(),
+        };
+        let text = doc.buffer().line_text(line).replace('\t', "    ");
+        let row = row![
+            code(format!("{label:>gutter$}    "), opts).color(colors.line_number),
+            code(text, opts).color(colors.editor_fg),
+        ];
+        iced::widget::mouse_area(container(row).width(Length::Fill))
+            .on_press(on_click(line))
+            .interaction(iced::mouse::Interaction::Pointer)
+            .into()
+    });
+    let shadow = container(Space::new().width(Length::Fill).height(1))
+        .style(|_| filled(theme::colors().sticky_shadow));
+    container(column(rows).push(shadow))
+        .width(Length::Fill)
+        .style(|_| filled(theme::colors().sticky_bg))
+        .into()
+}
+
 /// Columns of the line-number gutter (number plus padding), as drawn by `view`.
 /// Without numbers, the padding still leaves room for the quick diff bars.
 fn gutter_cols(lines: usize, numbers: LineNumbers) -> usize {
@@ -1053,6 +1111,22 @@ mod tests {
         };
         assert_eq!(offset_at(&doc, Point::new(70.0, 5.0), off), 3);
         assert_eq!(cell_origin(&doc, 3, off), Point::new(70.0, 0.0));
+    }
+
+    #[test]
+    fn sticky_lines_are_the_enclosing_block_headers() {
+        let doc = Document::new(
+            "mod m {\n    fn f() {\n        if x {\n\n            a;\n        }\n    }\n}\nb\n",
+        );
+        assert_eq!(
+            sticky_lines(&doc, 4, 5),
+            [0, 1, 2],
+            "a blank line looks below"
+        );
+        assert_eq!(sticky_lines(&doc, 4, 2), [0, 1], "the outermost first");
+        assert_eq!(sticky_lines(&doc, 5, 5), [0, 1]);
+        assert!(sticky_lines(&doc, 8, 5).is_empty(), "top level");
+        assert!(sticky_lines(&doc, 99, 5).is_empty());
     }
 
     #[test]
