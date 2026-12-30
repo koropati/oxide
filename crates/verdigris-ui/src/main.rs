@@ -341,6 +341,7 @@ enum Action {
     ExplorerNewFolder,
     ExplorerRename,
     ExplorerDelete,
+    ExplorerDeletePermanently,
     ExplorerCollapse,
     CopyPath,
     CopyRelativePath,
@@ -485,11 +486,15 @@ fn adds_cursor(m: Modifiers) -> bool {
     }
 }
 
-const PALETTE_ONLY: [(&str, Action); 35] = [
+const PALETTE_ONLY: [(&str, Action); 36] = [
     ("Explorer: New File...", Action::ExplorerNewFile),
     ("Explorer: New Folder...", Action::ExplorerNewFolder),
     ("Explorer: Rename...", Action::ExplorerRename),
     ("Explorer: Delete", Action::ExplorerDelete),
+    (
+        "Explorer: Delete Permanently",
+        Action::ExplorerDeletePermanently,
+    ),
     (
         "Explorer: Collapse Folders in Explorer",
         Action::ExplorerCollapse,
@@ -975,8 +980,8 @@ struct App {
     explorer_target: Option<PathBuf>,
     /// New File / New Folder / Rename in the Explorer, with the typed name.
     explorer_prompt: Option<(ExplorerOp, String)>,
-    /// Delete was asked once for this path; asking again deletes it.
-    pending_delete: Option<PathBuf>,
+    /// Delete was asked once for this path (permanently?); asking again does it.
+    pending_delete: Option<(PathBuf, bool)>,
     chat: Chat,
     market: ext_view::Marketplace,
     /// Bumped per Open VSX search, so a slow older answer is dropped.
@@ -1611,10 +1616,9 @@ impl App {
             .unwrap_or_else(|| self.root())
     }
 
-    /// Explorer: Delete. The first time asks; the second deletes for good.
-    // LIMIT: deletes permanently; VS Code moves to the OS trash (a `trash`-like
-    // adapter per platform would add that).
-    fn delete_selection(&mut self) {
+    /// Explorer: Delete (to the OS trash) or Delete Permanently. The first
+    /// request asks; the second does it.
+    fn delete_selection(&mut self, permanently: bool) {
         let target = self.explorer_selection();
         if target == self.root() {
             self.message = "The workspace folder itself can't be deleted here".into();
@@ -1623,16 +1627,28 @@ impl App {
         let name = target
             .file_name()
             .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
-        if self.pending_delete.as_ref() != Some(&target) {
-            self.message =
-                format!("Permanently delete '{name}'? Run Explorer: Delete again to confirm");
-            self.pending_delete = Some(target);
+        let asked = (target.clone(), permanently);
+        if self.pending_delete.as_ref() != Some(&asked) {
+            self.message = if permanently {
+                format!(
+                    "Permanently delete '{name}'? Run Explorer: Delete Permanently again to confirm"
+                )
+            } else {
+                format!("Move '{name}' to the Trash? Run Explorer: Delete again to confirm")
+            };
+            self.pending_delete = Some(asked);
             return;
         }
         self.pending_delete = None;
-        match LocalFs.remove(&target) {
+        let done = if permanently {
+            LocalFs.remove(&target)
+        } else {
+            LocalFs.trash(&target)
+        };
+        match done {
             Ok(()) => {
-                self.log(format!("Deleted {}", target.display()));
+                let how = if permanently { "Deleted" } else { "Moved to the Trash:" };
+                self.log(format!("{how} {}", target.display()));
                 self.explorer.refresh(std::slice::from_ref(&target));
                 // Open tabs of it keep their text and say "(deleted)".
                 let open: Vec<PathBuf> = self
@@ -1650,7 +1666,10 @@ impl App {
                 }
                 self.explorer_target = None;
             }
-            Err(e) => self.log(format!("Couldn't delete {name}: {e}")),
+            Err(e) if permanently => self.log(format!("Couldn't delete {name}: {e}")),
+            Err(e) => self.log(format!(
+                "Couldn't move {name} to the Trash ({e}); Explorer: Delete Permanently deletes it for good"
+            )),
         }
     }
 
@@ -3216,7 +3235,11 @@ impl App {
                 operation::focus(EXPLORER_INPUT_ID)
             }
             Action::ExplorerDelete => {
-                self.delete_selection();
+                self.delete_selection(false);
+                Task::none()
+            }
+            Action::ExplorerDeletePermanently => {
+                self.delete_selection(true);
                 Task::none()
             }
             Action::ExplorerCollapse => {
@@ -10646,16 +10669,19 @@ mod tests {
             app.workspace.active().unwrap().path(),
             Some(renamed.as_path())
         );
-        // Delete asks first, then deletes; the open tab says "(deleted)".
+        // Delete offers the Trash (not exercised here: it is the user's real
+        // trash); Delete Permanently asks, then deletes; the tab says "(deleted)".
         let _ = app.update(Message::Action(Action::ExplorerDelete));
+        assert!(app.message.contains("to the Trash?"), "{}", app.message);
+        let _ = app.update(Message::Action(Action::ExplorerDeletePermanently));
         assert!(renamed.exists() && app.message.contains("again to confirm"));
-        let _ = app.update(Message::Action(Action::ExplorerDelete));
+        let _ = app.update(Message::Action(Action::ExplorerDeletePermanently));
         assert!(!renamed.exists());
         assert!(app.workspace.active().unwrap().is_deleted());
         // The workspace folder itself is never deleted.
         app.explorer_target = Some(dir.clone());
-        let _ = app.update(Message::Action(Action::ExplorerDelete));
-        let _ = app.update(Message::Action(Action::ExplorerDelete));
+        let _ = app.update(Message::Action(Action::ExplorerDeletePermanently));
+        let _ = app.update(Message::Action(Action::ExplorerDeletePermanently));
         assert!(dir.is_dir());
         let _ = app.update(Message::Action(Action::ExplorerCollapse));
         let _ = std::fs::remove_dir_all(dir);
