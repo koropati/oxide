@@ -40,7 +40,7 @@ Brand assets and guidelines: [docs/brand](docs/brand/README.md).
   occurrences of the word or selection under the cursor, Find/Replace, Go to Line, grouped undo.
 - **Workbench:** Explorer, tabs, split editors, Quick Open (Ctrl+P), Command Palette (Ctrl+Shift+P),
   workspace Search and Replace, Markdown and image previews, an integrated terminal, Settings
-  (Ctrl+,) and sessions restored per folder.
+  (Ctrl+,), window zoom (Ctrl+= / Ctrl+-, `window.zoomLevel`) and sessions restored per folder.
 - **Languages:** tree-sitter highlighting, and through language servers: diagnostics, completion,
   hover, signature help, Go to Definition, references, symbols, rename and formatting.
 - **Git:** status in the Explorer, gutter markers, Source Control (stage, commit, discard), branches,

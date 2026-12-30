@@ -71,6 +71,7 @@ Legenda: ✅ selesai · ⏳ berikutnya · ☐ belum
   - **`settings.json` yang diedit di luar** langsung diterapkan.
   - **Layout** disimpan ~1 detik setelah berubah, dan layout terakhir dipakai juga untuk file tunggal dan folder baru.
   - **Menu Accounts** (GitHub CLI, identitas Git, Claude Code, AI chat) dan **menu Manage (⚙)** di bawah activity bar.
+- ✅ Zoom jendela seperti VS Code: View: Zoom In/Out (Ctrl+= / Ctrl+-) dan Reset Zoom, 20% per langkah (-8 sampai 8), disimpan sebagai `window.zoomLevel` dan bisa diatur di Settings
 - ☐ Settings lanjutan: `editor.fontSize`/font family, word wrap, keybindings (Keyboard Shortcuts), settings per workspace (`.vscode/settings.json`), Settings Sync
 - ✅ Terminal terintegrasi ([ADR-0008](adr/0008-integrated-terminal.md)): shell login di pseudo-terminal (ConPTY di Windows), tab TERMINAL di panel (Ctrl+`), warna ANSI/256/truecolor dari tema, ukuran mengikuti panel, scrollback, paste Ctrl+Shift+V, di-spawn saat pertama dibuka
 - ✅ View Claude Code: CLI `claude` di terminal secondary side bar ([ADR-0008](adr/0008-integrated-terminal.md))
