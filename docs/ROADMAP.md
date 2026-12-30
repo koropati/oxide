@@ -96,6 +96,8 @@ Legenda: ✅ selesai · ⏳ berikutnya · ☐ belum
 - ✅ Penanda tab "(deleted)" seperti VS Code: file yang dihapus di disk tetap terbuka dengan nama dicoret, tanpa jadi "belum disimpan"; hilang saat file kembali (mis. git checkout) atau disimpan ulang
 - ✅ File: New Window (Ctrl+Shift+N, proses baru), Open File... (Ctrl+O) dan Open Folder... lewat prompt path di aplikasi (`~` dan path relatif folder), Open Recent... (Ctrl+R, folder dari `sessions.json`, terbaru dulu); membuka folder mengganti jendela ini seperti VS Code (sesi dan hot exit disimpan dulu)
 - ✅ Kelola tab seperti VS Code: Close All Editors, Close Other Editors, Close Editors to the Right, Close Saved Editors (Command Palette; tab dengan perubahan belum disimpan tetap terbuka), Reopen Closed Editor (Ctrl+Shift+T, 20 terakhir, kembali ke posisi kursor), klik tengah menutup tab
+- ✅ Operasi file di Explorer seperti VS Code: tombol New File, New Folder, Collapse Folders di baris folder; Explorer: New File/New Folder/Rename/Delete di Command Palette, pada entri yang terakhir diklik (atau file aktif). Nama divalidasi (tidak bisa keluar folder, `a/b.rs` membuat folder), tidak pernah menimpa yang sudah ada, tab yang terbuka ikut saat di-rename; Delete minta konfirmasi dua kali dan tab yang terbuka jadi "(deleted)"; Copy Path / Copy Relative Path
+- ☐ Explorer lanjutan: hapus ke trash OS, menu konteks, drag & drop, copy/paste file, fokus keyboard (F2/Delete di Explorer)
 - ☐ Menu konteks tab (klik kanan), pin tab, preview tab (italic)
 - ☐ Dialog file native
 - ✅ Syntax highlighting tree-sitter (Rust, TOML, JSON, Python, JS/JSX, TS/TSX, Bash) dengan warna token VS Code, per jendela layar ([ADR-0004](adr/0004-syntax-highlighting.md)); ketik 6,4 ms/frame

@@ -47,8 +47,9 @@ use verdigris_application::FileSystem as _;
 use verdigris_application::VersionControl as _;
 use verdigris_application::{
     Case, Close, Command, FindOptions, Highlighted, LineChange, LineCol, LineEnding, MAX_FILES,
-    Reload, SearchHit, Workspace, copy_text, cut, execute, expand_replacement, find_in_document,
-    highlight_window, quick_diff, replace_in_document, replace_in_file, search, workspace_files,
+    Reload, SearchHit, Workspace, child_path, copy_text, cut, execute, expand_replacement,
+    find_in_document, highlight_window, quick_diff, replace_in_document, replace_in_file, search,
+    workspace_files,
 };
 use verdigris_application::{ChatMessage, Role, StashOp, SyncOp};
 use verdigris_application::{
@@ -107,6 +108,7 @@ const REPLACE_INPUT_ID: &str = "replace-input";
 const BRANCH_INPUT_ID: &str = "branch-input";
 const VSIX_INPUT_ID: &str = "vsix-input";
 const OPEN_PATH_INPUT_ID: &str = "open-path-input";
+const EXPLORER_INPUT_ID: &str = "explorer-input";
 const RENAME_INPUT_ID: &str = "rename-input";
 const MAX_SEARCH_HITS: usize = 2_000;
 const PRIMARY: &str = if cfg!(target_os = "macos") {
@@ -334,6 +336,14 @@ struct TermPane {
 enum Action {
     NewFile,
     NewWindow,
+    /// The Explorer's file operations, on its selected entry.
+    ExplorerNewFile,
+    ExplorerNewFolder,
+    ExplorerRename,
+    ExplorerDelete,
+    ExplorerCollapse,
+    CopyPath,
+    CopyRelativePath,
     CloseAllEditors,
     CloseOtherEditors,
     CloseEditorsToRight,
@@ -475,7 +485,20 @@ fn adds_cursor(m: Modifiers) -> bool {
     }
 }
 
-const PALETTE_ONLY: [(&str, Action); 28] = [
+const PALETTE_ONLY: [(&str, Action); 35] = [
+    ("Explorer: New File...", Action::ExplorerNewFile),
+    ("Explorer: New Folder...", Action::ExplorerNewFolder),
+    ("Explorer: Rename...", Action::ExplorerRename),
+    ("Explorer: Delete", Action::ExplorerDelete),
+    (
+        "Explorer: Collapse Folders in Explorer",
+        Action::ExplorerCollapse,
+    ),
+    ("File: Copy Path of Active File", Action::CopyPath),
+    (
+        "File: Copy Relative Path of Active File",
+        Action::CopyRelativePath,
+    ),
     ("View: Close All Editors", Action::CloseAllEditors),
     (
         "View: Close Other Editors in Group",
@@ -948,6 +971,12 @@ struct App {
     save_as: Option<(String, bool)>,
     /// Open File / Open Folder: (a folder?, the typed path).
     open_path: Option<(bool, String)>,
+    /// The Explorer entry last clicked: what its file operations act on.
+    explorer_target: Option<PathBuf>,
+    /// New File / New Folder / Rename in the Explorer, with the typed name.
+    explorer_prompt: Option<(ExplorerOp, String)>,
+    /// Delete was asked once for this path; asking again deletes it.
+    pending_delete: Option<PathBuf>,
     chat: Chat,
     market: ext_view::Marketplace,
     /// Bumped per Open VSX search, so a slow older answer is dropped.
@@ -1060,6 +1089,8 @@ enum Message {
     SaveAsSubmit,
     OpenPathInput(String),
     OpenPathSubmit,
+    ExplorerPromptInput(String),
+    ExplorerPromptSubmit,
     /// Installed themes found on disk, to list in the theme picker.
     ThemesLoaded(Vec<ThemeEntry>),
     IconThemesLoaded(Vec<IconThemeEntry>),
@@ -1338,6 +1369,9 @@ impl App {
             replace_armed: false,
             save_as: None,
             open_path: None,
+            explorer_target: None,
+            explorer_prompt: None,
+            pending_delete: None,
             search_hits: Vec::new(),
             search_status: String::new(),
             search_generation: 0,
@@ -1560,6 +1594,110 @@ impl App {
         self.quick_pick = Some(QuickPick::Recent(folders));
         self.palette = Some(Palette::pick("Open Recent", choices, 0));
         operation::focus(palette::INPUT_ID)
+    }
+
+    /// What the Explorer's file operations act on: the entry last clicked
+    /// while it still exists, else the active file, else the folder itself.
+    fn explorer_selection(&self) -> PathBuf {
+        self.explorer_target
+            .clone()
+            .filter(|p| p.exists() && p.starts_with(self.explorer.root()))
+            .or_else(|| {
+                self.workspace
+                    .active()
+                    .and_then(|t| t.path())
+                    .map(Path::to_path_buf)
+            })
+            .unwrap_or_else(|| self.root())
+    }
+
+    /// Explorer: Delete. The first time asks; the second deletes for good.
+    // LIMIT: deletes permanently; VS Code moves to the OS trash (a `trash`-like
+    // adapter per platform would add that).
+    fn delete_selection(&mut self) {
+        let target = self.explorer_selection();
+        if target == self.root() {
+            self.message = "The workspace folder itself can't be deleted here".into();
+            return;
+        }
+        let name = target
+            .file_name()
+            .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+        if self.pending_delete.as_ref() != Some(&target) {
+            self.message =
+                format!("Permanently delete '{name}'? Run Explorer: Delete again to confirm");
+            self.pending_delete = Some(target);
+            return;
+        }
+        self.pending_delete = None;
+        match LocalFs.remove(&target) {
+            Ok(()) => {
+                self.log(format!("Deleted {}", target.display()));
+                self.explorer.refresh(std::slice::from_ref(&target));
+                // Open tabs of it keep their text and say "(deleted)".
+                let open: Vec<PathBuf> = self
+                    .workspace
+                    .tabs()
+                    .iter()
+                    .filter_map(|t| {
+                        t.path()
+                            .filter(|p| p.starts_with(&target))
+                            .map(Path::to_path_buf)
+                    })
+                    .collect();
+                for path in open {
+                    self.workspace.reload(&LocalFs, &path);
+                }
+                self.explorer_target = None;
+            }
+            Err(e) => self.log(format!("Couldn't delete {name}: {e}")),
+        }
+    }
+
+    /// Enter in the Explorer's New File / New Folder / Rename prompt.
+    fn submit_explorer_prompt(&mut self) -> Task<Message> {
+        let Some((op, typed)) = self.explorer_prompt.clone() else {
+            return Task::none();
+        };
+        let dir = match &op {
+            ExplorerOp::NewFile(dir) | ExplorerOp::NewFolder(dir) => dir.clone(),
+            ExplorerOp::Rename(from) => {
+                from.parent().map_or_else(|| self.root(), Path::to_path_buf)
+            }
+        };
+        let Some(path) = child_path(&dir, &typed) else {
+            self.message = "Type a name inside this folder".into();
+            return Task::none();
+        };
+        let done = match &op {
+            ExplorerOp::NewFile(_) => LocalFs.create_file(&path),
+            ExplorerOp::NewFolder(_) => LocalFs.create_dir(&path),
+            ExplorerOp::Rename(from) if *from == path => Ok(()),
+            ExplorerOp::Rename(from) => LocalFs.rename(from, &path),
+        };
+        if let Err(e) = done {
+            let e = match e.kind() {
+                std::io::ErrorKind::AlreadyExists => "it already exists".to_string(),
+                _ => e.to_string(),
+            };
+            self.message = format!("Couldn't use {}: {e}", path.display());
+            return Task::none();
+        }
+        self.explorer_prompt = None;
+        if let Some(parent) = path.parent() {
+            self.explorer.open_dir(parent);
+        }
+        let mut changed = vec![path.clone()];
+        if let ExplorerOp::Rename(from) = &op {
+            self.workspace.moved(from, &path);
+            changed.push(from.clone());
+        }
+        self.explorer.refresh(&changed);
+        self.explorer_target = Some(path.clone());
+        match op {
+            ExplorerOp::NewFile(_) => self.open(&path),
+            _ => Task::none(),
+        }
     }
 
     /// Enter in the Open File / Open Folder prompt.
@@ -1829,6 +1967,7 @@ impl App {
                 if let Some(pane) = self.focused_pane()
                     && self.save_as.is_none()
                     && self.open_path.is_none()
+                    && self.explorer_prompt.is_none()
                     && self.vsix.is_none()
                     && self.menu.is_none()
                 {
@@ -1848,6 +1987,7 @@ impl App {
                 }
                 if self.save_as.take().is_none()
                     && self.open_path.take().is_none()
+                    && self.explorer_prompt.take().is_none()
                     && self.vsix.take().is_none()
                     && self.branch_input.take().is_none()
                     && !self.close_palette()
@@ -1885,6 +2025,13 @@ impl App {
                 Task::none()
             }
             Message::OpenPathSubmit => self.submit_open_path(),
+            Message::ExplorerPromptInput(name) => {
+                if let Some((_, typed)) = &mut self.explorer_prompt {
+                    *typed = name;
+                }
+                Task::none()
+            }
+            Message::ExplorerPromptSubmit => self.submit_explorer_prompt(),
             Message::ThemesLoaded(installed) => self.open_theme_picker(installed),
             Message::IconThemesLoaded(installed) => self.open_icon_theme_picker(installed),
             Message::IconThemeLoaded(entry, result, save) => {
@@ -2850,7 +2997,10 @@ impl App {
             Message::Paste(Some(text)) => self.run(Command::InsertText(text)),
             Message::Paste(None) => Task::none(),
             Message::Action(action) => self.perform(action),
-            Message::OpenFile(path) => self.open(&path),
+            Message::OpenFile(path) => {
+                self.explorer_target = Some(path.clone());
+                self.open(&path)
+            }
             Message::OpenAt(path, line, col) => {
                 let opened = self.open(&path);
                 let Some(tab) = self.workspace.active_mut() else {
@@ -2875,6 +3025,7 @@ impl App {
             }
             Message::ToggleDir(dir) => {
                 self.explorer.toggle(&dir);
+                self.explorer_target = Some(dir);
                 Task::none()
             }
             Message::ActivateTab(group, id) => {
@@ -3033,6 +3184,57 @@ impl App {
                 operation::focus(OPEN_PATH_INPUT_ID)
             }
             Action::OpenRecent => self.open_recent(),
+            Action::ExplorerNewFile | Action::ExplorerNewFolder => {
+                let target = self.explorer_selection();
+                let dir = if target.is_dir() {
+                    target
+                } else {
+                    target
+                        .parent()
+                        .map_or_else(|| self.root(), Path::to_path_buf)
+                };
+                let op = if action == Action::ExplorerNewFile {
+                    ExplorerOp::NewFile(dir)
+                } else {
+                    ExplorerOp::NewFolder(dir)
+                };
+                self.palette = None;
+                self.explorer_prompt = Some((op, String::new()));
+                operation::focus(EXPLORER_INPUT_ID)
+            }
+            Action::ExplorerRename => {
+                let target = self.explorer_selection();
+                if target == self.root() {
+                    return Task::none();
+                }
+                let name = target
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                self.palette = None;
+                self.explorer_prompt = Some((ExplorerOp::Rename(target), name));
+                operation::focus(EXPLORER_INPUT_ID)
+            }
+            Action::ExplorerDelete => {
+                self.delete_selection();
+                Task::none()
+            }
+            Action::ExplorerCollapse => {
+                self.explorer.collapse_all();
+                Task::none()
+            }
+            Action::CopyPath | Action::CopyRelativePath => {
+                let Some(path) = self.workspace.active().and_then(|t| t.path()) else {
+                    return Task::none();
+                };
+                let shown = match action {
+                    Action::CopyRelativePath => {
+                        path.strip_prefix(self.explorer.root()).unwrap_or(path)
+                    }
+                    _ => path,
+                };
+                iced::clipboard::write(shown.display().to_string())
+            }
             Action::CloseAllEditors => {
                 let mut task = Task::none();
                 for g in (0..self.groups.len()).rev() {
@@ -6326,6 +6528,23 @@ impl App {
                 .on_submit(Message::SaveAsSubmit);
             return prompt_overlay(base, "Save As (Enter to save, Esc to cancel)", input);
         }
+        if let Some((op, name)) = &self.explorer_prompt {
+            let (placeholder, title) = match op {
+                ExplorerOp::NewFile(_) => (
+                    "File name (a/b.rs makes folders too)",
+                    "New File (Enter to create, Esc to cancel)",
+                ),
+                ExplorerOp::NewFolder(_) => {
+                    ("Folder name", "New Folder (Enter to create, Esc to cancel)")
+                }
+                ExplorerOp::Rename(_) => ("New name", "Rename (Enter to rename, Esc to cancel)"),
+            };
+            let input = text_input(placeholder, name)
+                .id(EXPLORER_INPUT_ID)
+                .on_input(Message::ExplorerPromptInput)
+                .on_submit(Message::ExplorerPromptSubmit);
+            return prompt_overlay(base, title, input);
+        }
         if let Some((folder, path)) = &self.open_path {
             let (placeholder, title) = if *folder {
                 (
@@ -6854,6 +7073,7 @@ impl App {
                         self.file_icons(),
                         Message::ToggleDir,
                         Message::OpenFile,
+                        self.explorer_actions(),
                     ),
                     self.timeline_view(),
                 ]
@@ -7604,6 +7824,33 @@ impl App {
             }
             None => self.empty_editor(),
         }
+    }
+
+    /// New File, New Folder and Collapse Folders, at the right of the
+    /// Explorer's folder row, as in VS Code.
+    fn explorer_actions(&self) -> Element<'_, Message> {
+        let action = |glyph: char, action: Action, tip: &str| {
+            let b = button(icon(glyph, 16).color(theme::colors().sidebar_fg))
+                .padding([1, 3])
+                .on_press(Message::Action(action))
+                .style(|_, status| theme::flat(false, status, theme::colors().sidebar_fg));
+            tip_button(b.into(), tip.to_string())
+        };
+        row![
+            action(glyph::NEW_FILE, Action::ExplorerNewFile, "New File..."),
+            action(
+                glyph::NEW_FOLDER,
+                Action::ExplorerNewFolder,
+                "New Folder..."
+            ),
+            action(
+                glyph::COLLAPSE_ALL,
+                Action::ExplorerCollapse,
+                "Collapse Folders in Explorer"
+            ),
+        ]
+        .spacing(2)
+        .into()
     }
 
     /// The rendered Markdown or SVG of `tab`.
@@ -8374,6 +8621,16 @@ enum QuickPick {
     /// Open Recent: the folders, in the order shown.
     Recent(Vec<PathBuf>),
     Stashes(StashPick, Vec<verdigris_application::Stash>),
+}
+
+/// The Explorer's prompts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ExplorerOp {
+    /// In this folder.
+    NewFile(PathBuf),
+    NewFolder(PathBuf),
+    /// This file or folder.
+    Rename(PathBuf),
 }
 
 /// What a picked stash is for.
@@ -10346,6 +10603,61 @@ mod tests {
         LocalFs.write_atomic(&path, b"saved").unwrap();
         let batch = rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
         assert!(batch.contains(&path), "{batch:?}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn explorer_creates_renames_and_deletes() {
+        let (dir, mut app) = preview_dir("fileops");
+        let prompt = |app: &mut App, action, name: &str| {
+            let _ = app.update(Message::Action(action));
+            let _ = app.update(Message::ExplorerPromptInput(name.into()));
+            let _ = app.view();
+            let _ = app.update(Message::ExplorerPromptSubmit);
+        };
+        // New File in the root (nothing selected): created, listed, opened.
+        prompt(&mut app, Action::ExplorerNewFile, "src/main.rs");
+        let file = dir.join("src/main.rs");
+        assert!(file.is_file() && app.explorer.lists(&file));
+        assert_eq!(app.workspace.active().unwrap().title(), "main.rs");
+        // A name that leaves the folder, or one that exists, is refused.
+        prompt(&mut app, Action::ExplorerNewFile, "../escape.rs");
+        assert!(app.explorer_prompt.is_some() && !dir.join("../escape.rs").exists());
+        let _ = app.update(Message::ExplorerPromptInput("main.rs".into()));
+        let _ = app.update(Message::ExplorerPromptSubmit);
+        assert!(app.message.contains("already exists"), "{}", app.message);
+        let _ = app.update(Message::Escape);
+        // New Folder next to the selected file.
+        prompt(&mut app, Action::ExplorerNewFolder, "util");
+        assert!(dir.join("src/util").is_dir());
+        // Rename the open file: the tab follows.
+        app.explorer_target = Some(file.clone());
+        let _ = app.update(Message::Action(Action::ExplorerRename));
+        assert_eq!(
+            app.explorer_prompt.as_ref().unwrap().1,
+            "main.rs",
+            "prefilled"
+        );
+        let _ = app.update(Message::ExplorerPromptInput("lib.rs".into()));
+        let _ = app.update(Message::ExplorerPromptSubmit);
+        let renamed = dir.join("src/lib.rs");
+        assert!(renamed.is_file() && !file.exists());
+        assert_eq!(
+            app.workspace.active().unwrap().path(),
+            Some(renamed.as_path())
+        );
+        // Delete asks first, then deletes; the open tab says "(deleted)".
+        let _ = app.update(Message::Action(Action::ExplorerDelete));
+        assert!(renamed.exists() && app.message.contains("again to confirm"));
+        let _ = app.update(Message::Action(Action::ExplorerDelete));
+        assert!(!renamed.exists());
+        assert!(app.workspace.active().unwrap().is_deleted());
+        // The workspace folder itself is never deleted.
+        app.explorer_target = Some(dir.clone());
+        let _ = app.update(Message::Action(Action::ExplorerDelete));
+        let _ = app.update(Message::Action(Action::ExplorerDelete));
+        assert!(dir.is_dir());
+        let _ = app.update(Message::Action(Action::ExplorerCollapse));
         let _ = std::fs::remove_dir_all(dir);
     }
 

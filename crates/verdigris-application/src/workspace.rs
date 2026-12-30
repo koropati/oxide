@@ -298,6 +298,25 @@ impl Workspace {
         Ok(())
     }
 
+    /// `from` was renamed or moved to `to`: tabs of it, or of files inside it,
+    /// follow. Returns how many did.
+    pub fn moved(&mut self, from: &Path, to: &Path) -> usize {
+        let mut n = 0;
+        for tab in &mut self.tabs {
+            let Some(rest) = tab.path.as_deref().and_then(|p| p.strip_prefix(from).ok()) else {
+                continue;
+            };
+            let new = if rest.as_os_str().is_empty() {
+                to.to_path_buf()
+            } else {
+                to.join(rest)
+            };
+            tab.path = Some(new);
+            n += 1;
+        }
+        n
+    }
+
     /// `path` changed on disk: bring its tab up to date, unless the tab has
     /// unsaved changes (VS Code asks on save then; here the tab keeps its text).
     // LIMIT: keeps the tab's line ending and BOM setting from when it was opened.
@@ -414,6 +433,27 @@ mod tests {
 
     fn titles(w: &Workspace) -> Vec<String> {
         w.tabs().iter().map(Tab::title).collect()
+    }
+
+    #[test]
+    fn tabs_follow_a_renamed_file_or_folder() {
+        let fs = fs_with(&[("d/a.rs", "a"), ("d/sub/b.rs", "b"), ("dd.rs", "c")]);
+        let mut w = Workspace::default();
+        for p in ["d/a.rs", "d/sub/b.rs", "dd.rs"] {
+            w.open(&fs, Path::new(p)).unwrap();
+        }
+        assert_eq!(w.moved(Path::new("d"), Path::new("e")), 2, "not dd.rs");
+        let paths: Vec<_> = w
+            .tabs()
+            .iter()
+            .map(|t| t.path().unwrap().to_path_buf())
+            .collect();
+        assert_eq!(
+            paths,
+            [PathBuf::from("e/a.rs"), "e/sub/b.rs".into(), "dd.rs".into()]
+        );
+        assert_eq!(w.moved(Path::new("dd.rs"), Path::new("x.rs")), 1);
+        assert_eq!(w.tabs()[2].title(), "x.rs");
     }
 
     #[test]

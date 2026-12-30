@@ -23,6 +23,44 @@ impl FileSystem for LocalFs {
         fs::read(path)
     }
 
+    fn create_file(&self, path: &Path) -> io::Result<()> {
+        if let Some(dir) = path.parent() {
+            fs::create_dir_all(dir)?;
+        }
+        fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path)
+            .map(drop)
+    }
+
+    fn create_dir(&self, path: &Path) -> io::Result<()> {
+        if fs::symlink_metadata(path).is_ok() {
+            return Err(io::ErrorKind::AlreadyExists.into());
+        }
+        fs::create_dir_all(path)
+    }
+
+    fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
+        // fs::rename would replace an existing file on Unix: never do that.
+        if fs::symlink_metadata(to).is_ok() {
+            return Err(io::ErrorKind::AlreadyExists.into());
+        }
+        if let Some(dir) = to.parent() {
+            fs::create_dir_all(dir)?;
+        }
+        fs::rename(from, to)
+    }
+
+    fn remove(&self, path: &Path) -> io::Result<()> {
+        // A link to a folder is removed itself, never what it points to.
+        if fs::symlink_metadata(path)?.is_dir() {
+            fs::remove_dir_all(path)
+        } else {
+            fs::remove_file(path)
+        }
+    }
+
     fn list_dir(&self, dir: &Path) -> io::Result<Vec<DirEntry>> {
         // read_dir first: its io::Error keeps the real kind (NotFound, PermissionDenied).
         let children = fs::read_dir(dir)?;
@@ -177,6 +215,33 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn create_rename_and_remove_never_clobber() {
+        let t = TempDir::new("ops");
+        let fs = LocalFs;
+        let a = t.0.join("sub/a.rs");
+        fs.create_file(&a).unwrap();
+        assert_eq!(fs.read(&a).unwrap(), b"", "parents made, empty file");
+        fs::write(&a, "keep").unwrap();
+        assert!(
+            fs.create_file(&a).is_err(),
+            "an existing file is not emptied"
+        );
+        fs.create_dir(&t.0.join("d/e")).unwrap();
+        assert!(fs.create_dir(&t.0.join("d")).is_err());
+        let b = t.0.join("b.rs");
+        fs::write(&b, "other").unwrap();
+        assert!(fs.rename(&a, &b).is_err(), "never replaces the target");
+        assert_eq!(fs::read_to_string(&b).unwrap(), "other");
+        fs.rename(&a, &t.0.join("moved/c.rs")).unwrap();
+        assert_eq!(fs::read_to_string(t.0.join("moved/c.rs")).unwrap(), "keep");
+        fs.rename(&t.0.join("d"), &t.0.join("d2")).unwrap();
+        fs.remove(&t.0.join("d2")).unwrap();
+        fs.remove(&b).unwrap();
+        assert!(fs.remove(&b).is_err(), "already gone");
+        assert_eq!(t.entries(), ["moved", "sub"]);
     }
 
     #[test]
