@@ -57,7 +57,7 @@ use verdigris_application::{
     Commit, CompletionItem, Diagnostic, DiffLine, DiffLineKind, LanguageClient as _, LanguageEvent,
     RepoStatus, Revision, Severity, SignatureHelp, TextEdit, apply_text_edits, commit_staged,
     next_problem, problem_counts, problems, rank_completions, triggers_completion, unified_diff,
-    word_before_cursor,
+    word_before_cursor, word_completions,
 };
 use verdigris_extensions::{
     IconTheme, IconThemeEntry, Settings as UserSettings, ThemeEntry, ThemeKind, ThemeSource,
@@ -4803,7 +4803,25 @@ impl App {
             && let Some(tab) = self.workspace.active()
         {
             let (anchor, _) = word_before_cursor(tab.doc());
-            if let Some((client, path, pos)) = self.active_client() {
+            let words = (self.prefs.word_suggestions && self.active_client().is_none())
+                .then(|| {
+                    let tab = self.workspace.active()?;
+                    let path = tab.path().map_or_else(PathBuf::new, Path::to_path_buf);
+                    Some((path, word_completions(tab.doc(), anchor)))
+                })
+                .flatten();
+            if let Some((path, items)) = words {
+                // No language server: VS Code's word-based suggestions.
+                if self.completion.as_ref().is_none_or(|c| c.anchor != anchor) {
+                    self.completion = Some(CompletionPopup {
+                        path,
+                        anchor,
+                        items,
+                        loaded: true,
+                        ..CompletionPopup::default()
+                    });
+                }
+            } else if let Some((client, path, pos)) = self.active_client() {
                 let request = client.completion(&path, pos);
                 match &mut self.completion {
                     // Keep showing the old list until the new one arrives.
@@ -4827,7 +4845,7 @@ impl App {
             return;
         };
         let (anchor, typed) = word_before_cursor(tab.doc());
-        if tab.path() != Some(c.path.as_path()) || anchor != c.anchor {
+        if tab.path().unwrap_or(Path::new("")) != c.path || anchor != c.anchor {
             self.completion = None;
             return;
         }
@@ -10961,6 +10979,38 @@ mod tests {
         LocalFs.write_atomic(&path, b"saved").unwrap();
         let batch = rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
         assert!(batch.contains(&path), "{batch:?}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn word_suggestions_without_a_language_server() {
+        let (dir, mut app, _) = split_app("words", &[("notes.txt", "alphabet soup\n")]);
+        let _ = app.update(Message::Action(Action::SelectAll));
+        let end = app.workspace.active().unwrap().doc().buffer().len_chars();
+        let _ = app.run(Command::SetCursor(end));
+        for c in ["a", "l"] {
+            press(
+                &mut app,
+                Key::Character(c.into()),
+                Modifiers::empty(),
+                Some(c),
+            );
+        }
+        let c = app.completion.as_ref().expect("suggestions");
+        let shown: Vec<&str> = c.shown.iter().map(|&i| c.items[i].label.as_str()).collect();
+        assert_eq!(shown, ["alphabet"]);
+        let _ = app.view();
+        press(&mut app, Key::Named(Named::Enter), Modifiers::empty(), None);
+        assert_eq!(text_of(&app), "alphabet soup\nalphabet");
+        // Turned off: nothing is suggested.
+        app.write_settings(&[("editor.wordBasedSuggestions", Some(Value::from("off")))]);
+        press(
+            &mut app,
+            Key::Character("s".into()),
+            Modifiers::empty(),
+            Some("s"),
+        );
+        assert!(app.completion.is_none());
         let _ = std::fs::remove_dir_all(dir);
     }
 

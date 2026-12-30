@@ -27,7 +27,7 @@ pub use language::{
     CodeAction, CompletionItem, CompletionKind, Completions, Diagnostic, DocumentSymbol,
     LanguageClient, LanguageEvent, Location, Severity, SignatureHelp, TextEdit, WorkspaceSymbol,
     apply_text_edits, next_problem, problem_counts, problems, rank_completions,
-    triggers_completion, word_before_cursor,
+    triggers_completion, word_before_cursor, word_completions,
 };
 pub use line_diff::{
     DiffLine, DiffLineKind, LineChange, LineChangeKind, line_changes, quick_diff, unified_diff,

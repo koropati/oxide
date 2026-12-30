@@ -55,7 +55,8 @@ Brand assets and guidelines: [docs/brand](docs/brand/README.md).
   workspace Search and Replace (with Match Case, Whole Word and regex), Markdown and image previews, an integrated terminal, Settings
   (Ctrl+,, with a folder's `.vscode/settings.json` applied over yours), window zoom (Ctrl+= / Ctrl+-, `window.zoomLevel`) and sessions restored per folder, unsaved
   changes and untitled files included (hot exit).
-- **Languages:** tree-sitter highlighting, and through language servers: diagnostics (F8 / Shift+F8
+- **Languages:** tree-sitter highlighting, word-based suggestions in any file, and through language
+  servers: diagnostics (F8 / Shift+F8
   walks them across files, Alt+F8 within one), completion,
   hover, signature help, Go to Definition, references, symbols in the file (Ctrl+Shift+O) and the
   workspace (Ctrl+T), Quick Fix and refactorings (Ctrl+.), rename and formatting (also on save with
