@@ -96,6 +96,8 @@ pub struct DocumentSymbol {
     pub kind: CompletionKind,
     /// Where its name is.
     pub pos: LineCol,
+    /// All of it (e.g. a function from its doc comment to its closing brace).
+    pub range: Range<LineCol>,
     /// Nesting: 0 for top-level items, 1 for their members...
     pub depth: usize,
 }
@@ -328,6 +330,29 @@ pub fn problems(all: &HashMap<PathBuf, Vec<Diagnostic>>) -> Vec<(&Path, &Diagnos
     list
 }
 
+/// The symbols around `at`, outermost first: what the breadcrumbs show
+/// after the file name (`impl Palette › items`), as indices into `symbols`.
+pub fn symbol_path(symbols: &[DocumentSymbol], at: LineCol) -> Vec<usize> {
+    let key = |p: LineCol| (p.line, p.col);
+    let mut path: Vec<usize> = symbols
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| key(s.range.start) <= key(at) && key(at) <= key(s.range.end))
+        .map(|(i, _)| i)
+        .collect();
+    // Parents come first in a depth-first outline; a flat list nests by range.
+    path.sort_by_key(|&i| {
+        let s = &symbols[i];
+        (
+            s.depth,
+            std::cmp::Reverse(key(s.range.end)),
+            key(s.range.start),
+        )
+    });
+    path.dedup_by_key(|&mut i| (symbols[i].depth, key(symbols[i].range.start)));
+    path
+}
+
 /// Go to Next/Previous Problem: the problem after (or before) `at` in `file`,
 /// in Problems panel order, wrapping around; only `file`'s unless `in_files`
 /// (F8), where the next file's first problem follows the last of this one.
@@ -359,6 +384,45 @@ pub fn next_problem<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn symbol_path_is_the_nesting_at_a_position() {
+        let at = |line, col| LineCol { line, col };
+        let sym = |name: &str, depth, from: usize, to: usize| DocumentSymbol {
+            name: name.into(),
+            detail: None,
+            kind: CompletionKind::Function,
+            pos: at(from, 4),
+            range: at(from, 0)..at(to, 1),
+            depth,
+        };
+        let outline = [
+            sym("impl S", 0, 0, 9),
+            sym("a", 1, 1, 3),
+            sym("b", 1, 5, 8),
+            sym("free", 0, 11, 12),
+        ];
+        let names = |p: Vec<usize>| {
+            p.into_iter()
+                .map(|i| outline[i].name.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(names(symbol_path(&outline, at(6, 2))), ["impl S", "b"]);
+        assert_eq!(
+            names(symbol_path(&outline, at(4, 0))),
+            ["impl S"],
+            "between methods"
+        );
+        assert!(symbol_path(&outline, at(10, 0)).is_empty());
+        // A flat list (all depth 0) nests by range.
+        let flat = [sym("b", 0, 5, 8), sym("impl S", 0, 0, 9)];
+        let names = |p: Vec<usize>| {
+            p.into_iter()
+                .map(|i| flat[i].name.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(names(symbol_path(&flat, at(6, 0))), ["impl S", "b"]);
+    }
 
     #[test]
     fn next_problem_in_file_and_across_files() {

@@ -427,6 +427,7 @@ mod tests {
             detail: None,
             kind: CompletionKind::Function,
             pos: LineCol { line, col: 4 },
+            range: LineCol { line, col: 0 }..LineCol { line, col: 99 },
             depth,
         };
         let mut p = Palette::new("@", None);
