@@ -334,6 +334,11 @@ struct TermPane {
 enum Action {
     NewFile,
     NewWindow,
+    CloseAllEditors,
+    CloseOtherEditors,
+    CloseEditorsToRight,
+    CloseSavedEditors,
+    ReopenClosedEditor,
     OpenFile,
     OpenFolder,
     OpenRecent,
@@ -463,7 +468,21 @@ fn adds_cursor(m: Modifiers) -> bool {
     }
 }
 
-const PALETTE_ONLY: [(&str, Action); 16] = [
+const PALETTE_ONLY: [(&str, Action); 21] = [
+    ("View: Close All Editors", Action::CloseAllEditors),
+    (
+        "View: Close Other Editors in Group",
+        Action::CloseOtherEditors,
+    ),
+    (
+        "View: Close Editors to the Right in Group",
+        Action::CloseEditorsToRight,
+    ),
+    (
+        "View: Close Saved Editors in Group",
+        Action::CloseSavedEditors,
+    ),
+    ("View: Reopen Closed Editor", Action::ReopenClosedEditor),
     ("Quick Fix...", Action::QuickFix),
     ("Transform to Uppercase", Action::UpperCase),
     ("Transform to Lowercase", Action::LowerCase),
@@ -707,6 +726,7 @@ fn shortcut_action(key: &Key, m: Modifiers) -> Option<Action> {
             match (c.to_lowercase().as_str(), m.shift()) {
                 ("n", false) => Some(Action::NewFile),
                 ("n", true) => Some(Action::NewWindow),
+                ("t", true) => Some(Action::ReopenClosedEditor),
                 ("o", false) => Some(Action::OpenFile),
                 ("r", false) => Some(Action::OpenRecent),
                 ("s", false) => Some(Action::Save),
@@ -929,6 +949,8 @@ struct App {
     /// Tab whose unsaved changes the user was warned about; closing it again discards them.
     /// The tab (id) whose unsaved changes a second close discards.
     pending_discard: Option<u64>,
+    /// Files closed, latest last, with their cursors: Reopen Closed Editor.
+    closed: Vec<(PathBuf, LineCol)>,
     /// Editor groups (VS Code's splits); `focused` shows the workspace's active
     /// tab and owns `top`/`height`, the others keep their own.
     groups: Vec<Group>,
@@ -1288,6 +1310,7 @@ impl App {
             output: Vec::new(),
             message: String::new(),
             pending_discard: None,
+            closed: Vec::new(),
             groups: vec![Group::default()],
             focused: 0,
             split: SplitAxis::Right,
@@ -2927,6 +2950,36 @@ impl App {
                 operation::focus(OPEN_PATH_INPUT_ID)
             }
             Action::OpenRecent => self.open_recent(),
+            Action::CloseAllEditors => {
+                let mut task = Task::none();
+                for g in (0..self.groups.len()).rev() {
+                    task = self.close_tabs(g, |_, _| true);
+                }
+                task
+            }
+            Action::CloseOtherEditors => {
+                let active = self.groups.get(self.focused).and_then(|g| g.active);
+                self.close_tabs(self.focused, |_, id| Some(id) != active)
+            }
+            Action::CloseEditorsToRight => {
+                let g = self.groups.get(self.focused);
+                let at = g
+                    .and_then(|g| g.tabs.iter().position(|t| Some(*t) == g.active))
+                    .unwrap_or(usize::MAX);
+                self.close_tabs(self.focused, |pos, _| pos > at)
+            }
+            Action::CloseSavedEditors => self.close_tabs(self.focused, |_, _| true),
+            Action::ReopenClosedEditor => {
+                let Some((path, at)) = self.closed.pop() else {
+                    return Task::none();
+                };
+                let task = self.open(&path);
+                if let Some(tab) = self.workspace.active_mut() {
+                    let pos = tab.doc().buffer().char_at(at);
+                    let _ = execute(tab.doc_mut(), Command::SetCursor(pos));
+                }
+                Task::batch([task, self.reveal_cursor()])
+            }
             Action::Save => self.save(),
             Action::OpenSettings => self.open_settings(),
             Action::OpenSettingsJson => self.open_settings_json(),
@@ -4915,11 +4968,23 @@ impl App {
             .any(|(i, g)| i != group && g.tabs.contains(&id));
         if !elsewhere && let Some(index) = self.workspace.index_of(id) {
             let discard = self.pending_discard == Some(id);
-            let title = self.workspace.tabs()[index].title();
+            let tab = &self.workspace.tabs()[index];
+            let title = tab.title();
+            let closing = tab.path().map(|p| {
+                let doc = tab.doc();
+                let head = doc.selections().as_slice().last().map_or(0, |s| s.head);
+                (p.to_path_buf(), doc.buffer().line_col(head))
+            });
             match self.workspace.close(index, discard) {
                 Close::Closed => {
                     self.pending_discard = None;
                     self.message.clear();
+                    if let Some(path) = closing {
+                        self.closed.retain(|(p, _)| *p != path.0);
+                        self.closed.push(path);
+                        let excess = self.closed.len().saturating_sub(20);
+                        self.closed.drain(..excess);
+                    }
                     // Versions restart when a file is reopened, so a closed file's
                     // cached colors could match a different text later: drop them.
                     let tabs = self.workspace.tabs();
@@ -4948,6 +5013,32 @@ impl App {
             self.show_group_tab();
         }
         self.reset_scroll()
+    }
+
+    /// Close the tabs of `group` that `pick` (position, id) chooses; tabs with
+    /// unsaved changes stay open and are counted in the status bar.
+    // LIMIT: VS Code asks to save each unsaved one; here they are kept.
+    fn close_tabs(&mut self, group: usize, pick: impl Fn(usize, u64) -> bool) -> Task<Message> {
+        let Some(g) = self.groups.get(group) else {
+            return Task::none();
+        };
+        let ws = &self.workspace;
+        let dirty = |id: u64| ws.index_of(id).is_some_and(|i| ws.tabs()[i].is_dirty());
+        let (kept, ids): (Vec<u64>, Vec<u64>) = g
+            .tabs
+            .iter()
+            .enumerate()
+            .filter(|&(pos, &id)| pick(pos, id))
+            .map(|(_, &id)| id)
+            .partition(|&id| dirty(id));
+        let mut task = Task::none();
+        for id in ids {
+            task = self.close_tab(group, id);
+        }
+        if !kept.is_empty() {
+            self.message = format!("{} unsaved editor(s) kept open", kept.len());
+        }
+        task
     }
 
     /// Makes the workspace's active tab the focused group's.
@@ -7122,7 +7213,11 @@ impl App {
                     theme::colors().tab_inactive_bg
                 })
             });
-            tabs = tabs.push(mouse_area(cell).on_press(Message::ActivateTab(group, id)));
+            tabs = tabs.push(
+                mouse_area(cell)
+                    .on_press(Message::ActivateTab(group, id))
+                    .on_middle_press(Message::CloseTab(group, id)),
+            );
         }
         // VS Code's editor actions at the tab bar's right end.
         let mut actions = row![].spacing(2).padding([0, 6]).align_y(Alignment::Center);
@@ -10038,6 +10133,49 @@ mod tests {
         LocalFs.write_atomic(&path, b"saved").unwrap();
         let batch = rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
         assert!(batch.contains(&path), "{batch:?}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn close_groups_of_editors_and_reopen_closed_ones() {
+        let files = [("a.rs", "a"), ("b.rs", "b"), ("c.rs", "c"), ("d.rs", "d")];
+        let (dir, mut app, ids) = split_app("closeall", &files);
+        let titles =
+            |app: &App| -> Vec<String> { app.workspace.tabs().iter().map(|t| t.title()).collect() };
+        // c has unsaved changes; b is active.
+        let _ = app.update(Message::ActivateTab(0, ids[2]));
+        let _ = app.run(Command::InsertText("!".into()));
+        let _ = app.update(Message::ActivateTab(0, ids[1]));
+        let _ = app.update(Message::Action(Action::CloseEditorsToRight));
+        assert_eq!(titles(&app), ["a.rs", "b.rs", "c.rs"], "c is unsaved: kept");
+        assert!(app.message.contains("1 unsaved"));
+        let _ = app.update(Message::Action(Action::CloseOtherEditors));
+        assert_eq!(titles(&app), ["b.rs", "c.rs"]);
+        // Reopen brings back the latest closed first, at its cursor.
+        assert_eq!(
+            shortcut_action(
+                &Key::Character("T".into()),
+                Modifiers::COMMAND | Modifiers::SHIFT
+            ),
+            Some(Action::ReopenClosedEditor)
+        );
+        let _ = app.update(Message::Action(Action::ReopenClosedEditor));
+        assert_eq!(app.workspace.active().unwrap().title(), "a.rs");
+        let _ = app.update(Message::Action(Action::ReopenClosedEditor));
+        assert_eq!(app.workspace.active().unwrap().title(), "d.rs");
+        let _ = app.update(Message::Action(Action::CloseSavedEditors));
+        assert_eq!(titles(&app), ["c.rs"]);
+        let _ = app.update(Message::Action(Action::CloseAllEditors));
+        assert_eq!(titles(&app), ["c.rs"], "still unsaved");
+        // Middle click closes a tab like its close button.
+        let c = app.workspace.active().unwrap().id();
+        let _ = app.update(Message::CloseTab(0, c));
+        let _ = app.update(Message::CloseTab(0, c));
+        assert!(
+            app.workspace.tabs().is_empty(),
+            "discarded on the second close"
+        );
+        let _ = app.view();
         let _ = std::fs::remove_dir_all(dir);
     }
 
