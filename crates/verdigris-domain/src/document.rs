@@ -61,6 +61,8 @@ pub struct Document {
     open_group: Option<UndoGroup>,
     /// Bumped by every text change (edit, undo, redo); compare to detect unsaved work.
     version: u64,
+    /// Folded regions (code folding), sorted by start; see [`Document::folds`].
+    folds: Vec<std::ops::Range<usize>>,
 }
 
 impl Document {
@@ -74,6 +76,7 @@ impl Document {
             bom: false,
             open_group: None,
             version: 0,
+            folds: Vec::new(),
         }
     }
 
@@ -122,6 +125,42 @@ impl Document {
 
     pub fn selections(&self) -> &Selections {
         &self.selections
+    }
+
+    /// Folded regions, as char ranges that follow every edit, undo and redo.
+    /// Each runs from the end of its first line's text to the end of its last
+    /// line's, so what it covers (the line breaks and lines after the first)
+    /// is what is hidden. Sorted by start; nested folds may overlap.
+    pub fn folds(&self) -> &[std::ops::Range<usize>] {
+        &self.folds
+    }
+
+    /// Replace the folded regions; empty or out-of-bounds ones are dropped.
+    pub fn set_folds(&mut self, mut folds: Vec<std::ops::Range<usize>>) {
+        let len = self.buffer.len_chars();
+        folds.retain(|r| r.start < r.end && r.end <= len);
+        folds.sort_by_key(|r| (r.start, std::cmp::Reverse(r.end)));
+        folds.dedup();
+        self.folds = folds;
+    }
+
+    /// Move the folds through edits applied in order (the text already holds
+    /// them all); one that shrinks to nothing goes.
+    fn map_folds<'t>(&mut self, edits: impl IntoIterator<Item = &'t Transaction>) {
+        if self.folds.is_empty() {
+            return;
+        }
+        let mut points: Vec<usize> = self.folds.iter().flat_map(|r| [r.start, r.end]).collect();
+        for tx in edits {
+            tx.map_many(&mut points);
+        }
+        let folds = points
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&[a, b]| a..b)
+            .collect();
+        self.set_folds(folds);
     }
 
     pub fn set_selections(&mut self, selections: Selections) -> Result<()> {
@@ -177,6 +216,7 @@ impl Document {
             };
         }
         let inverse = self.buffer.apply(&tx)?;
+        self.map_folds([&tx]);
         let after = match after {
             Some(after) if after.max_offset() > self.buffer.len_chars() => {
                 let (offset, len) = (after.max_offset(), self.buffer.len_chars());
@@ -216,7 +256,9 @@ impl Document {
             buffer.apply(inverse)?;
         }
         self.buffer = buffer;
+        let steps: Vec<Transaction> = rev.steps.iter().rev().map(|(_, i)| i.clone()).collect();
         self.selections = rev.before.clone();
+        self.map_folds(&steps);
         self.open_group = None;
         self.redo.extend(self.undo.pop());
         self.version += 1;
@@ -233,7 +275,9 @@ impl Document {
             buffer.apply(forward)?;
         }
         self.buffer = buffer;
+        let steps: Vec<Transaction> = rev.steps.iter().map(|(f, _)| f.clone()).collect();
         self.selections = rev.after.clone();
+        self.map_folds(&steps);
         self.open_group = None;
         self.undo.extend(self.redo.pop());
         self.version += 1;
@@ -245,6 +289,41 @@ impl Document {
 mod tests {
     use super::*;
     use crate::Edit;
+
+    #[test]
+    fn folds_follow_edits_undo_and_redo() {
+        let one = |r: std::ops::Range<usize>| vec![r];
+        let mut d = Document::new("a {\n  b\n}\nc");
+        d.set_folds(vec![3..7, 9..9, 99..120]);
+        assert_eq!(
+            d.folds(),
+            one(3..7),
+            "empty and out-of-bounds folds are dropped"
+        );
+        // Typing above moves it.
+        d.apply(Transaction::new(vec![Edit::insert(0, "x")]).unwrap())
+            .unwrap();
+        assert_eq!(d.folds(), one(4..8));
+        // Grouped typing at the document's end, undone in one step: the fold stays.
+        d.set_folds(vec![4..8, 10..12]);
+        d.set_selections(Selections::single(Selection::cursor(12)))
+            .unwrap();
+        for c in ["1", "2", "3"] {
+            let at = d.buffer().len_chars();
+            let tx = Transaction::new(vec![Edit::insert(at, c)]).unwrap();
+            d.apply_grouped(tx, UndoGroup::Typing).unwrap();
+        }
+        assert_eq!(d.folds(), [4..8, 10..15]);
+        d.undo().unwrap();
+        assert_eq!(d.folds(), [4..8, 10..12]);
+        d.redo().unwrap();
+        assert_eq!(d.folds(), [4..8, 10..15]);
+        // Deleting what a fold covers removes it.
+        let all = d.buffer().len_chars();
+        d.apply(Transaction::new(vec![Edit::delete(3..all)]).unwrap())
+            .unwrap();
+        assert!(d.folds().is_empty());
+    }
 
     #[test]
     fn undo_redo_restores_text_and_cursors() {

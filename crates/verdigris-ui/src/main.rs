@@ -48,8 +48,8 @@ use verdigris_application::VersionControl as _;
 use verdigris_application::{
     Case, Close, Command, FindOptions, Highlighted, LineChange, LineCol, LineEnding, MAX_FILES,
     Reload, SearchHit, Workspace, child_path, copy_text, cut, execute, expand_replacement,
-    find_in_document, highlight_window, quick_diff, replace_in_document, replace_in_file, search,
-    workspace_files,
+    find_in_document, highlight_window, quick_diff, region_at, replace_in_document,
+    replace_in_file, search, workspace_files,
 };
 use verdigris_application::{ChatMessage, Role, StashOp, SyncOp};
 use verdigris_application::{
@@ -419,6 +419,10 @@ enum Action {
     SortLinesAscending,
     SortLinesDescending,
     JoinLines,
+    Fold,
+    Unfold,
+    FoldAll,
+    UnfoldAll,
     ZoomIn,
     ZoomOut,
     ZoomReset,
@@ -491,7 +495,9 @@ fn adds_cursor(m: Modifiers) -> bool {
     }
 }
 
-const PALETTE_ONLY: [(&str, Action); 38] = [
+const PALETTE_ONLY: [(&str, Action); 40] = [
+    ("Fold All", Action::FoldAll),
+    ("Unfold All", Action::UnfoldAll),
     (
         "Go to Next Problem in File (Error, Warning, Info)",
         Action::Problem {
@@ -651,6 +657,8 @@ fn menu_items(menu: Menu) -> &'static [(&'static str, &'static str, Action)] {
             ),
             ("Toggle Panel", "J", Action::TogglePanel),
             ("Toggle Status Bar", "", Action::ToggleStatusBar),
+            ("Fold", "Shift+[", Action::Fold),
+            ("Unfold", "Shift+]", Action::Unfold),
             ("Zoom In", "=", Action::ZoomIn),
             ("Zoom Out", "-", Action::ZoomOut),
             ("Reset Zoom", "", Action::ZoomReset),
@@ -839,6 +847,9 @@ fn shortcut_action(key: &Key, m: Modifiers) -> Option<Action> {
                 ("v", true) => Some(Action::OpenPreview),
                 ("\\", false) => Some(Action::SplitRight),
                 ("\\" | "|", true) => Some(Action::JumpToBracket),
+                // Shift may turn [ and ] into { and }.
+                ("[" | "{", true) => Some(Action::Fold),
+                ("]" | "}", true) => Some(Action::Unfold),
                 // Shift may turn "=" into "+": both zoom in, as in VS Code.
                 ("=" | "+", _) => Some(Action::ZoomIn),
                 ("-", false) => Some(Action::ZoomOut),
@@ -2002,6 +2013,13 @@ impl App {
                 let Some(tab) = self.workspace.active() else {
                     return Task::none();
                 };
+                // A click in the gutter folds or unfolds the line's region.
+                if let Some(line) = editor::gutter_line(tab.doc(), point, self.editor_options())
+                    && (editor::Rows::new(tab.doc()).folded(line)
+                        || region_at(tab.doc().buffer(), line).is_some())
+                {
+                    return self.run(Command::ToggleFold(line));
+                }
                 let pos = editor::offset_at(tab.doc(), point, self.editor_options());
                 // VS Code: Alt+Click adds a cursor (Option on macOS), Shift+Click extends.
                 let cmd = if modifiers.alt() {
@@ -2942,7 +2960,8 @@ impl App {
                 };
                 let pos = tab.doc().buffer().char_at(LineCol { line, col: 0 });
                 let _ = execute(tab.doc_mut(), Command::SetCursor(pos));
-                self.top = line as f32 * self.line_height();
+                let row = editor::Rows::new(tab.doc()).row(line);
+                self.top = row as f32 * self.line_height();
                 redraw_after(operation::scroll_to(
                     editor::scroll_id(group),
                     AbsoluteOffset {
@@ -3066,9 +3085,10 @@ impl App {
                 };
                 let pos = tab.doc().buffer().char_at(LineCol { line, col });
                 let _ = execute(tab.doc_mut(), Command::SetCursor(pos));
+                let row = editor::Rows::new(tab.doc()).row(line);
                 let lh = self.line_height();
                 self.height = self.height.max(lh);
-                let y = (line as f32 * lh - self.height / 3.0).max(0.0);
+                let y = (row as f32 * lh - self.height / 3.0).max(0.0);
                 self.top = y;
                 Task::batch([
                     opened,
@@ -3408,6 +3428,10 @@ impl App {
             Action::SortLinesAscending => self.run(Command::SortLines { descending: false }),
             Action::SortLinesDescending => self.run(Command::SortLines { descending: true }),
             Action::JoinLines => self.run(Command::JoinLines),
+            Action::Fold => self.run(Command::Fold),
+            Action::Unfold => self.run(Command::Unfold),
+            Action::FoldAll => self.run(Command::FoldAll),
+            Action::UnfoldAll => self.run(Command::UnfoldAll),
             Action::Copy => match self.workspace.active() {
                 Some(tab) => iced::clipboard::write(copy_text(tab.doc())),
                 None => Task::none(),
@@ -4726,12 +4750,12 @@ impl App {
             return;
         };
         let doc = tab.doc();
-        let lines = doc.buffer().len_lines();
+        let rows = editor::Rows::new(doc).count();
         let offset = editor::offset_at(doc, point, self.editor_options());
         let word = doc.buffer().word_range_at(offset);
         // Below the last line or past a line's end is not over any word.
         let cell = editor::cell_origin(doc, word.end, self.editor_options());
-        if word.is_empty() || point.y >= lines as f32 * self.line_height() || point.x > cell.x {
+        if word.is_empty() || point.y >= rows as f32 * self.line_height() || point.x > cell.x {
             return;
         }
         let pos = doc.buffer().line_col(word.start);
@@ -5766,8 +5790,8 @@ impl App {
         let Some(last) = doc.selections().as_slice().last() else {
             return Task::none();
         };
-        let line = doc.buffer().line_col(last.head).line;
-        match editor::scroll_target(line, self.top, self.height, self.line_height()) {
+        let row = editor::Rows::new(doc).row(doc.buffer().line_col(last.head).line);
+        match editor::scroll_target(row, self.top, self.height, self.line_height()) {
             Some(y) => redraw_after(operation::scroll_to(
                 editor::scroll_id(self.focused),
                 AbsoluteOffset {
@@ -5788,12 +5812,12 @@ impl App {
         let Some(last) = doc.selections().as_slice().last() else {
             return Task::none();
         };
-        let line = doc.buffer().line_col(last.head).line;
+        let row = editor::Rows::new(doc).row(doc.buffer().line_col(last.head).line);
         let lh = self.line_height();
-        if editor::scroll_target(line, self.top, self.height, lh).is_none() {
+        if editor::scroll_target(row, self.top, self.height, lh).is_none() {
             return Task::none();
         }
-        let y = (line as f32 * lh - self.height / 2.0).max(0.0);
+        let y = (row as f32 * lh - self.height / 2.0).max(0.0);
         redraw_after(operation::scroll_to(
             editor::scroll_id(self.focused),
             AbsoluteOffset {
@@ -7781,10 +7805,7 @@ impl App {
     fn spans_for(&self, tab: &verdigris_application::Tab) -> Option<std::rc::Rc<Highlighted>> {
         let path = tab.path()?;
         let version = tab.doc().version();
-        let lines = tab.doc().buffer().len_lines();
-        let lh = self.line_height();
-        let first = ((self.top / lh).floor().max(0.0) as usize).min(lines);
-        let visible = first..(first + (self.height / lh).ceil() as usize + 2).min(lines);
+        let visible = self.visible_lines(tab, self.top, self.height);
         let mut cache = self.highlights.borrow_mut();
         if let Some((v, hl)) = cache.get(path)
             && *v == version
@@ -7802,6 +7823,28 @@ impl App {
         Some(hl)
     }
 
+    /// The lines from the first to the last in view (folded ones between included).
+    // LIMIT: syntax highlighting and bracket depths cover the lines a fold hides
+    // too, so a view of many folds highlights much of the file.
+    fn visible_lines(
+        &self,
+        tab: &verdigris_application::Tab,
+        top: f32,
+        height: f32,
+    ) -> std::ops::Range<usize> {
+        let rows = editor::Rows::new(tab.doc());
+        let (total, lh) = (rows.count(), self.line_height());
+        let first = ((top / lh).floor().max(0.0) as usize).min(total);
+        let last = (first + (height / lh).ceil() as usize + 2).min(total);
+        let lines = tab.doc().buffer().len_lines();
+        let end = if last == 0 {
+            0
+        } else {
+            (rows.line(last - 1) + 1).min(lines)
+        };
+        rows.line(first).min(end)..end
+    }
+
     /// Bracket pair colorization's depths for the lines in view (from `first`),
     /// counted from the top once per version and extended as it scrolls down.
     // LIMIT: off past 5M chars, and an edit rescans from the top to the view;
@@ -7816,10 +7859,10 @@ impl App {
         if !self.prefs.bracket_colors || buffer.len_chars() > 5_000_000 {
             return None;
         }
-        let lines = buffer.len_lines();
-        let lh = self.line_height();
-        let first = ((top / lh).floor().max(0.0) as usize).min(lines);
-        let last = (first + (height / lh).ceil() as usize + 2).min(lines);
+        let std::ops::Range {
+            start: first,
+            end: last,
+        } = self.visible_lines(tab, top, height);
         let version = tab.doc().version();
         let mut cache = self.bracket_depths.borrow_mut();
         let entry = cache.entry(tab.id()).or_insert((version, Vec::new()));
@@ -8081,11 +8124,12 @@ impl App {
         if !self.prefs.sticky_scroll || top <= 0.0 {
             return Vec::new();
         }
-        let first = (top / self.line_height()).ceil() as usize;
         let doc = tab.doc();
-        let lines = editor::sticky_lines(doc, first, MAX);
+        let rows = editor::Rows::new(doc);
+        let first = (top / self.line_height()).ceil() as usize;
+        let lines = editor::sticky_lines(doc, rows.line(first), MAX);
         // The pinned lines hide as many below them: look past those once.
-        let below = editor::sticky_lines(doc, first + lines.len(), MAX);
+        let below = editor::sticky_lines(doc, rows.line(first + lines.len()), MAX);
         if below.len() > lines.len() {
             below
         } else {
@@ -10692,6 +10736,48 @@ mod tests {
         LocalFs.write_atomic(&path, b"saved").unwrap();
         let batch = rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
         assert!(batch.contains(&path), "{batch:?}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn folding_by_keys_and_gutter_clicks() {
+        let (dir, mut app, _) = split_app("fold", &[("a.rs", "fn a() {\n    x;\n    y;\n}\nz\n")]);
+        let key = |c: &str| Key::Character(c.into());
+        let mods = Modifiers::COMMAND | Modifiers::SHIFT;
+        assert_eq!(shortcut_action(&key("{"), mods), Some(Action::Fold));
+        assert_eq!(shortcut_action(&key("]"), mods), Some(Action::Unfold));
+        let hidden = |app: &App| editor::Rows::new(app.workspace.active().unwrap().doc()).count();
+        let _ = app.run(Command::SetCursor(12)); // on "x;"
+        let _ = app.update(Message::Action(Action::Fold));
+        assert_eq!(hidden(&app), 4, "x; and y; hidden");
+        assert_eq!(
+            selection_of(&app),
+            8..8,
+            "the cursor moved to the end of the first line"
+        );
+        let _ = app.view();
+        let _ = app.update(Message::Action(Action::Unfold));
+        assert_eq!(hidden(&app), 6);
+        // A click on line 1's gutter folds it; again unfolds.
+        let lh = app.line_height();
+        let gutter = iced::Point::new(2.0, 0.5 * lh);
+        let _ = app.update(Message::EditorPress(0, gutter, Modifiers::empty()));
+        assert_eq!(hidden(&app), 4);
+        // Clicking text below the fold lands on the right line ("}" is row 1).
+        let x = 20.0 * app.editor_options().char_width;
+        let _ = app.update(Message::EditorPress(
+            0,
+            iced::Point::new(x, 1.5 * lh),
+            Modifiers::empty(),
+        ));
+        assert_eq!(selection_of(&app), 24..24, "after the closing brace");
+        let _ = app.update(Message::EditorPress(0, gutter, Modifiers::empty()));
+        assert_eq!(hidden(&app), 6);
+        let _ = app.update(Message::Action(Action::FoldAll));
+        assert_eq!(hidden(&app), 4);
+        // Going to a hidden line opens its fold.
+        let _ = app.update(Message::PalettePick(Target::Line(2, 1)));
+        assert_eq!(hidden(&app), 6);
         let _ = std::fs::remove_dir_all(dir);
     }
 
