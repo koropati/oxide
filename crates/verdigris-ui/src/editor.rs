@@ -147,6 +147,26 @@ pub enum Whitespace {
     All,
 }
 
+/// `editor.cursorStyle`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CursorStyle {
+    #[default]
+    Line,
+    LineThin,
+    /// The char under the cursor in reverse (the cursor color behind it).
+    Block,
+    BlockOutline,
+    Underline,
+    UnderlineThin,
+}
+
+impl CursorStyle {
+    /// Drawn on the char under the cursor rather than as a bar between chars.
+    fn on_char(self) -> bool {
+        !matches!(self, Self::Line | Self::LineThin)
+    }
+}
+
 /// How the text area is laid out and drawn, from the settings.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Options {
@@ -161,6 +181,7 @@ pub struct Options {
     pub tab_size: usize,
     /// The glyph indent guides are drawn with; `None` draws none.
     pub guide: Option<char>,
+    pub cursor: CursorStyle,
 }
 
 /// A glyph that draws an indent guide and is exactly one cell wide in the
@@ -694,16 +715,30 @@ fn render_line<'a, M: 'a>(
         cuts.extend([range.start.min(chars.len()), range.end.min(chars.len())]);
     }
     cuts.extend(guides.iter().flat_map(|&g| [g, g + 1]));
+    // Block and underline cursors style the char under them: it is its own piece.
+    let on_char = opts.cursor.on_char();
+    if on_char {
+        cuts.extend(
+            sels.iter()
+                .filter(|s| (start..end).contains(&s.head))
+                .map(|s| s.head - start + 1),
+        );
+    }
     cuts.sort_unstable();
     cuts.dedup();
 
     let mut pieces: Vec<Element<'a, M>> = Vec::new();
     let mut spans: Vec<text::Span<'a, (), Font>> = Vec::new();
+    let bar = if opts.cursor == CursorStyle::LineThin {
+        1
+    } else {
+        2
+    };
     for (i, &cut) in cuts.iter().enumerate() {
-        if sels.iter().any(|s| s.head == start + cut) {
+        if !on_char && sels.iter().any(|s| s.head == start + cut) {
             pieces.push(paragraph(std::mem::take(&mut spans), opts));
             pieces.push(
-                container(Space::new().width(2).height(opts.line_height))
+                container(Space::new().width(bar).height(opts.line_height))
                     .style(move |_| filled(theme::colors().cursor))
                     .into(),
             );
@@ -764,7 +799,7 @@ fn render_line<'a, M: 'a>(
             (false, None, Some(severity)) => segment.background(theme::squiggle(severity)),
             (false, None, None) => segment,
         };
-        spans.push(if bracket {
+        let segment = if bracket {
             segment.border(Border {
                 color: colors.bracket_match_border,
                 width: 1.0,
@@ -772,7 +807,17 @@ fn render_line<'a, M: 'a>(
             })
         } else {
             segment
+        };
+        let under_cursor = on_char && sels.iter().any(|s| s.head == a);
+        spans.push(if under_cursor {
+            cursor_on(segment, opts.cursor, colors)
+        } else {
+            segment
         });
+    }
+    // A block or underline cursor past the line's end sits on a space.
+    if on_char && sels.iter().any(|s| s.head == end) {
+        spans.push(cursor_on(span(" "), opts.cursor, colors));
     }
     // A blank line shorter than its block still shows the block's guides.
     if let (true, Some(g)) = (blank, opts.guide) {
@@ -789,6 +834,26 @@ fn render_line<'a, M: 'a>(
     }
     pieces.push(paragraph(spans, opts));
     row(pieces).height(opts.line_height).into()
+}
+
+/// The char under a block or underline cursor.
+// LIMIT: underlines take the text's color, not editorCursor.foreground; iced
+// spans have no underline color.
+fn cursor_on<'a>(
+    segment: text::Span<'a, (), Font>,
+    style: CursorStyle,
+    colors: &theme::Colors,
+) -> text::Span<'a, (), Font> {
+    match style {
+        CursorStyle::Block => segment.background(colors.cursor).color(colors.editor_bg),
+        CursorStyle::BlockOutline => segment.border(Border {
+            color: colors.cursor,
+            width: 1.0,
+            radius: 0.0.into(),
+        }),
+        CursorStyle::Underline | CursorStyle::UnderlineThin => segment.underline(true),
+        CursorStyle::Line | CursorStyle::LineThin => segment,
+    }
 }
 
 fn is_blank(doc: &Document, line: usize) -> bool {
@@ -916,6 +981,7 @@ mod tests {
             whitespace: Whitespace::None,
             tab_size: 4,
             guide: None,
+            cursor: CursorStyle::Line,
         };
         let at = |x: f32, y: f32| offset_at(&doc, Point::new(x, y), opts);
         let x = |col: f32| (gutter_cols(3, LineNumbers::On) as f32 + col) * 10.0;

@@ -5431,6 +5431,7 @@ impl App {
             line_height: editor::line_height_for(font_size),
             tab_size: self.prefs.tab_size,
             guide: self.guide_glyph.filter(|_| self.prefs.indent_guides),
+            cursor: self.prefs.cursor_style,
             line_numbers: self.prefs.line_numbers,
             whitespace: self.prefs.whitespace,
         }
