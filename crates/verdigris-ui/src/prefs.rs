@@ -93,6 +93,14 @@ pub const DEFS: &[Def] = &[
         default: Fallback::Text("line"),
     },
     Def {
+        key: "editor.bracketPairColorization.enabled",
+        category: "Text Editor",
+        title: "Bracket Pair Colorization",
+        description: "Color matching brackets by how deeply they are nested.",
+        kind: Kind::Bool,
+        default: Fallback::Bool(true),
+    },
+    Def {
         key: "editor.guides.indentation",
         category: "Text Editor",
         title: "Guides: Indentation",
@@ -306,6 +314,7 @@ pub struct Prefs {
     pub font_size: u16,
     pub indent_guides: bool,
     pub cursor_style: CursorStyle,
+    pub bracket_colors: bool,
 }
 
 impl std::default::Default for Prefs {
@@ -346,6 +355,7 @@ impl Prefs {
             zoom_level: number("window.zoomLevel"),
             font_size: number("editor.fontSize").clamp(6, 100) as u16,
             indent_guides: flag("editor.guides.indentation"),
+            bracket_colors: flag("editor.bracketPairColorization.enabled"),
             cursor_style: match text("editor.cursorStyle").as_str() {
                 "block" => CursorStyle::Block,
                 "underline" => CursorStyle::Underline,

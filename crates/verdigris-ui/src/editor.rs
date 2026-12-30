@@ -246,6 +246,46 @@ pub struct Marks<'m> {
     /// Find widget matches (char ranges, sorted) and the current one's index.
     pub found: &'m [std::ops::Range<usize>],
     pub current: Option<usize>,
+    /// Bracket pair colorization: the nesting depth at the start of each line
+    /// from the first (see `Buffer::line_bracket_depths`); `None` when off.
+    pub bracket_depths: Option<(usize, &'m [u32])>,
+}
+
+/// Colors of the brackets on a line (by char index), from the depth at its
+/// start: openers by their depth, closers by the depth they close, a closer
+/// with nothing open in red. Brackets inside strings and comments keep their
+/// token color but still count, as the depth scan counts them.
+fn bracket_colors(
+    chars: &[char],
+    depth: u32,
+    tokens: &[(std::ops::Range<usize>, TokenKind)],
+    colors: &theme::Colors,
+) -> Vec<(usize, iced::Color)> {
+    let quoted = |i: usize| {
+        tokens
+            .iter()
+            .any(|(r, k)| r.contains(&i) && matches!(k, TokenKind::String | TokenKind::Comment))
+    };
+    let mut depth = depth;
+    let mut out = Vec::new();
+    for (i, &c) in chars.iter().enumerate() {
+        let color = match c {
+            '(' | '[' | '{' => {
+                depth += 1;
+                colors.bracket_pair((depth - 1) as usize)
+            }
+            ')' | ']' | '}' if depth == 0 => colors.bracket_unexpected,
+            ')' | ']' | '}' => {
+                depth -= 1;
+                colors.bracket_pair(depth as usize)
+            }
+            _ => continue,
+        };
+        if !quoted(i) {
+            out.push((i, color));
+        }
+    }
+    out
 }
 
 /// Char ranges on `line` to underline, with their severity. Hints get none
@@ -487,6 +527,7 @@ pub fn view<'a, M: Clone + 'a>(
         diagnostics,
         found,
         current: current_match,
+        bracket_depths,
     } = marks;
     let Events {
         id: scroll_id,
@@ -577,6 +618,8 @@ pub fn view<'a, M: Clone + 'a>(
                         }),
                         word_bg,
                         whitespace: opts.whitespace,
+                        bracket_depth: bracket_depths
+                            .and_then(|(from, d)| d.get(line.checked_sub(from)?).copied()),
                         blank_indent: if opts.guide.is_some() && is_blank(doc, line) {
                             blank_indent(doc, line)
                         } else {
@@ -645,6 +688,8 @@ struct LineMarks<'m> {
     whitespace: Whitespace,
     /// A blank line's guide indentation (see `blank_indent`).
     blank_indent: usize,
+    /// Nesting depth at the line's start, with pair colorization on.
+    bracket_depth: Option<u32>,
 }
 
 /// One visual line. Selection edges and token boundaries split it into spans of
@@ -666,6 +711,7 @@ fn render_line<'a, M: 'a>(
         word_bg,
         whitespace,
         blank_indent,
+        bracket_depth,
     } = *marks;
     let buffer = doc.buffer();
     let start = buffer.char_at(LineCol { line, col: 0 });
@@ -715,6 +761,11 @@ fn render_line<'a, M: 'a>(
         cuts.extend([range.start.min(chars.len()), range.end.min(chars.len())]);
     }
     cuts.extend(guides.iter().flat_map(|&g| [g, g + 1]));
+    let paired = match bracket_depth {
+        Some(depth) => bracket_colors(&chars, depth, tokens, colors),
+        None => Vec::new(),
+    };
+    cuts.extend(paired.iter().flat_map(|&(i, _)| [i, i + 1]));
     // Block and underline cursors style the char under them: it is its own piece.
     let on_char = opts.cursor.on_char();
     if on_char {
@@ -771,10 +822,15 @@ fn render_line<'a, M: 'a>(
                 _ => piece.push(c),
             }
         }
-        let fg = match (guide, shown) {
-            (Some(_), _) => colors.indent_guide,
-            (None, true) => colors.whitespace,
-            (None, false) => color,
+        let pair = paired
+            .iter()
+            .find(|(i, _)| *i == cut && next == cut + 1)
+            .map(|(_, c)| *c);
+        let fg = match (guide, shown, pair) {
+            (Some(_), _, _) => colors.indent_guide,
+            (None, true, _) => colors.whitespace,
+            (None, false, Some(c)) => c,
+            (None, false, None) => color,
         };
         let segment = span(piece).color(fg);
         // The most severe diagnostic over this piece draws its line under it.
@@ -997,6 +1053,28 @@ mod tests {
         };
         assert_eq!(offset_at(&doc, Point::new(70.0, 5.0), off), 3);
         assert_eq!(cell_origin(&doc, 3, off), Point::new(70.0, 0.0));
+    }
+
+    #[test]
+    fn brackets_are_colored_by_depth() {
+        let colors = theme::colors();
+        let chars: Vec<char> = "f(a[\"(\"]) }".chars().collect();
+        // The `(` inside the string keeps its color but still counts.
+        let tokens = [(4..7, TokenKind::String)];
+        let got = bracket_colors(&chars, 0, &tokens, &colors);
+        let at = |i: usize| got.iter().find(|(j, _)| *j == i).map(|(_, c)| *c);
+        assert_eq!(at(1), Some(colors.bracket_pair(0)));
+        assert_eq!(at(3), Some(colors.bracket_pair(1)));
+        assert_eq!(at(5), None, "in a string");
+        assert_eq!(at(7), Some(colors.bracket_pair(2)), "closes the string's (");
+        assert_eq!(at(8), Some(colors.bracket_pair(1)));
+        assert_eq!(at(10), Some(colors.bracket_pair(0)));
+        // A line starting inside a block; a closer with nothing open is red.
+        let got = bracket_colors(&['}', '}'], 1, &[], &colors);
+        assert_eq!(
+            got,
+            [(0, colors.bracket_pair(0)), (1, colors.bracket_unexpected)]
+        );
     }
 
     #[test]

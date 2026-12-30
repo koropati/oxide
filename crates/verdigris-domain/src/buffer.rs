@@ -274,6 +274,53 @@ impl Buffer {
             .min()
     }
 
+    /// Bracket nesting depth at the start of lines `from..to`, given `depth` at
+    /// the start of `from`: what bracket pair colorization colors by. A closing
+    /// bracket with nothing open doesn't go below 0.
+    // LIMIT: brackets in strings and comments count.
+    pub fn line_bracket_depths(&self, from: usize, depth: u32, to: usize) -> Vec<u32> {
+        let to = to.min(self.len_lines());
+        if from >= to {
+            return Vec::new();
+        }
+        let mut out = Vec::with_capacity(to - from);
+        let mut depth = depth;
+        out.push(depth);
+        let (Ok(start), Ok(end)) = (
+            self.rope.try_line_to_byte(from),
+            self.rope.try_line_to_byte(to - 1),
+        ) else {
+            return out;
+        };
+        let Some((chunks, mut at, _, _)) = self.rope.get_chunks_at_byte(start) else {
+            return out;
+        };
+        // One pass over the bytes, counting line breaks as ropey's `cr_lines`
+        // does (\n, \r\n, \r). Brackets are ASCII, and ASCII bytes never occur
+        // inside a multi-byte UTF-8 char.
+        let mut after_cr = false;
+        for chunk in chunks {
+            let bytes = chunk.as_bytes();
+            let lo = start.saturating_sub(at).min(bytes.len());
+            let hi = end.saturating_sub(at).min(bytes.len());
+            for &byte in &bytes[lo..hi] {
+                match byte {
+                    b'\n' if after_cr => {}
+                    b'\n' | b'\r' => out.push(depth),
+                    b'(' | b'[' | b'{' => depth += 1,
+                    b')' | b']' | b'}' => depth = depth.saturating_sub(1),
+                    _ => {}
+                }
+                after_cr = byte == b'\r';
+            }
+            at += bytes.len();
+            if at >= end {
+                break;
+            }
+        }
+        out
+    }
+
     /// The unmatched `close` at or after `from`.
     fn scan_close(&self, from: usize, open: char, close: char) -> Option<usize> {
         if from > self.len_chars() {
@@ -585,6 +632,28 @@ mod tests {
         let e = Buffer::from_text("{}");
         assert_eq!(e.bracket_jump(1), Some(2));
         assert_eq!(e.bracket_jump(2), Some(1));
+    }
+
+    #[test]
+    fn bracket_depths_at_line_starts() {
+        let b = Buffer::from_text("fn a() {\n    x[0];\n    {\n}\n}\n)\n");
+        assert_eq!(b.line_bracket_depths(0, 0, 99), [0, 1, 1, 2, 1, 0, 0]);
+        // Resuming from a known line gives the same tail.
+        assert_eq!(b.line_bracket_depths(3, 2, 99), [2, 1, 0, 0]);
+        assert_eq!(b.line_bracket_depths(2, 1, 3), [1]);
+        assert!(b.line_bracket_depths(9, 0, 99).is_empty());
+        assert!(b.line_bracket_depths(2, 0, 2).is_empty());
+        // \r\n and a lone \r break lines as ropey counts them; multi-byte text is skipped.
+        let b = Buffer::from_text("é{\r\n(\rß\n)}");
+        assert_eq!(b.len_lines(), 4);
+        assert_eq!(b.line_bracket_depths(0, 0, 9), [0, 1, 2, 2]);
+        assert_eq!(b.line_bracket_depths(1, 1, 9), [1, 2, 2]);
+        // Long text spans several rope chunks.
+        let long = "{\n".repeat(5000);
+        let b = Buffer::from_text(&long);
+        let depths = b.line_bracket_depths(0, 0, 5001);
+        assert_eq!(depths.len(), 5001);
+        assert!(depths.iter().enumerate().all(|(i, &d)| d as usize == i));
     }
 
     #[test]
