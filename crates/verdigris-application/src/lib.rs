@@ -29,7 +29,7 @@ pub use line_diff::{
     DiffLine, DiffLineKind, LineChange, LineChangeKind, line_changes, quick_diff, unified_diff,
 };
 pub use search::{
-    FindOptions, MAX_FILES, SearchHit, expand_replacement, find_in_document, find_in_text,
+    FindOptions, MAX_FILES, Matcher, SearchHit, expand_replacement, find_in_document, find_in_text,
     fuzzy_match, replace_in_document, replace_in_file, replace_matches, search,
 };
 pub use syntax::{

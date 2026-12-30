@@ -807,6 +807,8 @@ struct App {
     // LIMIT: never refreshed while running (no watcher); reopen the folder to pick up new files.
     files: Option<Vec<PathBuf>>,
     search_query: String,
+    /// The Search view's Match Case / Whole Word / Regex toggles.
+    search_opts: FindOptions,
     /// Git status of the open folder; `None` outside a repository (or without git).
     repo: Option<RepoStatus>,
     commit_message: String,
@@ -1165,6 +1167,7 @@ enum Message {
     CloseMenu,
     ShowView(View),
     SearchInput(String),
+    SearchToggle(FindToggle),
     SearchDone(u64, Result<Vec<SearchHit>, String>),
     FilesLoaded(Result<Vec<PathBuf>, String>),
     PaletteInput(String),
@@ -1219,6 +1222,7 @@ impl App {
             quick_pick: None,
             files: None,
             search_query: String::new(),
+            search_opts: FindOptions::default(),
             repo: None,
             commit_message: String::new(),
             timeline_for: None,
@@ -2814,6 +2818,16 @@ impl App {
             }
             Message::ShowView(view) => self.show_view(view),
             Message::SearchInput(query) => self.start_search(query),
+            Message::SearchToggle(toggle) => {
+                let o = &mut self.search_opts;
+                match toggle {
+                    FindToggle::MatchCase => o.match_case ^= true,
+                    FindToggle::WholeWord => o.whole_word ^= true,
+                    FindToggle::Regex => o.regex ^= true,
+                    FindToggle::Replace => {}
+                }
+                self.start_search(self.search_query.clone())
+            }
             Message::SearchDone(generation, result) => {
                 if generation == self.search_generation {
                     match result {
@@ -4804,9 +4818,11 @@ impl App {
             return Task::none();
         }
         self.search_status = "Searching…".into();
-        let (generation, root) = (self.search_generation, self.root());
+        let (generation, root, opts) = (self.search_generation, self.root(), self.search_opts);
         Task::perform(
-            async move { search(&LocalFs, &root, &query, MAX_SEARCH_HITS).map_err(|e| e.to_string()) },
+            async move {
+                search(&LocalFs, &root, &query, opts, MAX_SEARCH_HITS).map_err(|e| e.to_string())
+            },
             move |result| Message::SearchDone(generation, result),
         )
     }
@@ -5155,6 +5171,7 @@ impl App {
         }
         self.replace_armed = false;
         let (query, with) = (self.search_query.clone(), self.replace_text.clone());
+        let opts = self.search_opts;
         let (mut replaced, mut errors) = (0, Vec::new());
         for path in &paths {
             let open = self
@@ -5166,12 +5183,14 @@ impl App {
                 Some(i) => {
                     self.workspace.activate(i);
                     match self.workspace.active_mut() {
-                        Some(tab) => replace_in_document(tab.doc_mut(), &query, &with)
+                        Some(tab) => replace_in_document(tab.doc_mut(), &query, opts, &with)
                             .map_err(|e| e.to_string()),
                         None => Ok(0),
                     }
                 }
-                None => replace_in_file(&LocalFs, path, &query, &with).map_err(|e| e.to_string()),
+                None => {
+                    replace_in_file(&LocalFs, path, &query, opts, &with).map_err(|e| e.to_string())
+                }
             };
             match result {
                 Ok(n) => replaced += n,
@@ -6855,12 +6874,35 @@ impl App {
     }
 
     fn search_view(&self) -> Element<'_, Message> {
-        let input = text_input("Search", &self.search_query)
-            .id(SEARCH_INPUT_ID)
-            .on_input(Message::SearchInput)
-            .padding([4, 6])
-            .size(13)
-            .style(input_style);
+        let o = self.search_opts;
+        let input = row![
+            text_input("Search", &self.search_query)
+                .id(SEARCH_INPUT_ID)
+                .on_input(Message::SearchInput)
+                .padding([4, 6])
+                .size(13)
+                .style(input_style),
+            option_toggle(
+                glyph::CASE_SENSITIVE,
+                o.match_case,
+                Message::SearchToggle(FindToggle::MatchCase),
+                "Match Case",
+            ),
+            option_toggle(
+                glyph::WHOLE_WORD,
+                o.whole_word,
+                Message::SearchToggle(FindToggle::WholeWord),
+                "Match Whole Word",
+            ),
+            option_toggle(
+                glyph::REGEX,
+                o.regex,
+                Message::SearchToggle(FindToggle::Regex),
+                "Use Regular Expression",
+            ),
+        ]
+        .spacing(2)
+        .align_y(Alignment::Center);
         let replace = text_input("Replace", &self.replace_text)
             .on_input(Message::ReplaceInput)
             .on_submit(Message::ReplaceAll)
@@ -8253,31 +8295,31 @@ struct RenameBox {
     request: Option<u64>,
 }
 
-/// Put a card under the line whose top is `top` (in the editor's viewport of
-/// `view` height), or above it when asked and there is room, or when it
-/// doesn't fit below.
+/// A find option's toggle (Match Case, Whole Word, Regex), lit when on.
+fn option_toggle<'a>(glyph: char, on: bool, message: Message, tip: &str) -> Element<'a, Message> {
+    let button = button(icon(glyph, 14).color(theme::colors().fg))
+        .padding([2, 3])
+        .on_press(message)
+        .style(move |_, status| {
+            let mut style = theme::flat(false, status, theme::colors().fg);
+            if on {
+                let accent = theme::colors().accent;
+                style.background = Some(Background::Color(accent.scale_alpha(0.3)));
+                style.border = Border {
+                    color: accent,
+                    width: 1.0,
+                    radius: 3.0.into(),
+                };
+            }
+            style
+        });
+    tip_button(button.into(), tip.to_string())
+}
+
 /// The find widget at the top right of the editor: query with its toggles,
 /// match count, arrows and close; the replace row under it.
 fn find_view(find: &FindWidget) -> Element<'_, Message> {
-    let toggle = |glyph: char, on: bool, message: Message, tip: &str| {
-        let button = button(icon(glyph, 14).color(theme::colors().fg))
-            .padding([2, 3])
-            .on_press(message)
-            .style(move |_, status| {
-                let mut style = theme::flat(false, status, theme::colors().fg);
-                if on {
-                    let accent = theme::colors().accent;
-                    style.background = Some(Background::Color(accent.scale_alpha(0.3)));
-                    style.border = Border {
-                        color: accent,
-                        width: 1.0,
-                        radius: 3.0.into(),
-                    };
-                }
-                style
-            });
-        tip_button(button.into(), tip.to_string())
-    };
+    let toggle = option_toggle;
     let input = |id: &'static str, placeholder: &'static str, value: &str| {
         text_input(placeholder, value)
             .id(id)
@@ -8386,7 +8428,9 @@ fn find_view(find: &FindWidget) -> Element<'_, Message> {
         .into()
 }
 
-/// A hover or completion card beside the cursor's line, at `top` and `line` tall.
+/// Put a card under the cursor's line, whose top is `top` and height `line` (in
+/// the editor's viewport of `view` height), or above it when asked and there
+/// is room, or when it doesn't fit below.
 fn place_card(
     x: f32,
     top: f32,
@@ -10724,6 +10768,38 @@ mod tests {
 
         let _ = app.update(Message::Escape);
         assert!(app.find.is_none());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn workspace_search_toggles_and_regex_replace_all() {
+        let (dir, mut app, _) = split_app("wsearch", &[("a.rs", "a1 b2\n")]);
+        std::fs::write(dir.join("b.rs"), "c3\n").unwrap();
+        let _ = app.update(Message::SearchInput(r"(\w)(\d)".into()));
+        let before = app.search_generation;
+        let _ = app.update(Message::SearchToggle(FindToggle::Regex));
+        assert!(app.search_opts.regex);
+        assert_eq!(app.search_generation, before + 1, "toggling searches again");
+        // An answer to the search before the toggle is dropped.
+        let _ = app.update(Message::SearchDone(before, Ok(vec![])));
+        assert_eq!(app.search_status, "Searching…");
+        let hits = search(
+            &LocalFs,
+            &dir,
+            r"(\w)(\d)",
+            app.search_opts,
+            MAX_SEARCH_HITS,
+        )
+        .unwrap();
+        assert_eq!(hits.len(), 2, "one line in each file");
+        let _ = app.update(Message::SearchDone(app.search_generation, Ok(hits)));
+        let _ = app.view();
+        // Replace All with captures: the open file in its buffer, the other on disk.
+        let _ = app.update(Message::ReplaceInput("$2$1".into()));
+        let _ = app.update(Message::ReplaceAll);
+        let _ = app.update(Message::ReplaceAll);
+        assert_eq!(text_of(&app), "1a 2b\n");
+        assert_eq!(std::fs::read_to_string(dir.join("b.rs")).unwrap(), "3c\n");
         let _ = std::fs::remove_dir_all(dir);
     }
 

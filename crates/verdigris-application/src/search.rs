@@ -25,18 +25,20 @@ pub struct SearchHit {
     pub len: usize,
 }
 
-/// Case-insensitive substring search over the workspace (VS Code's default).
-/// Binary and non-UTF-8 files are skipped; stops after `max_hits`.
-// LIMIT: case-insensitive only for ASCII queries (byte offsets stay valid);
-// non-ASCII queries match case-sensitively. No regex or whole-word yet.
+/// Search over the workspace with the find options (case-insensitive plain
+/// text by default, as VS Code). Binary and non-UTF-8 files are skipped; stops
+/// after `max_hits`. An invalid regex finds nothing.
+// LIMIT: one hit per line (the first match), and a regex never spans lines.
 pub fn search(
     fs: &impl FileSystem,
     root: &Path,
     query: &str,
+    opts: FindOptions,
     max_hits: usize,
 ) -> Result<Vec<SearchHit>, FileError> {
     let mut hits = Vec::new();
-    if query.is_empty() {
+    let matcher = Matcher::new(query, opts);
+    if query.is_empty() || !matcher.is_valid() {
         return Ok(hits);
     }
     for path in workspace_files(fs, root, MAX_FILES)? {
@@ -49,18 +51,17 @@ pub fn search(
             continue;
         };
         for (line_no, line) in text.lines().enumerate() {
-            let Some(byte) = find(line, query) else {
+            let Some(found) = matcher.find(line).into_iter().next() else {
                 continue;
             };
-            let col = line[..byte].chars().count();
             let leading = line.chars().take_while(|c| c.is_whitespace()).count();
             hits.push(SearchHit {
                 path: path.clone(),
                 line: line_no,
-                col,
+                col: found.start,
                 text: line.trim().chars().take(200).collect(),
-                preview_col: col - leading,
-                len: query.chars().count(),
+                preview_col: found.start.saturating_sub(leading),
+                len: found.len(),
             });
             if hits.len() >= max_hits {
                 return Ok(hits);
@@ -70,37 +71,23 @@ pub fn search(
     Ok(hits)
 }
 
-/// Every match of `query` in `text`, as byte ranges, with the same rules as `search`.
-fn matches(text: &str, query: &str) -> Vec<Range<usize>> {
-    let mut out = Vec::new();
-    let mut from = 0;
-    while !query.is_empty()
-        && let Some(i) = find(&text[from..], query)
-    {
-        let start = from + i;
-        out.push(start..start + query.len());
-        from = start + query.len();
-    }
-    out
-}
-
 /// Replace every match in a document as one undoable edit; returns how many.
+/// In regex mode each replacement expands the match's captures.
 pub fn replace_in_document(
     doc: &mut Document,
     query: &str,
+    opts: FindOptions,
     replacement: &str,
 ) -> Result<usize, DomainError> {
-    let text = doc.buffer().to_string();
-    let found = matches(&text, query);
-    // Byte ranges to char offsets, walking forward once.
-    let (mut byte, mut ch) = (0, 0);
+    let matcher = Matcher::new(query, opts);
+    let found = matcher.find(&doc.buffer().to_string());
     let mut edits = Vec::with_capacity(found.len());
     for r in &found {
-        ch += text[byte..r.start].chars().count();
-        let len = text[r.clone()].chars().count();
-        edits.push(Edit::replace(ch..ch + len, replacement));
-        ch += len;
-        byte = r.end;
+        let matched = doc.buffer().slice(r.clone())?;
+        edits.push(Edit::replace(
+            r.clone(),
+            matcher.replacement(&matched, replacement),
+        ));
     }
     doc.apply(Transaction::new(edits)?)?;
     Ok(found.len())
@@ -112,14 +99,16 @@ pub fn replace_in_file(
     fs: &impl FileSystem,
     path: &Path,
     query: &str,
+    opts: FindOptions,
     replacement: &str,
 ) -> Result<usize, FileError> {
     let mut doc = open(fs, path)?;
-    let n =
-        replace_in_document(&mut doc, query, replacement).map_err(|source| FileError::Decode {
+    let n = replace_in_document(&mut doc, query, opts, replacement).map_err(|source| {
+        FileError::Decode {
             path: path.into(),
             source,
-        })?;
+        }
+    })?;
     if n > 0 {
         save(fs, path, &doc)?;
     }
@@ -159,11 +148,59 @@ fn compile(query: &str, opts: FindOptions) -> Option<regex::Regex> {
         .ok()
 }
 
+/// A query with its options, compiled once and run over many texts (every
+/// line of every file, in a workspace search).
+pub struct Matcher {
+    query: String,
+    opts: FindOptions,
+    /// The compiled regex in regex mode; `None` there means it doesn't compile.
+    re: Option<regex::Regex>,
+}
+
+impl Matcher {
+    pub fn new(query: &str, opts: FindOptions) -> Self {
+        Self {
+            query: query.to_string(),
+            opts,
+            re: if opts.regex {
+                compile(query, opts)
+            } else {
+                None
+            },
+        }
+    }
+
+    /// False for a regex that doesn't compile.
+    pub fn is_valid(&self) -> bool {
+        !self.opts.regex || self.re.is_some()
+    }
+
+    /// Every match in `text`, as char ranges (non-empty, not overlapping).
+    pub fn find(&self, text: &str) -> Vec<Range<usize>> {
+        match &self.re {
+            Some(re) => regex_matches(re, text),
+            None if self.opts.regex => Vec::new(),
+            None => plain_matches(text, &self.query, self.opts),
+        }
+    }
+
+    /// What replaces `matched` (one match): the replacement as typed, or in
+    /// regex mode with `$0`, `$1`, `${name}`, `\\n` and `\\t` expanded.
+    // LIMIT: the match is expanded on its own, so `^`/`$` and `\\b` in the query
+    // see it without its surroundings; captures are what VS Code users rely on.
+    pub fn replacement(&self, matched: &str, replacement: &str) -> String {
+        let Some(caps) = self.re.as_ref().and_then(|re| re.captures(matched)) else {
+            return replacement.to_string();
+        };
+        let template = replacement.replace("\\n", "\n").replace("\\t", "\t");
+        let mut out = String::new();
+        caps.expand(&template, &mut out);
+        out
+    }
+}
+
 /// Every non-empty regex match in `text`, as char ranges.
-fn regex_matches(text: &str, query: &str, opts: FindOptions) -> Vec<Range<usize>> {
-    let Some(re) = compile(query, opts) else {
-        return Vec::new();
-    };
+fn regex_matches(re: &regex::Regex, text: &str) -> Vec<Range<usize>> {
     let (mut byte, mut ch) = (0, 0);
     re.find_iter(text)
         .filter(|m| !m.is_empty())
@@ -176,26 +213,14 @@ fn regex_matches(text: &str, query: &str, opts: FindOptions) -> Vec<Range<usize>
         .collect()
 }
 
-/// What replaces `matched` (one match of `query`): the replacement as typed,
-/// or in regex mode with `$0`, `$1`, `${name}`, `\n` and `\t` expanded.
-// LIMIT: the match is expanded on its own, so `^`/`$` and `\b` in the query see
-// it without its surroundings; captures are what VS Code users rely on.
+/// What replaces `matched` (one match of `query`); see [`Matcher::replacement`].
 pub fn expand_replacement(
     matched: &str,
     query: &str,
     opts: FindOptions,
     replacement: &str,
 ) -> String {
-    if !opts.regex {
-        return replacement.to_string();
-    }
-    let Some(caps) = compile(query, opts).and_then(|re| re.captures(matched)) else {
-        return replacement.to_string();
-    };
-    let template = replacement.replace("\\n", "\n").replace("\\t", "\t");
-    let mut out = String::new();
-    caps.expand(&template, &mut out);
-    out
+    Matcher::new(query, opts).replacement(matched, replacement)
 }
 
 /// Every match of `query` in the document, as char ranges, for the find widget.
@@ -206,12 +231,14 @@ pub fn find_in_document(doc: &Document, query: &str, opts: FindOptions) -> Vec<R
 
 /// Every match of `query` in `text`, as char ranges within it.
 pub fn find_in_text(text: &str, query: &str, opts: FindOptions) -> Vec<Range<usize>> {
+    Matcher::new(query, opts).find(text)
+}
+
+/// Plain-text matches, ignoring ASCII case unless `match_case`.
+fn plain_matches(text: &str, query: &str, opts: FindOptions) -> Vec<Range<usize>> {
     let mut out = Vec::new();
     if query.is_empty() {
         return out;
-    }
-    if opts.regex {
-        return regex_matches(text, query, opts);
     }
     let is_word = |c: char| c.is_alphanumeric() || c == '_';
     let (mut byte, mut ch, mut from) = (0, 0, 0);
@@ -384,6 +411,52 @@ mod tests {
         }
     }
 
+    #[test]
+    fn workspace_search_with_options_and_regex_replace() {
+        let opts = |match_case, whole_word, regex| FindOptions {
+            match_case,
+            whole_word,
+            regex,
+        };
+        let lines = |o| {
+            let mut hits = search(&fs(), Path::new("."), "greeting", o, 100).unwrap();
+            hits.sort_by(|a, b| a.path.cmp(&b.path));
+            hits.iter()
+                .map(|h| (h.path.display().to_string(), h.col, h.len))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            lines(opts(true, false, false)),
+            [("src/b.rs".to_string(), 3, 8)]
+        );
+        // Regex: the first match on each line, char columns past "é".
+        let hits = search(
+            &fs(),
+            Path::new("."),
+            r"(?-i)G\w+",
+            opts(false, false, true),
+            100,
+        )
+        .unwrap();
+        let cols: Vec<_> = hits.iter().map(|h| (h.col, h.len)).collect();
+        assert!(
+            cols.contains(&(8, 8)) && cols.contains(&(18, 8)),
+            "{cols:?}"
+        );
+        assert!(
+            search(&fs(), Path::new("."), "(", opts(false, false, true), 9)
+                .unwrap()
+                .is_empty()
+        );
+        // Whole word: "greeting" isn't a whole word inside "greetings".
+        let mut doc = Document::new("greetings greeting");
+        let n = replace_in_document(&mut doc, "greeting", opts(false, true, false), "hi").unwrap();
+        assert_eq!((n, doc.buffer().to_string().as_str()), (1, "greetings hi"));
+        let mut doc = Document::new("a1 b2");
+        replace_in_document(&mut doc, r"(\w)(\d)", opts(false, false, true), "$2$1").unwrap();
+        assert_eq!(doc.buffer().to_string(), "1a 2b");
+    }
+
     fn fs() -> MemFs {
         let fs = MemFs::default();
         for (p, text) in [
@@ -402,7 +475,14 @@ mod tests {
 
     #[test]
     fn finds_case_insensitive_and_skips_binary_and_non_utf8() {
-        let hits = search(&fs(), Path::new("."), "greeting", 100).unwrap();
+        let hits = search(
+            &fs(),
+            Path::new("."),
+            "greeting",
+            FindOptions::default(),
+            100,
+        )
+        .unwrap();
         let found: Vec<(String, usize, usize)> = hits
             .iter()
             .map(|h| (h.path.display().to_string(), h.line, h.col))
@@ -417,31 +497,53 @@ mod tests {
 
     #[test]
     fn column_counts_chars_after_non_ascii() {
-        let hits = search(&fs(), Path::new("."), "GREETING", 100).unwrap();
+        let hits = search(
+            &fs(),
+            Path::new("."),
+            "GREETING",
+            FindOptions::default(),
+            100,
+        )
+        .unwrap();
         // "// greeting: café GREETING": the first match is at col 3 either way,
         // so search for something after the é to check char (not byte) columns.
         assert_eq!(hits[1].col, 3);
-        let after = search(&fs(), Path::new("."), "é GREE", 100).unwrap();
+        let after = search(&fs(), Path::new("."), "é GREE", FindOptions::default(), 100).unwrap();
         assert_eq!(after[0].col, 16);
     }
 
     #[test]
     fn empty_query_and_hit_limit() {
-        assert!(search(&fs(), Path::new("."), "", 100).unwrap().is_empty());
-        assert_eq!(search(&fs(), Path::new("."), "e", 2).unwrap().len(), 2);
+        assert!(
+            search(&fs(), Path::new("."), "", FindOptions::default(), 100)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            search(&fs(), Path::new("."), "e", FindOptions::default(), 2)
+                .unwrap()
+                .len(),
+            2
+        );
     }
 
     #[test]
     fn replace_matches_what_search_finds_and_undoes_in_one_step() {
         let mut doc = Document::new("Greeting, café greeting\nGREETING");
-        assert_eq!(replace_in_document(&mut doc, "greeting", "hi").unwrap(), 3);
+        assert_eq!(
+            replace_in_document(&mut doc, "greeting", FindOptions::default(), "hi").unwrap(),
+            3
+        );
         assert_eq!(doc.buffer().to_string(), "hi, café hi\nhi");
         assert!(doc.undo().unwrap());
         assert_eq!(
             doc.buffer().to_string(),
             "Greeting, café greeting\nGREETING"
         );
-        assert_eq!(replace_in_document(&mut doc, "absent", "x").unwrap(), 0);
+        assert_eq!(
+            replace_in_document(&mut doc, "absent", FindOptions::default(), "x").unwrap(),
+            0
+        );
         assert!(!doc.undo().unwrap()); // a replace with no matches records no undo step
     }
 
@@ -452,7 +554,14 @@ mod tests {
             .unwrap();
         fs.write_atomic(Path::new("b.txt"), b"nothing").unwrap();
         assert_eq!(
-            replace_in_file(&fs, Path::new("a.txt"), "old", "new").unwrap(),
+            replace_in_file(
+                &fs,
+                Path::new("a.txt"),
+                "old",
+                FindOptions::default(),
+                "new"
+            )
+            .unwrap(),
             2
         );
         assert_eq!(
@@ -460,10 +569,26 @@ mod tests {
             b"\xEF\xBB\xBFnew\r\nnew\r\n"
         );
         assert_eq!(
-            replace_in_file(&fs, Path::new("b.txt"), "old", "new").unwrap(),
+            replace_in_file(
+                &fs,
+                Path::new("b.txt"),
+                "old",
+                FindOptions::default(),
+                "new"
+            )
+            .unwrap(),
             0
         );
-        assert!(replace_in_file(&fs, Path::new("missing.txt"), "a", "b").is_err());
+        assert!(
+            replace_in_file(
+                &fs,
+                Path::new("missing.txt"),
+                "a",
+                FindOptions::default(),
+                "b"
+            )
+            .is_err()
+        );
     }
 
     #[test]
