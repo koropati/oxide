@@ -37,6 +37,28 @@ pub trait SyntaxHighlighter {
     fn language_for(&self, path: &Path) -> Option<&'static str>;
     /// Tokens of `text`, in order and non-overlapping, as byte ranges.
     fn highlight(&self, language: &str, text: &str) -> Vec<ByteToken>;
+    /// The syntax nodes around the byte range `around` (expressions,
+    /// statements, blocks...), innermost first, as byte ranges.
+    fn enclosing(&self, _language: &str, _text: &str, _around: Range<usize>) -> Vec<Range<usize>> {
+        Vec::new()
+    }
+}
+
+/// The syntax nodes around each selection of `doc`, as char ranges: what
+/// Expand Selection can grow to besides words, strings and brackets.
+pub fn syntax_units(
+    syntax: &impl SyntaxHighlighter,
+    language: &str,
+    doc: &Document,
+) -> Vec<Range<usize>> {
+    let text = doc.buffer().to_string();
+    let byte = |c: usize| text.char_indices().nth(c).map_or(text.len(), |(b, _)| b);
+    let char_of = |b: usize| text.get(..b).map_or(0, |s| s.chars().count());
+    doc.selections()
+        .iter()
+        .flat_map(|s| syntax.enclosing(language, &text, byte(s.start())..byte(s.end())))
+        .map(|r| char_of(r.start)..char_of(r.end))
+        .collect()
 }
 
 /// Per line: (char columns, kind), in order.

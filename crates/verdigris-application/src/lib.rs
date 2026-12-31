@@ -41,6 +41,7 @@ pub use search::{
 };
 pub use syntax::{
     ByteToken, Highlighted, LineSpans, SyntaxHighlighter, TokenKind, highlight_window, line_spans,
+    syntax_units,
 };
 pub use vcs::{
     Branch, ChangeKind, Commit, CommitError, FileChange, RepoStatus, Revision, Stash, StashOp,
@@ -157,7 +158,9 @@ pub enum Command {
         tab: usize,
     },
     /// Shift+Alt+Right: grow each selection to the enclosing unit.
-    ExpandSelection,
+    /// Grow each selection to the smallest enclosing unit, these syntax
+    /// nodes (char ranges, from `syntax_units`) among them.
+    ExpandSelection(Vec<Range<usize>>),
     /// Select these (anchor, head) ranges, e.g. what Shrink Selection returns to.
     Select(Vec<(usize, usize)>),
     TransformCase(Case),
@@ -283,7 +286,7 @@ fn run_command(doc: &mut Document, cmd: Command) -> Result<()> {
         Command::ConvertIndentation { spaces, tab } => {
             editing::convert_indentation(doc, spaces, tab)
         }
-        Command::ExpandSelection => editing::expand_selection(doc),
+        Command::ExpandSelection(nodes) => editing::expand_selection(doc, &nodes),
         Command::Select(ranges) => {
             let sels = ranges
                 .into_iter()
