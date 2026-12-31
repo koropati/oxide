@@ -3145,6 +3145,15 @@ impl App {
                     }
                     return Task::none();
                 }
+                // With word wrap, Up/Down move by the rows on screen, as VS Code.
+                if let Key::Named(arrow @ (Named::ArrowUp | Named::ArrowDown)) = &key
+                    && !modifiers.alt()
+                    && !modifiers.command()
+                    && let Some(task) =
+                        self.move_by_rows(*arrow == Named::ArrowDown, modifiers.shift())
+                {
+                    return task;
+                }
                 match editor::key_command(&key, modifiers, text.as_deref()) {
                     Some(Command::Type(typed)) => {
                         let cmd = if self.prefs.auto_closing {
@@ -8126,6 +8135,26 @@ impl App {
         }
     }
 
+    /// Up/Down by visual rows when lines wrap; `None` without wrap (the
+    /// editing commands move by lines then).
+    fn move_by_rows(&mut self, down: bool, extend: bool) -> Option<Task<Message>> {
+        let tab = self.workspace.active()?;
+        let rows = self.rows_for(tab);
+        if !rows.is_wrapped() {
+            return None;
+        }
+        let doc = tab.doc();
+        let ranges = doc
+            .selections()
+            .iter()
+            .map(|s| {
+                let head = rows.vertical(doc, s.head, down);
+                (if extend { s.anchor } else { head }, head)
+            })
+            .collect();
+        Some(self.select(Command::Select(ranges)))
+    }
+
     /// The rows of the active tab as drawn (folds, word wrap).
     fn rows_for(&self, tab: &verdigris_application::Tab) -> std::rc::Rc<editor::Rows> {
         self.rows_in(tab, self.focused)
@@ -11695,6 +11724,23 @@ mod tests {
         let wrapped = rows(&app);
         assert!(wrapped > 3, "{wrapped}");
         let _ = app.view();
+        // Down moves to the next row on screen, still in the first line.
+        let _ = app.run(Command::SetCursor(2));
+        press(
+            &mut app,
+            Key::Named(Named::ArrowDown),
+            Modifiers::empty(),
+            None,
+        );
+        let head = selection_of(&app).end;
+        assert!(head > 40 && head < 200, "{head}");
+        press(
+            &mut app,
+            Key::Named(Named::ArrowDown),
+            Modifiers::SHIFT,
+            None,
+        );
+        assert_eq!(selection_of(&app).start, head, "Shift extends");
         // Narrower: more rows; the layout is rebuilt for the new width only.
         let _ = app.update(Message::EditorArea(0, iced::Size::new(cw * 40.0, 400.0)));
         assert!(rows(&app) > wrapped);
