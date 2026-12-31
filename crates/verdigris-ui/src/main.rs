@@ -1334,6 +1334,10 @@ enum Message {
     /// Mouse wheel over a terminal, in lines (positive = back in history).
     TerminalScroll(Pane, f32),
     TerminalPaste(Pane, Option<String>),
+    /// Context menu: copy the selection, paste the clipboard, select the screen.
+    TerminalCopy(Pane),
+    TerminalPasteKey(Pane),
+    TerminalSelectAll(Pane),
     /// Mouse on a terminal's text: press (starts a selection), drag, double-click.
     TerminalPress(Pane, iced::Point),
     TerminalDrag(Pane, iced::Point),
@@ -2612,6 +2616,23 @@ impl App {
                 self.focus_pane = Some(pane);
                 Task::none()
             }
+            Message::TerminalCopy(pane) => {
+                match self.pane_term(pane).and_then(Terminal::selection_text) {
+                    Some(text) => iced::clipboard::write(text),
+                    None => Task::none(),
+                }
+            }
+            Message::TerminalPasteKey(pane) => {
+                iced::clipboard::read().map(move |text| Message::TerminalPaste(pane, text))
+            }
+            Message::TerminalSelectAll(pane) => {
+                if let Some(term) = &mut self.pane_mut(pane).term {
+                    // LIMIT: the screen only; VS Code selects the scrollback too.
+                    let (rows, cols) = term.size();
+                    term.select((0, 0), (rows.saturating_sub(1), cols));
+                }
+                Task::none()
+            }
             Message::TerminalScroll(pane, lines) => {
                 if let Some(term) = &mut self.pane_mut(pane).term {
                     term.scroll(lines.round() as i32);
@@ -3361,6 +3382,10 @@ impl App {
                 self.update_inner(*message)
             }
             Message::ContextMenu(menu, at) => {
+                // A terminal's Kill and Paste act on the one clicked.
+                if let ContextMenu::Terminal(pane) = menu {
+                    self.focus_pane = Some(pane);
+                }
                 self.menu = None;
                 self.corner = None;
                 self.context_menu = Some((menu, at));
@@ -3389,7 +3414,7 @@ impl App {
                         }
                     }
                 }
-                Some((ContextMenu::Editor, _)) => self.perform(action),
+                Some((ContextMenu::Editor | ContextMenu::Terminal(_), _)) => self.perform(action),
                 None => Task::none(),
             },
             Message::Maximized(maximized) => {
@@ -7791,8 +7816,11 @@ impl App {
         if let ContextMenu::Scm(path, staged) = menu {
             return self.scm_context_items(path, *staged);
         }
+        if let ContextMenu::Terminal(pane) = menu {
+            return self.terminal_context_items(*pane);
+        }
         let entries: &[Option<(&str, &str, Action)>] = match menu {
-            ContextMenu::Scm(..) => &[],
+            ContextMenu::Scm(..) | ContextMenu::Terminal(_) => &[],
             ContextMenu::Tab(..) => &[
                 Some(("Close", "Ctrl+W", Action::CloseTab)),
                 Some(("Close Others", "", Action::CloseOtherEditors)),
@@ -7844,6 +7872,62 @@ impl App {
                         .keys_for(action)
                         .map_or_else(|| keys.replace("Ctrl+", PRIMARY), |(k, _)| k);
                     menu_row(label.into(), keys, Message::ContextPick(action))
+                }
+                None => {
+                    height += 9.0;
+                    menu_separator()
+                }
+            })
+            .collect();
+        (items, height)
+    }
+
+    /// A terminal's context menu, as `context_items`.
+    fn terminal_context_items(&self, pane: Pane) -> (Vec<Element<'static, Message>>, f32) {
+        let run = |m: Message| Message::ContextRun(Box::new(m));
+        let (copy, paste) = if cfg!(target_os = "macos") {
+            ("Cmd+C", "Cmd+V")
+        } else {
+            ("Ctrl+Shift+C", "Ctrl+Shift+V")
+        };
+        let mut rows = vec![
+            Some(("Copy", copy.to_string(), run(Message::TerminalCopy(pane)))),
+            Some((
+                "Paste",
+                paste.to_string(),
+                run(Message::TerminalPasteKey(pane)),
+            )),
+            Some((
+                "Select All",
+                String::new(),
+                run(Message::TerminalSelectAll(pane)),
+            )),
+            None,
+            Some((
+                "New Terminal",
+                shortcut_label("Ctrl+Shift+`"),
+                run(Message::Action(Action::NewTerminal)),
+            )),
+        ];
+        if self.panel_split.is_none() {
+            rows.push(Some((
+                "Split Terminal",
+                shortcut_label("Ctrl+Shift+5"),
+                run(Message::Action(Action::SplitTerminal)),
+            )));
+        }
+        rows.push(Some((
+            "Kill Terminal",
+            String::new(),
+            run(Message::Action(Action::KillTerminal)),
+        )));
+        let mut height = 8.0;
+        let items = rows
+            .into_iter()
+            .map(|row| match row {
+                Some((label, keys, message)) => {
+                    height += 26.0;
+                    menu_row(label.into(), keys, message)
                 }
                 None => {
                     height += 9.0;
@@ -9819,6 +9903,9 @@ impl App {
             Message::TerminalScroll(pane, lines)
         })
         .interaction(iced::mouse::Interaction::Text);
+        let area = click_area::right_click(area, move |_, at| {
+            Message::ContextMenu(ContextMenu::Terminal(pane), at)
+        });
         iced::widget::sensor(area)
             .on_show(move |size| Message::TerminalArea(pane, size))
             .on_resize(move |size| Message::TerminalArea(pane, size))
@@ -10324,7 +10411,7 @@ type Ranges = Vec<(usize, usize)>;
 /// The Explorer's prompts.
 /// What a context menu was opened on.
 #[derive(Debug, Clone, PartialEq)]
-pub enum ContextMenu {
+enum ContextMenu {
     /// A tab: (group, tab).
     Tab(usize, u64),
     /// An Explorer entry.
@@ -10333,6 +10420,8 @@ pub enum ContextMenu {
     Editor,
     /// A change in Source Control: (file, in Staged Changes).
     Scm(PathBuf, bool),
+    /// A terminal.
+    Terminal(Pane),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -14521,6 +14610,17 @@ mod tests {
             Pane::Panel,
             iced::Size::new(600.0, 200.0),
         ));
+        // Right-click: the menu acts on that half, which gets the focus.
+        let at = iced::Point::new(50.0, 50.0);
+        let menu = ContextMenu::Terminal(Pane::Panel);
+        let _ = app.update(Message::ContextMenu(menu, at));
+        assert_eq!(app.focus_pane, Some(Pane::Panel));
+        let _ = app.view();
+        let all = Message::TerminalSelectAll(Pane::Panel);
+        let _ = app.update(Message::ContextRun(Box::new(all)));
+        assert!(app.context_menu.is_none());
+        assert!(app.pane_term(Pane::Panel).unwrap().selected().is_some());
+        let _ = app.update(Message::TerminalCopy(Pane::Panel));
         let (left, right) = (
             app.pane(Pane::Panel).unwrap(),
             app.pane(Pane::PanelSplit).unwrap(),
