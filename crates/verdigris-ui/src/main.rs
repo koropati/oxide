@@ -1215,6 +1215,10 @@ struct App {
     /// expand or shrink selected: Shrink goes back while that is still selected.
     expand_history: Vec<Vec<(usize, usize)>>,
     expanded: Option<Vec<(usize, usize)>>,
+    /// Find history (oldest first, at most 20), and where Up/Down in the find
+    /// input are in it.
+    find_history: Vec<String>,
+    find_history_at: Option<usize>,
     /// Per tab, the indentation detected in its file or picked in the status
     /// bar, over `editor.insertSpaces` / `editor.tabSize`: (spaces, size).
     indents: HashMap<u64, (bool, usize)>,
@@ -1614,6 +1618,8 @@ impl App {
             expanded: None,
             cursor_history: Vec::new(),
             indents: HashMap::new(),
+            find_history: Vec::new(),
+            find_history_at: None,
             box_from: None,
             cursor_seen: None,
             workspace_settings: None,
@@ -2276,6 +2282,7 @@ impl App {
                 {
                     return Task::none();
                 }
+                self.remember_find();
                 if self.save_as.take().is_none()
                     && self.open_path.take().is_none()
                     && self.explorer_prompt.take().is_none()
@@ -3159,6 +3166,24 @@ impl App {
                 {
                     return self.update_inner(Message::FindToggle(toggle));
                 }
+                // Up/Down in the find input: earlier searches, as in VS Code.
+                if let Key::Named(arrow @ (Named::ArrowUp | Named::ArrowDown)) = &key
+                    && self
+                        .find
+                        .as_ref()
+                        .is_some_and(|f| f.focus == Some(FIND_INPUT_ID))
+                    && !self.find_history.is_empty()
+                {
+                    let last = self.find_history.len() - 1;
+                    let at = match (self.find_history_at, *arrow == Named::ArrowUp) {
+                        (None, _) => last,
+                        (Some(i), true) => i.saturating_sub(1),
+                        (Some(i), false) => (i + 1).min(last),
+                    };
+                    self.find_history_at = Some(at);
+                    let query = self.find_history[at].clone();
+                    return self.update_inner(Message::FindInput(query));
+                }
                 if let Some(find) = self.find.as_mut().filter(|f| f.focus.is_some()) {
                     // Tab moves between the find and replace inputs; other keys the
                     // inputs let through (arrows) stay out of the document.
@@ -3354,7 +3379,10 @@ impl App {
                 self.sync_find();
                 Task::batch([self.select_find_match(), operation::focus(input)])
             }
-            Message::FindSubmit => self.find_step(!self.modifiers.shift()),
+            Message::FindSubmit => {
+                self.remember_find();
+                self.find_step(!self.modifiers.shift())
+            }
             Message::FindStep(down) => self.find_step(down),
             Message::FindReplaceOne => self.replace_one(),
             Message::FindReplaceAll => {
@@ -3386,6 +3414,7 @@ impl App {
                 self.run(Command::ReplaceAll(edits))
             }
             Message::FindClose => {
+                self.remember_find();
                 self.find = None;
                 Task::none()
             }
@@ -6809,6 +6838,21 @@ impl App {
             (true, size) => " ".repeat(size),
             (false, _) => "\t".into(),
         }
+    }
+
+    /// Keep the find widget's query in its history (latest last, no repeats).
+    fn remember_find(&mut self) {
+        let Some(query) = self.find.as_ref().map(|f| f.query.clone()) else {
+            return;
+        };
+        self.find_history_at = None;
+        if query.is_empty() {
+            return;
+        }
+        self.find_history.retain(|q| *q != query);
+        self.find_history.push(query);
+        let excess = self.find_history.len().saturating_sub(20);
+        self.find_history.drain(..excess);
     }
 
     /// The active tab's selections as (anchor, head) pairs.
@@ -13284,6 +13328,46 @@ mod tests {
         let _ = app.update(Message::ReplaceAll);
         assert_eq!(text_of(&app), "1a 2b\n");
         assert_eq!(std::fs::read_to_string(dir.join("b.rs")).unwrap(), "3c\n");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn find_history_with_up_and_down() {
+        let (dir, mut app, _) = split_app("findhist", &[("a.rs", "alpha beta gamma\n")]);
+        let search = |app: &mut App, q: &str| {
+            let _ = app.update(Message::Action(Action::Find));
+            let _ = app.update(Message::FindInput(q.into()));
+            let _ = app.update(Message::FindSubmit);
+            let _ = app.update(Message::Escape);
+        };
+        search(&mut app, "alpha");
+        search(&mut app, "beta");
+        search(&mut app, "alpha"); // again: moves to the end, no repeat
+        assert_eq!(app.find_history, ["beta", "alpha"]);
+        let _ = app.update(Message::Action(Action::Find));
+        let query = |app: &App| app.find.as_ref().unwrap().query.clone();
+        press(
+            &mut app,
+            Key::Named(Named::ArrowUp),
+            Modifiers::empty(),
+            None,
+        );
+        assert_eq!(query(&app), "alpha");
+        press(
+            &mut app,
+            Key::Named(Named::ArrowUp),
+            Modifiers::empty(),
+            None,
+        );
+        assert_eq!(query(&app), "beta");
+        press(
+            &mut app,
+            Key::Named(Named::ArrowDown),
+            Modifiers::empty(),
+            None,
+        );
+        assert_eq!(query(&app), "alpha");
+        assert_eq!(app.find.as_ref().unwrap().found.len(), 1, "and it searches");
         let _ = std::fs::remove_dir_all(dir);
     }
 
