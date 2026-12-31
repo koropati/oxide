@@ -355,8 +355,8 @@ pub(crate) fn outdent_closer(doc: &mut Document, typed: &str) -> Result<()> {
 /// the current one's indentation, one `unit` deeper after an opening bracket
 /// or a trailing `:`; between a bracket pair (`{|}`) the closer moves to its
 /// own line and the cursor sits on an indented line between them.
-// LIMIT: bracket and colon rules for every language; VS Code reads each
-// language's own indentation and onEnter rules.
+// LIMIT: bracket, colon and comment rules for every language; VS Code reads
+// each language's own indentation and onEnter rules (e.g. outdenting `else`).
 pub(crate) fn enter(doc: &mut Document, unit: &str) -> Result<()> {
     let b = doc.buffer();
     let eol = doc.line_ending().as_str();
@@ -386,15 +386,40 @@ pub(crate) fn enter(doc: &mut Document, unit: &str) -> Result<()> {
             (last, next),
             (Some('{'), Some('}')) | (Some('['), Some(']')) | (Some('('), Some(')'))
         );
-        let inner = if opens {
-            format!("{indent}{unit}")
+        // Comments go on, as VS Code's onEnter rules: `///` and `//!` doc
+        // comments, and ` * ` lines in a `/** */` block.
+        let lead = before.trim_start();
+        let comment = if lead.starts_with("///") || lead.starts_with("//!") {
+            Some(format!("{indent}{} ", &lead[..3]))
+        } else if lead.starts_with("/**") && !lead.contains("*/") {
+            Some(format!("{indent} * "))
+        } else if (lead == "*" || lead.starts_with("* ")) && !lead.contains("*/") {
+            Some(format!("{indent}* "))
         } else {
-            indent.clone()
+            None
         };
-        let insert = if pair {
+        // `/**|*/`: the closer goes on its own line under the new ` * ` one.
+        let closes_doc = comment.is_some() && after.trim_start().starts_with("*/");
+        let inner = match &comment {
+            Some(prefix) => prefix.clone(),
+            None if opens => format!("{indent}{unit}"),
+            None => indent.clone(),
+        };
+        let insert = if closes_doc {
+            format!("{eol}{inner}{eol}{indent} ")
+        } else if pair && comment.is_none() {
             format!("{eol}{inner}{eol}{indent}")
         } else {
             format!("{eol}{inner}")
+        };
+        // The spaces before that closer go, so it lines up.
+        let end = if closes_doc {
+            end + after
+                .chars()
+                .take_while(|c| *c == ' ' || *c == '\t')
+                .count()
+        } else {
+            end
         };
         let cursor =
             start as isize + shift + (eol.chars().count() + inner.chars().count()) as isize;
@@ -1078,6 +1103,27 @@ mod tests {
         execute(&mut d, Command::TypePlain("}".into())).unwrap();
         d.undo().unwrap();
         assert_eq!(text(&d), "{\n    ");
+    }
+
+    #[test]
+    fn enter_continues_comments() {
+        let enter_at = |text: &str, at: &str| {
+            let mut d = Document::new(text);
+            let pos = text.find(at).unwrap() + at.len();
+            execute(&mut d, Command::SetCursor(pos)).unwrap();
+            execute(&mut d, Command::Enter("    ".into())).unwrap();
+            (d.buffer().to_string(), d.selections().as_slice()[0].head)
+        };
+        assert_eq!(enter_at("    /// Docs", "Docs").0, "    /// Docs\n    /// ");
+        assert_eq!(enter_at("//! Crate", "Crate").0, "//! Crate\n//! ");
+        assert_eq!(enter_at("/**", "/**").0, "/**\n * ");
+        assert_eq!(enter_at(" * more", "more").0, " * more\n * ");
+        let (text, head) = enter_at("/** */", "/**");
+        assert_eq!(text, "/**\n * \n */");
+        assert_eq!(head, "/**\n * ".chars().count(), "on the new * line");
+        // Plain comments and closed blocks don't go on.
+        assert_eq!(enter_at("// note", "note").0, "// note\n");
+        assert_eq!(enter_at(" */", "*/").0, " */\n ");
     }
 
     #[test]
