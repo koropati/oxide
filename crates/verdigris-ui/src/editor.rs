@@ -513,6 +513,42 @@ impl Rows {
         rows
     }
 
+    pub fn is_wrapped(&self) -> bool {
+        self.wrap.is_some()
+    }
+
+    /// Up/Down with word wrap: the offset one row above or below `offset`,
+    /// at the same visual column (the first or last offset past the ends).
+    // LIMIT: no sticky goal column across shorter rows; the domain keeps one
+    // for line moves.
+    pub fn vertical(&self, doc: &Document, offset: usize, down: bool) -> usize {
+        let b = doc.buffer();
+        let (row, from) = self.place(doc, offset);
+        let LineCol { line, col } = b.line_col(offset);
+        let visual: usize = b
+            .line_chars(line)
+            .take(col)
+            .skip(from)
+            .map(|c| if c == '\t' { 4 } else { 1 })
+            .sum();
+        let target = match (down, row) {
+            (false, 0) => return 0,
+            (true, r) if r + 1 >= self.count() => return b.len_chars(),
+            (false, r) => r - 1,
+            (true, r) => r + 1,
+        };
+        let (line, seg) = self.segment(doc, target);
+        let text: String = b.line_chars(line).skip(seg.start).take(seg.len()).collect();
+        let col = seg.start + col_for_visual(&text, visual);
+        // A wrapped row's last offset is the next row's first: stop before it.
+        let col = if seg.end < b.line_len(line) {
+            col.min(seg.end.saturating_sub(1).max(seg.start))
+        } else {
+            col
+        };
+        b.char_at(LineCol { line, col })
+    }
+
     /// The char range of `line` that `row` shows: all of it without wrap.
     pub fn segment(&self, doc: &Document, row: usize) -> (usize, std::ops::Range<usize>) {
         let line = self.line(row);
@@ -1502,6 +1538,26 @@ mod tests {
             (3, 4),
             "the hidden line sits on its fold's row"
         );
+    }
+
+    #[test]
+    fn up_and_down_by_wrapped_rows() {
+        let doc = Document::new("aaa bbb ccc\nshort\n");
+        let rows = Rows::wrapped(&doc, 8);
+        assert_eq!(
+            rows.vertical(&doc, 1, true),
+            9,
+            "row 0 col 1 -> row 1 col 1"
+        );
+        assert_eq!(rows.vertical(&doc, 9, true), 13, "-> the next line, col 1");
+        assert_eq!(rows.vertical(&doc, 13, false), 9, "and back up");
+        assert_eq!(
+            rows.vertical(&doc, 6, true),
+            11,
+            "past a short row's end: its end"
+        );
+        assert_eq!(rows.vertical(&doc, 2, false), 0, "above the first row");
+        assert_eq!(rows.vertical(&doc, 18, true), 18, "below the last row");
     }
 
     #[test]
