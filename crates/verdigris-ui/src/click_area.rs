@@ -265,3 +265,161 @@ impl<'a, M: Clone + 'a, Theme: 'a, R: renderer::Renderer + 'a> From<ClickArea<'a
         Element::new(area)
     }
 }
+
+/// Reports a right-click with where it landed in the window, also inside a
+/// scrollable (whose content sees the cursor shifted by its offset).
+pub struct RightClick<'a, M, Theme, R> {
+    content: Element<'a, M, Theme, R>,
+    on_right: Box<dyn Fn(Point) -> M + 'a>,
+}
+
+/// The content's translation from window coordinates, as the last
+/// `overlay` call (made before each event pass) was given it.
+#[derive(Default)]
+struct Shift(Vector);
+
+pub fn right_click<'a, M, Theme, R>(
+    content: impl Into<Element<'a, M, Theme, R>>,
+    on_right: impl Fn(Point) -> M + 'a,
+) -> RightClick<'a, M, Theme, R> {
+    RightClick {
+        content: content.into(),
+        on_right: Box::new(on_right),
+    }
+}
+
+impl<M, Theme, R: renderer::Renderer> Widget<M, Theme, R> for RightClick<'_, M, Theme, R> {
+    fn tag(&self) -> tree::Tag {
+        tree::Tag::of::<Shift>()
+    }
+
+    fn state(&self) -> tree::State {
+        tree::State::new(Shift::default())
+    }
+
+    fn children(&self) -> Vec<Tree> {
+        vec![Tree::new(&self.content)]
+    }
+
+    fn diff(&self, tree: &mut Tree) {
+        tree.diff_children(std::slice::from_ref(&self.content));
+    }
+
+    fn size(&self) -> Size<Length> {
+        self.content.as_widget().size()
+    }
+
+    fn layout(&mut self, tree: &mut Tree, renderer: &R, limits: &layout::Limits) -> layout::Node {
+        self.content
+            .as_widget_mut()
+            .layout(&mut tree.children[0], renderer, limits)
+    }
+
+    fn operate(
+        &mut self,
+        tree: &mut Tree,
+        layout: Layout<'_>,
+        renderer: &R,
+        operation: &mut dyn Operation,
+    ) {
+        self.content
+            .as_widget_mut()
+            .operate(&mut tree.children[0], layout, renderer, operation);
+    }
+
+    fn update(
+        &mut self,
+        tree: &mut Tree,
+        event: &Event,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        renderer: &R,
+        clipboard: &mut dyn Clipboard,
+        shell: &mut Shell<'_, M>,
+        viewport: &Rectangle,
+    ) {
+        self.content.as_widget_mut().update(
+            &mut tree.children[0],
+            event,
+            layout,
+            cursor,
+            renderer,
+            clipboard,
+            shell,
+            viewport,
+        );
+        if let Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Right)) = event
+            && !shell.is_event_captured()
+            && cursor.is_over(layout.bounds())
+            && let Some(p) = cursor.position()
+        {
+            let Shift(shift) = *tree.state.downcast_ref::<Shift>();
+            shell.publish((self.on_right)(p + shift));
+            shell.capture_event();
+        }
+    }
+
+    fn mouse_interaction(
+        &self,
+        tree: &Tree,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+        renderer: &R,
+    ) -> mouse::Interaction {
+        self.content.as_widget().mouse_interaction(
+            &tree.children[0],
+            layout,
+            cursor,
+            viewport,
+            renderer,
+        )
+    }
+
+    fn draw(
+        &self,
+        tree: &Tree,
+        renderer: &mut R,
+        theme: &Theme,
+        style: &renderer::Style,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+    ) {
+        self.content.as_widget().draw(
+            &tree.children[0],
+            renderer,
+            theme,
+            style,
+            layout,
+            cursor,
+            viewport,
+        );
+    }
+
+    fn overlay<'b>(
+        &'b mut self,
+        tree: &'b mut Tree,
+        layout: Layout<'b>,
+        renderer: &R,
+        viewport: &Rectangle,
+        translation: Vector,
+    ) -> Option<overlay::Element<'b, M, Theme, R>> {
+        *tree.state.downcast_mut::<Shift>() = Shift(translation);
+        self.content.as_widget_mut().overlay(
+            &mut tree.children[0],
+            layout,
+            renderer,
+            viewport,
+            translation,
+        )
+    }
+}
+
+impl<'a, M: 'a, Theme: 'a, R: renderer::Renderer + 'a> From<RightClick<'a, M, Theme, R>>
+    for Element<'a, M, Theme, R>
+{
+    fn from(area: RightClick<'a, M, Theme, R>) -> Self {
+        Element::new(area)
+    }
+}

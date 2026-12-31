@@ -113,6 +113,12 @@ const OPEN_PATH_INPUT_ID: &str = "open-path-input";
 const EXPLORER_INPUT_ID: &str = "explorer-input";
 const RENAME_INPUT_ID: &str = "rename-input";
 const MAX_SEARCH_HITS: usize = 2_000;
+/// The window's size at start.
+const WINDOW_SIZE: Size = Size::new(1280.0, 800.0);
+
+/// Width of a menu row (context, Accounts and Manage menus).
+const MENU_WIDTH: f32 = 300.0;
+
 const PRIMARY: &str = if cfg!(target_os = "macos") {
     "⌘"
 } else {
@@ -1195,6 +1201,8 @@ struct App {
     logo: image::Handle,
     /// Maximized from our title bar (its button shows Restore; edges don't resize).
     maximized: bool,
+    /// The window's size, to keep context menus inside it.
+    window_size: Size,
     find: Option<FindWidget>,
     /// Watches the open folders, open files' folders and `.git` (ADR-0012).
     watcher: Option<DirWatcher>,
@@ -1238,6 +1246,8 @@ struct App {
     /// The open Accounts or Manage menu, and the accounts it shows (`None`
     /// while they load).
     corner: Option<Corner>,
+    /// A tab's context menu: (group, tab, where the right-click was).
+    tab_menu: Option<(usize, u64, iced::Point)>,
     accounts: Option<Accounts>,
     /// Auto save after a delay: when it is due, and whether a timer runs.
     autosave_due: Option<Instant>,
@@ -1446,7 +1456,7 @@ enum Message {
     CloseRequested(window::Id),
     WindowResize(window::Direction),
     /// The window changed size: maximized (by us or the window manager) or not.
-    WindowResized(window::Id),
+    WindowResized(window::Id, Size),
     Maximized(bool),
     /// An editor action from a group's tab bar: focus the group, then run it
     /// (Alt turns Split Right into Split Down, as in VS Code).
@@ -1457,6 +1467,10 @@ enum Message {
     LeaveMenu,
     Resize(Part, f32),
     CloseMenu,
+    /// A right-click on a tab: (group, tab, window point).
+    TabMenu(usize, u64, iced::Point),
+    /// A pick in the tab's context menu: done to that tab.
+    TabMenuPick(Action),
     ShowView(View),
     SearchInput(String),
     SearchToggle(FindToggle),
@@ -1606,6 +1620,7 @@ impl App {
             split: SplitAxis::Right,
             modifiers: Modifiers::empty(),
             maximized: false,
+            window_size: WINDOW_SIZE,
             find: None,
             watcher: None,
             watch_wanted: Default::default(),
@@ -1627,6 +1642,7 @@ impl App {
             settings_ui: None,
             keys_ui: None,
             corner: None,
+            tab_menu: None,
             accounts: None,
             autosave_due: None,
             autosave_timer: false,
@@ -2291,6 +2307,7 @@ impl App {
                     && !self.close_palette()
                     && self.menu.take().is_none()
                     && self.corner.take().is_none()
+                    && self.tab_menu.take().is_none()
                     && self.find.take().is_none()
                 {
                     self.diff = None;
@@ -3239,7 +3256,28 @@ impl App {
             }
             Message::WindowMinimize => window::latest().and_then(|id| window::minimize(id, true)),
             Message::WindowToggleMaximize => window::latest().and_then(window::toggle_maximize),
-            Message::WindowResized(id) => window::is_maximized(id).map(Message::Maximized),
+            Message::WindowResized(id, size) => {
+                self.window_size = size;
+                if CUSTOM_TITLE_BAR {
+                    window::is_maximized(id).map(Message::Maximized)
+                } else {
+                    Task::none()
+                }
+            }
+            Message::TabMenu(group, id, at) => {
+                self.menu = None;
+                self.corner = None;
+                self.tab_menu = Some((group, id, at));
+                Task::none()
+            }
+            Message::TabMenuPick(action) => {
+                let Some((group, id, _)) = self.tab_menu.take() else {
+                    return Task::none();
+                };
+                // VS Code acts on the clicked tab: make it the active one first.
+                let activated = self.update_inner(Message::ActivateTab(group, id));
+                Task::batch([activated, self.perform(action)])
+            }
             Message::Maximized(maximized) => {
                 self.maximized = maximized;
                 Task::none()
@@ -3615,6 +3653,7 @@ impl App {
     fn perform(&mut self, action: Action) -> Task<Message> {
         self.menu = None;
         self.corner = None;
+        self.tab_menu = None;
         match action {
             Action::NewFile => {
                 self.workspace.new_untitled();
@@ -7512,6 +7551,19 @@ impl App {
             ];
             return stack![base, backdrop, overlay].into();
         }
+        if let Some((_, _, at)) = self.tab_menu {
+            let backdrop = mouse_area(Space::new().width(Length::Fill).height(Length::Fill))
+                .on_press(Message::Escape);
+            let (items, height) = self.tab_menu_items();
+            // Inside the window, as VS Code flips a menu that would run off it.
+            let x = at.x.min(self.window_size.width - MENU_WIDTH - 8.0).max(0.0);
+            let y = at.y.min(self.window_size.height - height - 8.0).max(0.0);
+            let overlay = column![
+                Space::new().height(y),
+                row![Space::new().width(x), menu_card(items)]
+            ];
+            return stack![base, backdrop, overlay].into();
+        }
         let Some(menu) = self.menu else {
             return base.into();
         };
@@ -7530,6 +7582,29 @@ impl App {
             row![Space::new().width(x), menu_dropdown(menu)]
         ];
         stack![base, backdrop, dropdown].into()
+    }
+
+    /// A tab's context menu, and about how tall it is.
+    fn tab_menu_items(&self) -> (Vec<Element<'static, Message>>, f32) {
+        let act = |label: &str, keys: &str, action: Action| {
+            let keys = self
+                .keymap
+                .keys_for(action)
+                .map_or_else(|| shortcut_label(keys), |(k, _)| k);
+            menu_row(label.into(), keys, Message::TabMenuPick(action))
+        };
+        let items = vec![
+            act("Close", "W", Action::CloseTab),
+            act("Close Others", "", Action::CloseOtherEditors),
+            act("Close to the Right", "", Action::CloseEditorsToRight),
+            act("Close Saved", "", Action::CloseSavedEditors),
+            act("Close All", "", Action::CloseAllEditors),
+            menu_separator(),
+            act("Copy Path", "", Action::CopyPath),
+            act("Copy Relative Path", "", Action::CopyRelativePath),
+        ];
+        // Rows are about 26 px, a separator 9, plus the card's padding.
+        (items, 7.0 * 26.0 + 9.0 + 8.0)
     }
 
     /// VS Code's Accounts and Manage (gear) menus.
@@ -8730,11 +8805,12 @@ impl App {
                     theme::colors().tab_inactive_bg
                 })
             });
-            tabs = tabs.push(
+            tabs = tabs.push(click_area::right_click(
                 mouse_area(cell)
                     .on_press(Message::ActivateTab(group, id))
                     .on_middle_press(Message::CloseTab(group, id)),
-            );
+                move |at| Message::TabMenu(group, id, at),
+            ));
         }
         // VS Code's editor actions at the tab bar's right end.
         let mut actions = row![].spacing(2).padding([0, 6]).align_y(Alignment::Center);
@@ -9720,9 +9796,7 @@ impl App {
             unfocused,
             window::close_requests().map(Message::CloseRequested),
         ];
-        if CUSTOM_TITLE_BAR {
-            subs.push(window::resize_events().map(|(id, _)| Message::WindowResized(id)));
-        }
+        subs.push(window::resize_events().map(|(id, size)| Message::WindowResized(id, size)));
         if wants_frames {
             subs.push(window::frames().map(Message::Frame));
         }
@@ -10013,7 +10087,7 @@ fn menu_row(label: String, keys: String, message: Message) -> Element<'static, M
         text(label).size(13).width(Length::Fill),
         text(keys).size(12).color(theme::colors().description_fg)
     ])
-    .width(300)
+    .width(MENU_WIDTH)
     .padding([5, 14])
     .on_press(message)
     .style(|_, status| button::Style {
@@ -10905,7 +10979,7 @@ fn main() -> iced::Result {
     // Benchmarks run fullscreen: Wayland compositors stop frame callbacks for
     // windows hidden behind others, which would stall the frame loop.
     let window = window::Settings {
-        size: Size::new(1280.0, 800.0),
+        size: WINDOW_SIZE,
         fullscreen: config.bench_frames > 0,
         icon: window::icon::from_rgba(ICON_RGBA.to_vec(), 64, 64).ok(),
         // Wayland app_id / X11 WM_CLASS on Linux: lets desktops match the window
@@ -12523,6 +12597,27 @@ mod tests {
             LanguageEvent::Edits(8, vec![(path.clone(), vec![late])]),
         ));
         assert_eq!(text_of(&app), "// yz!x");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn tab_context_menu_acts_on_the_clicked_tab() {
+        let files = [("a.rs", "a"), ("b.rs", "b"), ("c.rs", "c")];
+        let (dir, mut app, ids) = split_app("tabmenu", &files);
+        let titles =
+            |app: &App| -> Vec<String> { app.workspace.tabs().iter().map(|t| t.title()).collect() };
+        let _ = app.update(Message::ActivateTab(0, ids[2]));
+        // Near the window's corner: the menu stays inside it.
+        let at = iced::Point::new(5000.0, 5000.0);
+        let _ = app.update(Message::TabMenu(0, ids[0], at));
+        let _ = app.view();
+        assert!(app.tab_menu.is_some());
+        let _ = app.update(Message::Escape);
+        assert!(app.tab_menu.is_none(), "Escape closes it");
+        let _ = app.update(Message::TabMenu(0, ids[0], at));
+        let _ = app.update(Message::TabMenuPick(Action::CloseEditorsToRight));
+        assert!(app.tab_menu.is_none());
+        assert_eq!(titles(&app), ["a.rs"], "closed right of a, not of c");
         let _ = std::fs::remove_dir_all(dir);
     }
 
