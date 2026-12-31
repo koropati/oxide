@@ -67,7 +67,7 @@ Legenda: ✅ selesai · ⏳ berikutnya · ☐ belum
 - ✅ `editor.showFoldingControls`: "always" memberi chevron di setiap baris yang bisa dilipat (dicek per baris terlihat, O(1): baris teks berikutnya lebih menjorok, atau rentang server), "mouseover" (default) hanya baris terlipat, "never" tanpa chevron; biaya ketik sama dengan tanpa chevron
 - ☐ Folding lanjutan: chevron saat hover (butuh redraw saat pointer bergerak di gutter), rentang LSP dipetakan lewat edit sebelum jawaban berikutnya
 - ✅ Sticky scroll berwarna sintaks: baris yang dipin di-highlight sendiri (jendela kecil per baris) dan di-cache per versi dan set baris
-- ☐ Sticky scroll lanjutan: folding range dari language server
+- ✅ Sticky scroll dari simbol language server (model `outlineModel` bawaan VS Code): baris nama simbol yang badannya melewati baris teratas; tanpa server tetap dari indentasi
 - ✅ Indent Line / Outdent Line (Ctrl+] / Ctrl+[, menu Edit) untuk baris terpilih dengan atau tanpa seleksi; Trigger Parameter Hints (Ctrl+Shift+Space) meminta signature help; Ctrl+Space hanya tanpa Shift
 - ✅ Expand/Shrink Selection (Shift+Alt+→/←, Ctrl+Shift+Cmd di macOS, menu Selection): kata → isi string → string → isi bracket → bracket → teks baris → baris → dokumen; Shrink kembali lewat riwayat selama seleksi tidak berubah
 - ✅ Cursor Undo (Ctrl+U, menu Selection, `cursorUndo`): kembali ke posisi kursor sebelumnya selama teks tidak berubah (50 langkah)

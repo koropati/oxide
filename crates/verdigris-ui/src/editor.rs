@@ -396,8 +396,8 @@ fn change_at(changes: &[LineChange], line: usize, lines: usize) -> Option<LineCh
 /// Sticky scroll: the lines that open the blocks around `top` (the first line
 /// in view), outermost first, at most `max`. Blocks come from indentation, as
 /// VS Code finds them for languages without a folding provider.
-// LIMIT: looks 2000 lines up; folding ranges from the language server would
-// also catch blocks whose header is less indented than usual.
+// LIMIT: looks 2000 lines up. Used when no language server gives symbols
+// (see `sticky_from_symbols`).
 pub fn sticky_lines(doc: &Document, top: usize, max: usize) -> Vec<usize> {
     let b = doc.buffer();
     let lines = b.len_lines();
@@ -415,6 +415,25 @@ pub fn sticky_lines(doc: &Document, top: usize, max: usize) -> Vec<usize> {
         }
     }
     out.reverse();
+    out.truncate(max);
+    out
+}
+
+/// The sticky lines from a language server's symbols (VS Code's default
+/// `outlineModel`): the name line of each symbol whose body runs past `top`,
+/// outermost first, at most `max`.
+pub fn sticky_from_symbols(
+    symbols: &[verdigris_application::DocumentSymbol],
+    top: usize,
+    max: usize,
+) -> Vec<usize> {
+    let mut out: Vec<usize> = symbols
+        .iter()
+        .filter(|s| s.pos.line < top && top <= s.range.end.line)
+        .map(|s| s.pos.line)
+        .collect();
+    out.sort_unstable();
+    out.dedup();
     out.truncate(max);
     out
 }
@@ -1358,6 +1377,32 @@ fn paragraph<'a, M: 'a>(spans: Vec<text::Span<'a, (), Font>>, opts: Options) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sticky_lines_from_symbols() {
+        use verdigris_application::{CompletionKind, DocumentSymbol};
+        // impl at 2 (doc comment from 0) to 20, fn at 5 to 9, fn at 11 to 18.
+        let sym = |name: &str, start: usize, line: usize, end: usize| DocumentSymbol {
+            name: name.into(),
+            detail: None,
+            kind: CompletionKind::Function,
+            pos: LineCol { line, col: 4 },
+            range: LineCol {
+                line: start,
+                col: 0,
+            }..LineCol { line: end, col: 1 },
+            depth: 0,
+        };
+        let symbols = [sym("S", 0, 2, 20), sym("a", 5, 5, 9), sym("b", 11, 11, 18)];
+        assert_eq!(
+            sticky_from_symbols(&symbols, 7, 5),
+            [2, 5],
+            "the name lines"
+        );
+        assert_eq!(sticky_from_symbols(&symbols, 10, 5), [2]);
+        assert_eq!(sticky_from_symbols(&symbols, 2, 5), Vec::<usize>::new());
+        assert_eq!(sticky_from_symbols(&symbols, 15, 1), [2], "outermost kept");
+    }
 
     #[test]
     fn gutter_marker_lookup() {
