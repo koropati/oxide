@@ -48,9 +48,9 @@ use verdigris_application::FileSystem as _;
 use verdigris_application::VersionControl as _;
 use verdigris_application::{
     Case, Close, Command, FindOptions, Highlighted, LineChange, LineCol, LineEnding, MAX_FILES,
-    Reload, SearchHit, Workspace, child_path, copy_text, cut, execute, expand_replacement,
-    find_in_document, highlight_window, quick_diff, region_at, replace_in_document,
-    replace_in_file, search, workspace_files,
+    PathFilter, Reload, SearchHit, Workspace, child_path, copy_text, cut, execute,
+    expand_replacement, find_in_document, highlight_window, quick_diff, region_at,
+    replace_in_document, replace_in_file, search, workspace_files,
 };
 use verdigris_application::{ChatMessage, Role, StashOp, SyncOp};
 use verdigris_application::{
@@ -990,6 +990,10 @@ struct App {
     search_query: String,
     /// The Search view's Match Case / Whole Word / Regex toggles.
     search_opts: FindOptions,
+    /// Files to include / exclude (glob patterns), shown by the "..." toggle.
+    search_include: String,
+    search_exclude: String,
+    search_details: bool,
     /// Git status of the open folder; `None` outside a repository (or without git).
     repo: Option<RepoStatus>,
     commit_message: String,
@@ -1382,6 +1386,10 @@ enum Message {
     ShowView(View),
     SearchInput(String),
     SearchToggle(FindToggle),
+    SearchInclude(String),
+    SearchExclude(String),
+    /// The "..." under the search box: files to include / exclude.
+    ToggleSearchDetails,
     SearchDone(u64, Result<Vec<SearchHit>, String>),
     FilesLoaded(Result<Vec<PathBuf>, String>),
     PaletteInput(String),
@@ -1441,6 +1449,9 @@ impl App {
             files: None,
             search_query: String::new(),
             search_opts: FindOptions::default(),
+            search_include: String::new(),
+            search_exclude: String::new(),
+            search_details: false,
             repo: None,
             commit_message: String::new(),
             timeline_for: None,
@@ -3279,6 +3290,18 @@ impl App {
             }
             Message::ShowView(view) => self.show_view(view),
             Message::SearchInput(query) => self.start_search(query),
+            Message::SearchInclude(globs) => {
+                self.search_include = globs;
+                self.start_search(self.search_query.clone())
+            }
+            Message::SearchExclude(globs) => {
+                self.search_exclude = globs;
+                self.start_search(self.search_query.clone())
+            }
+            Message::ToggleSearchDetails => {
+                self.search_details ^= true;
+                Task::none()
+            }
             Message::SearchToggle(toggle) => {
                 let o = &mut self.search_opts;
                 match toggle {
@@ -5529,9 +5552,11 @@ impl App {
         }
         self.search_status = "Searching…".into();
         let (generation, root, opts) = (self.search_generation, self.root(), self.search_opts);
+        let filter = PathFilter::new(&self.search_include, &self.search_exclude);
         Task::perform(
             async move {
-                search(&LocalFs, &root, &query, opts, MAX_SEARCH_HITS).map_err(|e| e.to_string())
+                search(&LocalFs, &root, &query, opts, &filter, MAX_SEARCH_HITS)
+                    .map_err(|e| e.to_string())
             },
             move |result| Message::SearchDone(generation, result),
         )
@@ -7973,17 +7998,48 @@ impl App {
                     .style(|_, status| theme::flat(false, status, theme::colors().fg)),
             );
         }
-        column![
-            container(
-                column![
-                    input,
-                    row![replace, replace_all]
-                        .spacing(4)
-                        .align_y(Alignment::Center)
-                ]
+        // VS Code's "..." (Toggle Search Details): files to include / exclude.
+        let details = button(icon(glyph::ELLIPSIS, 14).color(theme::colors().fg))
+            .padding([0, 4])
+            .on_press(Message::ToggleSearchDetails)
+            .style(|_, status| theme::flat(false, status, theme::colors().fg));
+        let mut fields = column![
+            input,
+            row![replace, replace_all]
                 .spacing(4)
-            )
-            .padding([0, 12]),
+                .align_y(Alignment::Center),
+            row![
+                Space::new().width(Length::Fill),
+                tip_button(details.into(), "Toggle Search Details".into())
+            ],
+        ]
+        .spacing(4);
+        if self.search_details {
+            let globs = |label: &'static str, value: &str, on: fn(String) -> Message| {
+                column![
+                    text(label).size(11).color(theme::colors().description_fg),
+                    text_input("e.g. *.rs, src/**", value)
+                        .on_input(on)
+                        .padding([4, 6])
+                        .size(13)
+                        .style(input_style),
+                ]
+                .spacing(2)
+            };
+            fields = fields
+                .push(globs(
+                    "files to include",
+                    &self.search_include,
+                    Message::SearchInclude,
+                ))
+                .push(globs(
+                    "files to exclude",
+                    &self.search_exclude,
+                    Message::SearchExclude,
+                ));
+        }
+        column![
+            container(fields).padding([0, 12]),
             container(
                 text(self.search_status.clone())
                     .size(12)
@@ -12454,10 +12510,29 @@ mod tests {
             &dir,
             r"(\w)(\d)",
             app.search_opts,
+            &PathFilter::default(),
             MAX_SEARCH_HITS,
         )
         .unwrap();
         assert_eq!(hits.len(), 2, "one line in each file");
+        // Files to include / exclude narrow it, and searching again follows them.
+        let _ = app.update(Message::ToggleSearchDetails);
+        let _ = app.view();
+        let generation = app.search_generation;
+        let _ = app.update(Message::SearchExclude("b.rs".into()));
+        assert_eq!(app.search_generation, generation + 1);
+        let filter = PathFilter::new(&app.search_include, &app.search_exclude);
+        let only_a = search(
+            &LocalFs,
+            &dir,
+            r"(\w)(\d)",
+            app.search_opts,
+            &filter,
+            MAX_SEARCH_HITS,
+        )
+        .unwrap();
+        assert_eq!(only_a.len(), 1);
+        let _ = app.update(Message::SearchExclude(String::new()));
         let _ = app.update(Message::SearchDone(app.search_generation, Ok(hits)));
         let _ = app.view();
         // Replace All with captures: the open file in its buffer, the other on disk.

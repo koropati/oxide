@@ -5,6 +5,7 @@ mod assistant;
 mod editing;
 mod files;
 mod folding;
+mod glob;
 mod language;
 mod line_diff;
 mod search;
@@ -23,6 +24,7 @@ pub use files::{
     DirEntry, FileError, FileSystem, child_path, list_dir, open, save, workspace_files,
 };
 pub use folding::{hidden_lines, region_at};
+pub use glob::PathFilter;
 pub use language::{
     CodeAction, CompletionItem, CompletionKind, Completions, Diagnostic, DocumentSymbol,
     LanguageClient, LanguageEvent, Location, Severity, SignatureHelp, TextEdit, WorkspaceSymbol,
