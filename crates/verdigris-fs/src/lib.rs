@@ -66,6 +66,16 @@ impl FileSystem for LocalFs {
         }
     }
 
+    fn copy(&self, from: &Path, to: &Path) -> io::Result<()> {
+        if fs::symlink_metadata(to).is_ok() {
+            return Err(io::ErrorKind::AlreadyExists.into());
+        }
+        if to.starts_with(from) {
+            return Err(io::Error::other("a folder can't be copied into itself"));
+        }
+        copy_tree(from, to)
+    }
+
     fn list_dir(&self, dir: &Path) -> io::Result<Vec<DirEntry>> {
         // read_dir first: its io::Error keeps the real kind (NotFound, PermissionDenied).
         let children = fs::read_dir(dir)?;
@@ -190,6 +200,21 @@ fn temp_sibling(target: &Path) -> io::Result<PathBuf> {
     Ok(target.with_file_name(tmp_name))
 }
 
+/// `from` (a file, or a folder and all inside it) copied to `to`; links are
+/// followed, so the copy holds what they point to.
+// LIMIT: symlinks are copied as their targets' contents; VS Code keeps them as links.
+fn copy_tree(from: &Path, to: &Path) -> io::Result<()> {
+    if !fs::metadata(from)?.is_dir() {
+        return fs::copy(from, to).map(drop);
+    }
+    fs::create_dir(to)?;
+    for entry in fs::read_dir(from)? {
+        let entry = entry?;
+        copy_tree(&entry.path(), &to.join(entry.file_name()))?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -247,6 +272,27 @@ mod tests {
         fs.remove(&b).unwrap();
         assert!(fs.remove(&b).is_err(), "already gone");
         assert_eq!(t.entries(), ["moved", "sub"]);
+    }
+
+    #[test]
+    fn copies_files_and_folders_without_clobbering() {
+        let t = TempDir::new("copy");
+        let fs = LocalFs;
+        fs::create_dir_all(t.0.join("d/e")).unwrap();
+        fs::write(t.0.join("d/e/x.rs"), "x").unwrap();
+        fs::write(t.0.join("a.rs"), "a").unwrap();
+        fs.copy(&t.0.join("d"), &t.0.join("d2")).unwrap();
+        assert_eq!(fs::read_to_string(t.0.join("d2/e/x.rs")).unwrap(), "x");
+        fs.copy(&t.0.join("a.rs"), &t.0.join("b.rs")).unwrap();
+        assert!(
+            fs.copy(&t.0.join("a.rs"), &t.0.join("b.rs")).is_err(),
+            "never replaces"
+        );
+        assert!(
+            fs.copy(&t.0.join("d"), &t.0.join("d/e/f")).is_err(),
+            "not into itself"
+        );
+        assert_eq!(t.entries(), ["a.rs", "b.rs", "d", "d2"]);
     }
 
     #[test]

@@ -38,6 +38,64 @@ pub trait FileSystem {
     fn remove(&self, _path: &Path) -> io::Result<()> {
         Err(io::ErrorKind::Unsupported.into())
     }
+    /// Copy a file, or a folder with everything in it; fails if `to` exists.
+    fn copy(&self, _from: &Path, _to: &Path) -> io::Result<()> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+}
+
+/// The Explorer's Paste: `from` copied (or moved, for a cut) into `dir`
+/// under a name not taken there yet (`a copy.rs`, `a copy 2.rs`, as VS Code
+/// names them); returns where it went.
+pub fn paste(fs: &impl FileSystem, from: &Path, dir: &Path, cut: bool) -> io::Result<PathBuf> {
+    if dir.starts_with(from) {
+        return Err(io::Error::other("a folder can't go inside itself"));
+    }
+    if cut && from.parent() == Some(dir) {
+        return Ok(from.to_path_buf());
+    }
+    let name = from
+        .file_name()
+        .ok_or_else(|| io::Error::other("nothing to paste"))?;
+    let taken: std::collections::HashSet<std::ffi::OsString> = fs
+        .list_dir(dir)?
+        .into_iter()
+        .filter_map(|e| e.path.file_name().map(ToOwned::to_owned))
+        .collect();
+    let to = dir.join(
+        free_name(name, |n| taken.contains(n))
+            .ok_or_else(|| io::Error::other("no free name left for the copy"))?,
+    );
+    if cut {
+        fs.rename(from, &to)?;
+    } else {
+        fs.copy(from, &to)?;
+    }
+    Ok(to)
+}
+
+/// `name`, or `stem copy.ext`, `stem copy 2.ext`... whichever isn't taken.
+fn free_name(
+    name: &std::ffi::OsStr,
+    taken: impl Fn(&std::ffi::OsStr) -> bool,
+) -> Option<std::ffi::OsString> {
+    if !taken(name) {
+        return Some(name.to_owned());
+    }
+    let path = Path::new(name);
+    let stem = path.file_stem().unwrap_or(name);
+    (1..10_000).find_map(|n| {
+        let mut candidate = stem.to_os_string();
+        candidate.push(" copy");
+        if n > 1 {
+            candidate.push(format!(" {n}"));
+        }
+        if let Some(ext) = path.extension() {
+            candidate.push(".");
+            candidate.push(ext);
+        }
+        (!taken(&candidate)).then_some(candidate)
+    })
 }
 
 /// A name typed for a new or renamed entry, as a path under `dir`. Empty
@@ -153,6 +211,57 @@ mod tests {
 
     use super::*;
     use crate::{Command, execute};
+
+    #[test]
+    fn paste_finds_a_free_name_and_moves_on_cut() {
+        #[derive(Default)]
+        struct Fs(RefCell<Vec<String>>);
+        impl FileSystem for Fs {
+            fn read(&self, _: &Path) -> io::Result<Vec<u8>> {
+                Ok(Vec::new())
+            }
+            fn write_atomic(&self, _: &Path, _: &[u8]) -> io::Result<()> {
+                Ok(())
+            }
+            fn walk_files(&self, _: &Path, _: usize) -> io::Result<Vec<PathBuf>> {
+                Ok(Vec::new())
+            }
+            fn list_dir(&self, dir: &Path) -> io::Result<Vec<DirEntry>> {
+                let entry = |n: &str| DirEntry {
+                    path: dir.join(n),
+                    is_dir: false,
+                    ignored: false,
+                };
+                Ok(vec![entry("a.rs"), entry("a copy.rs"), entry(".env")])
+            }
+            fn copy(&self, from: &Path, to: &Path) -> io::Result<()> {
+                let call = format!("copy {} {}", from.display(), to.display());
+                self.0.borrow_mut().push(call);
+                Ok(())
+            }
+            fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
+                let call = format!("move {} {}", from.display(), to.display());
+                self.0.borrow_mut().push(call);
+                Ok(())
+            }
+        }
+        let fs = Fs::default();
+        let dir = Path::new("/p");
+        let to = |from: &str, cut| paste(&fs, Path::new(from), dir, cut).unwrap();
+        assert_eq!(to("/p/a.rs", false), Path::new("/p/a copy 2.rs"));
+        assert_eq!(to("/q/b.rs", false), Path::new("/p/b.rs"));
+        assert_eq!(to("/q/.env", true), Path::new("/p/.env copy"));
+        assert_eq!(to("/p/a.rs", true), Path::new("/p/a.rs"), "already there");
+        assert_eq!(
+            *fs.0.borrow(),
+            [
+                "copy /p/a.rs /p/a copy 2.rs",
+                "copy /q/b.rs /p/b.rs",
+                "move /q/.env /p/.env copy"
+            ]
+        );
+        assert!(paste(&fs, Path::new("/p"), Path::new("/p/sub"), false).is_err());
+    }
 
     #[derive(Default)]
     struct MemFs(RefCell<HashMap<PathBuf, Vec<u8>>>, Vec<DirEntry>);

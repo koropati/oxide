@@ -21,7 +21,7 @@ pub use assistant::{
 };
 pub use editing::{Case, detect_indentation};
 pub use files::{
-    DirEntry, FileError, FileSystem, child_path, list_dir, open, save, workspace_files,
+    DirEntry, FileError, FileSystem, child_path, list_dir, open, paste, save, workspace_files,
 };
 pub use folding::{hidden_lines, opens_region, region_at};
 pub use glob::PathFilter;
