@@ -57,7 +57,7 @@ Brand assets and guidelines: [docs/brand](docs/brand/README.md).
     relative, interval) and `editor.renderWhitespace`.
 - **Workbench:** New Window (Ctrl+Shift+N), Open File (Ctrl+O), Open Folder, Open Recent (Ctrl+R),
   Explorer (New File, New Folder, Rename, Delete to the trash or permanently, Collapse, Copy Path, Cut/Copy/Paste files, also on right-click; arrows, Enter, F2 and Delete in the tree) with
-  OUTLINE and TIMELINE sections, breadcrumbs with the symbols around the cursor, tabs that follow their files on disk (reloaded when changed, marked
+  OUTLINE and TIMELINE sections, breadcrumbs with the symbols around the cursor (a click reveals the folder or picks a symbol), tabs that follow their files on disk (reloaded when changed, marked
   "(deleted)" when removed; middle-click, pinned tabs (Ctrl+K Shift+Enter, kept per folder), preview tabs (italic, from an Explorer click), right-click menus on tabs, Explorer entries and the text, Close All/Others/to the Right/Saved, Reopen Closed Editor
   with Ctrl+Shift+T), split editors, Quick Open (Ctrl+P), Command Palette (Ctrl+Shift+P),
   workspace Search and Replace (with Match Case, Whole Word, regex, files to include/exclude, query and replace history on Up/Down), Markdown and image previews, an integrated terminal (several, split side by side with Ctrl+Shift+5, a right-click menu), Settings

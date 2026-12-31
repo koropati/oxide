@@ -126,7 +126,8 @@ Legenda: ✅ selesai · ⏳ berikutnya · ☐ belum
 - ✅ Delete di Explorer memindahkan ke trash OS ([ADR-0015](adr/0015-os-trash.md)): freedesktop Trash di Linux (bisa dipulihkan file manager), Finder di macOS, Recycle Bin di Windows; Explorer: Delete Permanently terpisah; keduanya konfirmasi dua kali
 - ✅ Bagian OUTLINE di Explorer seperti VS Code: simbol file aktif dari language server (bertingkat, ikon simbol VS Code), klik untuk melompat; diperbarui saat file atau teksnya berubah (satu permintaan sekaligus, hanya saat terlihat), bisa dilipat dan diubah tingginya
 - ✅ Breadcrumbs simbol seperti VS Code: setelah nama file tampil rantai simbol di sekitar kursor (`impl S › go`, dengan ikon), dan OUTLINE menyorot simbol di kursor; `DocumentSymbol` kini membawa range penuh dari LSP, simbol diminta setiap file aktif atau teksnya berubah (satu permintaan sekaligus)
-- ☐ Outline lanjutan: filter, klik breadcrumb untuk daftar simbol
+- ✅ Klik breadcrumb: folder/file menampilkannya di Explorer (folder di jalurnya dibuka, Explorer dapat fokus), simbol membuka Go to Symbol in Editor
+- ☐ Outline lanjutan: filter, daftar saudara simbol langsung di breadcrumb
 - ✅ Keyboard di Explorer seperti VS Code: setelah klik di pohon, Atas/Bawah memindah seleksi (disorot), Kanan/Kiri membuka/menutup folder, Enter membuka file (bukan preview, fokus pindah ke editor) atau folder, F2 rename, Delete ke tempat sampah, Shift+Delete permanen; ketikan biasa tidak masuk ke editor
 - ✅ Cut/Copy/Paste file dan folder di Explorer (Ctrl+X/C/V di pohon, menu klik kanan): nama bebas seperti VS Code (`a copy.rs`, `a copy 2.rs`), tidak pernah menimpa, folder tidak bisa ke dalam dirinya sendiri, Cut memindah dan tab yang terbuka ikut; disalin di luar thread UI
 - ☐ Explorer lanjutan: drag & drop, filter dengan mengetik, Paste banyak file sekaligus
