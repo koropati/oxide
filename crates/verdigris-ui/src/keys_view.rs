@@ -25,8 +25,10 @@ pub enum Msg {
 #[derive(Debug, Default)]
 pub struct State {
     pub query: String,
-    /// The row waiting for its new keys.
+    /// The row waiting for its new keys, and those pressed so far (a chord
+    /// is two), saved on Enter as in VS Code.
     pub recording: Option<usize>,
+    pub pressed: Vec<crate::keymap::Stroke>,
 }
 
 /// One command in the list.
@@ -80,7 +82,7 @@ pub fn view<'a>(state: &'a State, rows: &'a [Row]) -> Element<'a, Msg> {
     .align_y(Alignment::Center);
     let note = match state.recording.and_then(|i| rows.get(i)) {
         Some(r) => format!(
-            "Press the keys for \"{}\" (Escape to cancel). They are saved to keybindings.json.",
+            "Press the keys for \"{}\", then Enter to save them to keybindings.json (Escape to cancel).",
             r.label
         ),
         None => "Click a command, then press the keys to bind to it.".into(),
@@ -101,8 +103,11 @@ pub fn view<'a>(state: &'a State, rows: &'a [Row]) -> Element<'a, Msg> {
     for i in matching(rows, &state.query) {
         let r = &rows[i];
         let recording = state.recording == Some(i);
-        let keys = if recording {
+        let keys = if recording && state.pressed.is_empty() {
             "Press keys…".into()
+        } else if recording {
+            let keys: Vec<String> = state.pressed.iter().map(|s| s.label()).collect();
+            keys.join(" ")
         } else {
             r.keys.clone()
         };
