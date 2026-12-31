@@ -1290,7 +1290,6 @@ struct App {
     /// Files copied or cut in the Explorer: (what, cut).
     file_clipboard: Option<(PathBuf, bool)>,
     /// Pinned tabs: first in their group, with a pin, kept by Close Others/All.
-    // LIMIT: not kept in the session yet.
     pinned: std::collections::HashSet<u64>,
     accounts: Option<Accounts>,
     /// Auto save after a delay: when it is due, and whether a timer runs.
@@ -6983,10 +6982,19 @@ impl App {
                 for &line in &f.folds {
                     let _ = execute(tab.doc_mut(), Command::ToggleFold(line));
                 }
+                if f.pinned {
+                    self.pinned.insert(tab.id());
+                }
                 if saved.active == Some(i) {
                     active = Some((tab.id(), f.top));
                 }
             }
+        }
+        // Pinned tabs first, in the order they were.
+        self.sync_groups();
+        let pinned = &self.pinned;
+        for g in &mut self.groups {
+            g.tabs.sort_by_key(|id| !pinned.contains(id));
         }
         let Some((id, top)) = active else {
             return Task::none();
@@ -7540,6 +7548,7 @@ impl App {
                 path: tab.path().map(Path::to_path_buf),
                 backup,
                 folds,
+                pinned: self.pinned.contains(&tab.id()),
                 line: at.line,
                 col: at.col,
                 top: if Some(tab.id()) == active {
@@ -13915,13 +13924,25 @@ mod tests {
             };
             App::boot(config, Instant::now()).0
         };
+        std::fs::write(dir.join("b.rs"), "b").unwrap();
         let mut app = boot(dir.clone());
+        let _ = app.update(Message::OpenFile(dir.join("b.rs")));
         let _ = app.update(Message::OpenFile(dir.join("a.rs")));
         let _ = app.update(Message::Action(Action::FoldAll));
+        let _ = app.update(Message::Action(Action::PinEditor));
         let _ = app.update(Message::WindowClose);
         let app = boot(dir.clone());
         let doc = app.workspace.active().unwrap().doc();
         assert_eq!(editor::Rows::new(doc).count(), 3, "x; is folded again");
+        // a.rs is pinned again, first in the group.
+        let first = app.groups[0].tabs[0];
+        assert!(app.pinned.contains(&first));
+        let a = app
+            .workspace
+            .index_of(first)
+            .map(|i| app.workspace.tabs()[i].title());
+        assert_eq!(a.as_deref(), Some("a.rs"));
+        assert_eq!(app.pinned.len(), 1);
         let _ = std::fs::remove_dir_all(dir);
     }
 

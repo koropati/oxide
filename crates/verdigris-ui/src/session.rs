@@ -29,6 +29,8 @@ pub struct OpenFile {
     pub backup: Option<PathBuf>,
     /// The first lines of its folded regions.
     pub folds: Vec<usize>,
+    /// Its tab was pinned.
+    pub pinned: bool,
 }
 
 /// Where `root`'s hot exit backups are kept: beside the sessions file, one
@@ -81,6 +83,7 @@ impl Session {
                 "top": f.top,
                 "backup": f.backup.as_deref().map(path),
                 "folds": f.folds,
+                "pinned": f.pinned,
             })).collect::<Vec<_>>(),
             "active": self.active,
             "expanded": self.expanded.iter().map(|p| path(p)).collect::<Vec<_>>(),
@@ -113,6 +116,7 @@ impl Session {
                         .flatten()
                         .filter_map(|l| l.as_u64().map(|l| l as usize))
                         .collect(),
+                    pinned: f.get("pinned").and_then(Value::as_bool).unwrap_or(false),
                 })
             })
             .collect();
@@ -278,6 +282,7 @@ mod tests {
                     top: 95.0,
                     backup: None,
                     folds: vec![3, 10],
+                    pinned: true,
                 },
                 OpenFile {
                     path: None,
@@ -286,6 +291,7 @@ mod tests {
                     top: 0.0,
                     backup: Some("/state/backups/x/1.txt".into()),
                     folds: Vec::new(),
+                    pinned: false,
                 },
             ],
             active: Some(0),
