@@ -10078,9 +10078,19 @@ impl App {
         let doc = tab.doc();
         let rows = self.rows_for_doc(doc);
         let first = (top / self.line_height()).ceil() as usize;
-        let lines = editor::sticky_lines(doc, rows.line(first), MAX);
+        // The language server's symbols when it gave some, else indentation.
+        let symbols = self
+            .outline
+            .as_ref()
+            .filter(|(path, _, symbols)| tab.path() == Some(path.as_path()) && !symbols.is_empty())
+            .map(|(_, _, symbols)| symbols.as_slice());
+        let sticky = |line: usize| match symbols {
+            Some(symbols) => editor::sticky_from_symbols(symbols, line, MAX),
+            None => editor::sticky_lines(doc, line, MAX),
+        };
+        let lines = sticky(rows.line(first));
         // The pinned lines hide as many below them: look past those once.
-        let below = editor::sticky_lines(doc, rows.line(first + lines.len()), MAX);
+        let below = sticky(rows.line(first + lines.len()));
         if below.len() > lines.len() {
             below
         } else {
