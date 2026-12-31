@@ -831,6 +831,15 @@ pub fn box_selection(
     out
 }
 
+/// The visual column of char `col` on a line (tabs as 4 cells), the inverse
+/// of `col_for_visual`.
+pub fn visual_for_col(line: &str, col: usize) -> usize {
+    line.chars()
+        .take(col)
+        .map(|c| if c == '\t' { 4 } else { 1 })
+        .sum()
+}
+
 /// Char index on a line for a visual column, counting tabs as 4 cells like the renderer.
 // LIMIT: wide (CJK) and combining chars count as one cell; use display widths with the goal column fix.
 pub fn col_for_visual(line: &str, visual: usize) -> usize {
