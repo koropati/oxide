@@ -57,8 +57,8 @@ use verdigris_application::{ChatMessage, Role, StashOp, SyncOp};
 use verdigris_application::{
     Commit, CompletionItem, Diagnostic, DiffLine, DiffLineKind, LanguageClient as _, LanguageEvent,
     RepoStatus, Revision, Severity, SignatureHelp, TextEdit, apply_text_edits, commit_staged,
-    next_problem, problem_counts, problems, rank_completions, symbol_path, triggers_completion,
-    unified_diff, word_before_cursor, word_completions,
+    next_problem, problem_counts, problems, rank_completions, stage_ranges, symbol_path,
+    triggers_completion, unified_diff, word_before_cursor, word_completions,
 };
 use verdigris_extensions::{
     IconTheme, IconThemeEntry, Settings as UserSettings, ThemeEntry, ThemeKind, ThemeSource,
@@ -484,6 +484,8 @@ enum Action {
     GitFetch,
     GitSync,
     GitDiscardAll,
+    /// Stage only the changes on the selected lines of the active file.
+    GitStageSelectedRanges,
     GitStash {
         untracked: bool,
     },
@@ -554,7 +556,7 @@ fn adds_cursor(m: Modifiers) -> bool {
     }
 }
 
-const PALETTE_ONLY: [(&str, Action); 43] = [
+const PALETTE_ONLY: [(&str, Action); 44] = [
     (
         "Preferences: Open Keyboard Shortcuts",
         Action::OpenKeyboardShortcuts,
@@ -630,6 +632,7 @@ const PALETTE_ONLY: [(&str, Action); 43] = [
     ("Git: Fetch", Action::GitFetch),
     ("Git: Sync", Action::GitSync),
     ("Git: Discard All Changes", Action::GitDiscardAll),
+    ("Git: Stage Selected Ranges", Action::GitStageSelectedRanges),
     ("Git: Stash", Action::GitStash { untracked: false }),
     (
         "Git: Stash (Include Untracked)",
@@ -4116,6 +4119,32 @@ impl App {
             Action::GitFetch => self.git_remote("fetch", &[SyncOp::Fetch]),
             // VS Code's Synchronize Changes: pull, then push.
             Action::GitSync => self.git_remote("sync", &[SyncOp::Pull, SyncOp::Push]),
+            Action::GitStageSelectedRanges => {
+                let Some((path, doc)) = self
+                    .workspace
+                    .active()
+                    .and_then(|t| Some((t.path()?.to_path_buf(), t.doc())))
+                else {
+                    return Task::none();
+                };
+                let b = doc.buffer();
+                // Selected lines; a selection ending at a line's start leaves that line out.
+                let lines: Vec<std::ops::Range<usize>> = doc
+                    .selections()
+                    .iter()
+                    .map(|s| {
+                        let (start, end) = (b.line_col(s.start()), b.line_col(s.end()));
+                        let last = if end.col == 0 && end.line > start.line {
+                            end.line - 1
+                        } else {
+                            end.line
+                        };
+                        start.line..last + 1
+                    })
+                    .collect();
+                let current = b.to_string();
+                self.git_task(move |root| stage_ranges(&GitCli, &root, &path, &current, &lines))
+            }
             Action::GitDiscardAll => {
                 let paths: Vec<PathBuf> = self
                     .repo

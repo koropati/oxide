@@ -77,6 +77,49 @@ pub fn line_changes(original: &str, current: &str) -> Vec<LineChange> {
     out
 }
 
+/// `original` with only the changes of `current` that touch `selected`
+/// (current line ranges) applied: what Stage Selected Ranges writes to the
+/// index. A deletion counts as touching the lines around where it was.
+/// Lines are compared without their line endings and copied with them.
+pub fn with_changes_in(original: &str, current: &str, selected: &[Range<usize>]) -> String {
+    let a: Vec<&str> = original.lines().collect();
+    let b: Vec<&str> = current.lines().collect();
+    let a_full: Vec<&str> = original.split_inclusive('\n').collect();
+    let b_full: Vec<&str> = current.split_inclusive('\n').collect();
+    let touches = |new: &Range<usize>| {
+        let near = if new.is_empty() {
+            new.start.saturating_sub(1)..new.start + 1
+        } else {
+            new.clone()
+        };
+        selected
+            .iter()
+            .any(|s| s.start < near.end && near.start < s.end.max(s.start + 1))
+    };
+    let mut out = String::with_capacity(original.len());
+    // A last line without its break gets one when lines follow it.
+    let mut push = |line: &str| {
+        if !out.is_empty() && !out.ends_with('\n') {
+            out.push('\n');
+        }
+        out.push_str(line);
+    };
+    let (mut ai, mut bi) = (0, 0);
+    for (x, y) in align(&a, &b).into_iter().chain([(a.len(), b.len())]) {
+        let lines = if touches(&(bi..y)) {
+            &b_full[bi..y]
+        } else {
+            &a_full[ai..x]
+        };
+        lines.iter().for_each(|l| push(l));
+        if let Some(same) = a_full.get(x) {
+            push(same);
+        }
+        (ai, bi) = (x + 1, y + 1);
+    }
+    out
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DiffLineKind {
     Context,
@@ -213,6 +256,31 @@ fn myers(a: &[&str], b: &[&str]) -> Option<Vec<(usize, usize)>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn one(r: std::ops::Range<usize>) -> Vec<std::ops::Range<usize>> {
+        vec![r]
+    }
+
+    #[test]
+    fn only_the_selected_changes_are_taken() {
+        let original = "a\nb\nc\nd\ne\n";
+        let current = "a\nB\nc\nd\nE\nf\n";
+        let take = |sel: &[Range<usize>]| with_changes_in(original, current, sel);
+        assert_eq!(take(&one(1..2)), "a\nB\nc\nd\ne\n", "the change at line 1");
+        assert_eq!(take(&one(4..4)), "a\nb\nc\nd\nE\nf\n", "a cursor on line 4");
+        assert_eq!(take(&one(0..6)), current);
+        assert_eq!(take(&one(2..3)), original, "nothing changed there");
+        // A deletion, picked by the line before or after it.
+        assert_eq!(with_changes_in("a\nb\nc\n", "a\nc\n", &one(0..0)), "a\nc\n");
+        assert_eq!(with_changes_in("a\nb\nc\n", "a\nc\n", &one(1..1)), "a\nc\n");
+        // Line endings come from the side copied; a missing last break is added.
+        assert_eq!(
+            with_changes_in("a\r\nb\r\n", "a\r\nB\n", &one(1..1)),
+            "a\r\nB\n"
+        );
+        assert_eq!(with_changes_in("a", "a\nb\n", &one(1..1)), "a\nb\n");
+        assert_eq!(with_changes_in("", "x\n", &one(0..0)), "x\n");
+    }
 
     fn change(kind: LineChangeKind, lines: Range<usize>) -> LineChange {
         LineChange { kind, lines }

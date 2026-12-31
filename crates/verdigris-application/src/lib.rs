@@ -43,7 +43,7 @@ pub use syntax::{
 };
 pub use vcs::{
     Branch, ChangeKind, Commit, CommitError, FileChange, RepoStatus, Revision, Stash, StashOp,
-    SyncOp, VersionControl, commit_staged, create_branch, discard_changes, push,
+    SyncOp, VersionControl, commit_staged, create_branch, discard_changes, push, stage_ranges,
 };
 use verdigris_domain::{Buffer, Edit, Result, Transaction, UndoGroup};
 pub use verdigris_domain::{Document, DomainError, LineCol, LineEnding, Selection, Selections};

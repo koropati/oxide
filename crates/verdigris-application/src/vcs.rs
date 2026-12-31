@@ -120,6 +120,9 @@ pub trait VersionControl {
     fn create_branch(&self, dir: &Path, name: &str) -> io::Result<()>;
     /// Pull, push or fetch; returns the VCS's last line of output.
     fn sync(&self, dir: &Path, op: SyncOp) -> io::Result<String>;
+    /// Make `text` the staged (index) content of the tracked `file`,
+    /// leaving the file itself alone.
+    fn stage_text(&self, file: &Path, text: &str) -> io::Result<()>;
     /// Throw away unstaged changes to these tracked files.
     fn restore(&self, dir: &Path, paths: &[PathBuf]) -> io::Result<()>;
     /// Delete these untracked files.
@@ -205,6 +208,24 @@ pub fn discard_changes(
     Ok(())
 }
 
+/// Stage Selected Ranges: stage only the changes of `current` (the file's
+/// text in the editor) on `lines`; a file not in the index yet is staged whole.
+pub fn stage_ranges(
+    vcs: &impl VersionControl,
+    dir: &Path,
+    file: &Path,
+    current: &str,
+    lines: &[std::ops::Range<usize>],
+) -> io::Result<()> {
+    match vcs.original(file, Revision::Index)? {
+        Some(index) => vcs.stage_text(
+            file,
+            &crate::line_diff::with_changes_in(&index, current, lines),
+        ),
+        None => vcs.stage(dir, &[file.to_path_buf()]),
+    }
+}
+
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum CommitError {
     #[error("Type a commit message first")]
@@ -240,6 +261,10 @@ mod tests {
 
     use super::*;
 
+    fn one(r: std::ops::Range<usize>) -> Vec<std::ops::Range<usize>> {
+        vec![r]
+    }
+
     #[derive(Default)]
     struct FakeVcs(RefCell<Vec<String>>);
 
@@ -253,7 +278,8 @@ mod tests {
         fn status(&self, _dir: &Path) -> io::Result<Option<RepoStatus>> {
             Ok(None)
         }
-        fn stage(&self, _dir: &Path, _paths: &[PathBuf]) -> io::Result<()> {
+        fn stage(&self, _dir: &Path, paths: &[PathBuf]) -> io::Result<()> {
+            self.0.borrow_mut().push(format!("stage {paths:?}"));
             Ok(())
         }
         fn unstage(&self, _dir: &Path, _paths: &[PathBuf]) -> io::Result<()> {
@@ -263,8 +289,14 @@ mod tests {
             self.0.borrow_mut().push(message.into());
             Ok("[main abc123] done".into())
         }
-        fn original(&self, _file: &Path, _revision: Revision) -> io::Result<Option<String>> {
-            Ok(None)
+        fn original(&self, file: &Path, _revision: Revision) -> io::Result<Option<String>> {
+            Ok((file == Path::new("/r/old.txt")).then(|| "a\nb\nc\n".into()))
+        }
+        fn stage_text(&self, file: &Path, text: &str) -> io::Result<()> {
+            self.0
+                .borrow_mut()
+                .push(format!("stage_text {} {text:?}", file.display()));
+            Ok(())
         }
         fn history(&self, _dir: &Path, _file: &Path, _limit: usize) -> io::Result<Vec<Commit>> {
             Ok(Vec::new())
@@ -301,6 +333,22 @@ mod tests {
             self.0.borrow_mut().push(format!("clean {paths:?}"));
             Ok(())
         }
+    }
+
+    #[test]
+    fn stage_ranges_writes_the_index_or_stages_a_new_file() {
+        let vcs = FakeVcs::default();
+        let dir = Path::new("/r");
+        let current = "A\nb\nC\n";
+        stage_ranges(&vcs, dir, Path::new("/r/old.txt"), current, &one(2..3)).unwrap();
+        stage_ranges(&vcs, dir, Path::new("/r/new.txt"), current, &one(0..1)).unwrap();
+        assert_eq!(
+            vcs.calls(),
+            [
+                "stage_text /r/old.txt \"a\\nb\\nC\\n\"",
+                "stage [\"/r/new.txt\"]"
+            ]
+        );
     }
 
     fn status() -> RepoStatus {
