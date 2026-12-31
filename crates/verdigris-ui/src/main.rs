@@ -3190,13 +3190,28 @@ impl App {
                 ..
             }) => {
                 // Keyboard Shortcuts is waiting for a row's new keys.
-                if let Some(row) = self.keys_ui.as_ref().and_then(|k| k.recording) {
-                    if key == Key::Named(Named::Escape) {
-                        if let Some(k) = &mut self.keys_ui {
+                if let Some(k) = self.keys_ui.as_mut().filter(|k| k.recording.is_some()) {
+                    let plain = modifiers.is_empty();
+                    match &key {
+                        Key::Named(Named::Escape) if plain => {
                             k.recording = None;
+                            k.pressed.clear();
                         }
-                    } else if let Some(stroke) = keymap::Stroke::from_event(&key, modifiers) {
-                        self.bind_keys(row, &stroke);
+                        Key::Named(Named::Enter) if plain && !k.pressed.is_empty() => {
+                            let (row, keys) = (k.recording, std::mem::take(&mut k.pressed));
+                            if let Some(row) = row {
+                                self.bind_keys(row, &keys);
+                            }
+                        }
+                        _ => {
+                            if let Some(stroke) = keymap::Stroke::from_event(&key, modifiers) {
+                                // A third key starts over, as VS Code does.
+                                if k.pressed.len() == 2 {
+                                    k.pressed.clear();
+                                }
+                                k.pressed.push(stroke);
+                            }
+                        }
                     }
                     return Task::none();
                 }
@@ -3457,7 +3472,10 @@ impl App {
                 };
                 match msg {
                     keys_view::Msg::Query(q) => state.query = q,
-                    keys_view::Msg::Record(i) => state.recording = Some(i),
+                    keys_view::Msg::Record(i) => {
+                        state.recording = Some(i);
+                        state.pressed.clear();
+                    }
                     keys_view::Msg::Remove(i) => {
                         state.recording = None;
                         self.unbind_keys(i);
@@ -7176,17 +7194,19 @@ impl App {
 
     /// Keyboard Shortcuts got the keys for row `row`: add the binding to
     /// keybindings.json (as text, keeping its comments) and apply it.
-    fn bind_keys(&mut self, row: usize, stroke: &keymap::Stroke) {
+    fn bind_keys(&mut self, row: usize, strokes: &[keymap::Stroke]) {
         if let Some(k) = &mut self.keys_ui {
             k.recording = None;
         }
         let Some(r) = self.keys_rows.get(row).cloned() else {
             return;
         };
+        let join =
+            |f: fn(&keymap::Stroke) -> String| strokes.iter().map(f).collect::<Vec<_>>().join(" ");
         if let Some(id) = r.id
-            && self.append_keybinding(&stroke.json(), id)
+            && self.append_keybinding(&join(keymap::Stroke::json), id)
         {
-            self.message = format!("{} is now {}", r.label, stroke.label());
+            self.message = format!("{} is now {}", r.label, join(keymap::Stroke::label));
         }
     }
 
@@ -12816,7 +12836,7 @@ mod tests {
         let row = hits[0];
         assert_eq!(app.keys_rows[row].id, Some("editor.action.deleteLines"));
         assert!(!app.keys_rows[row].user, "a default binding");
-        // Record Alt+D: written to the file and applied at once.
+        // Record Alt+D, then Enter: written to the file and applied at once.
         let _ = app.update(Message::Keys(keys_view::Msg::Record(row)));
         press(
             &mut app,
@@ -12824,6 +12844,8 @@ mod tests {
             Modifiers::ALT,
             Some("d"),
         );
+        let _ = app.view();
+        press(&mut app, Key::Named(Named::Enter), Modifiers::empty(), None);
         let saved = std::fs::read_to_string(&file).unwrap();
         assert!(
             saved.contains("\"key\": \"alt+d\", \"command\": \"editor.action.deleteLines\""),
@@ -12873,6 +12895,15 @@ mod tests {
         assert!(!reset.contains("deleteLines"), "{reset}");
         let r = &app.keys_rows[row];
         assert!(!r.user && !r.keys.is_empty(), "{r:?}");
+        // A chord: two keys, then Enter.
+        let _ = app.update(Message::Keys(keys_view::Msg::Record(row)));
+        for k in ["k", "x"] {
+            press(&mut app, Key::Character(k.into()), Modifiers::CTRL, None);
+        }
+        press(&mut app, Key::Named(Named::Enter), Modifiers::empty(), None);
+        let saved = std::fs::read_to_string(&file).unwrap();
+        assert!(saved.contains("\"key\": \"ctrl+k ctrl+x\""), "{saved}");
+        assert_eq!(app.keys_rows[row].keys, "Ctrl+K Ctrl+X");
         let _ = std::fs::remove_dir_all(dir);
     }
 
