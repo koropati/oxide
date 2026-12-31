@@ -454,9 +454,96 @@ pub struct Rows {
     /// Hidden lines, sorted and merged.
     hidden: Vec<std::ops::Range<usize>>,
     lines: usize,
+    /// Word wrap: the width in cells, and each line's first row (one more
+    /// entry than lines: the total). A hidden line has no rows.
+    wrap: Option<(usize, Vec<usize>)>,
+}
+
+/// Where a line wraps at `width` cells (tabs as 4): the char index each row
+/// of it starts at, the first being 0. It breaks after the last space or
+/// tab that fits, else mid-word, as VS Code's word wrap does.
+pub fn wrap_points(chars: &[char], width: usize) -> Vec<usize> {
+    let width = width.max(1);
+    let cells = |c: char| if c == '\t' { 4 } else { 1 };
+    let mut out = vec![0];
+    let (mut start, mut used, mut space) = (0, 0, None);
+    for (i, &c) in chars.iter().enumerate() {
+        if used + cells(c) > width && i > start {
+            let at = space.filter(|&b| b > start).unwrap_or(i);
+            out.push(at);
+            start = at;
+            used = chars[at..i].iter().map(|&c| cells(c)).sum();
+            space = None;
+        }
+        used += cells(c);
+        if c == ' ' || c == '\t' {
+            space = Some(i + 1);
+        }
+    }
+    out
 }
 
 impl Rows {
+    /// Lines wrapped at `width` cells: every line's row count is worked out
+    /// once (the caller keeps it while the text, width and folds stay).
+    pub fn wrapped(doc: &Document, width: usize) -> Self {
+        let mut rows = Self::new(doc);
+        let b = doc.buffer();
+        let mut starts = Vec::with_capacity(rows.lines + 1);
+        let widths = b.line_widths(4);
+        let mut row = 0;
+        let mut hidden = rows.hidden.iter().peekable();
+        for line in 0..rows.lines {
+            starts.push(row);
+            while hidden.peek().is_some_and(|r| r.end <= line) {
+                hidden.next();
+            }
+            if hidden.peek().is_some_and(|r| r.contains(&line)) {
+                continue;
+            }
+            let fits = widths.get(line).is_none_or(|&w| w <= width);
+            row += if fits {
+                1
+            } else {
+                wrap_points(&b.line_chars(line).collect::<Vec<char>>(), width).len()
+            };
+        }
+        starts.push(row);
+        rows.wrap = Some((width, starts));
+        rows
+    }
+
+    /// The char range of `line` that `row` shows: all of it without wrap.
+    pub fn segment(&self, doc: &Document, row: usize) -> (usize, std::ops::Range<usize>) {
+        let line = self.line(row);
+        let b = doc.buffer();
+        let Some((width, starts)) = &self.wrap else {
+            return (line, 0..b.line_len(line));
+        };
+        let chars: Vec<char> = b.line_text(line).chars().collect();
+        let points = wrap_points(&chars, *width);
+        let k = row.saturating_sub(starts[line]).min(points.len() - 1);
+        let end = points.get(k + 1).copied().unwrap_or(chars.len());
+        (line, points[k]..end)
+    }
+
+    /// The row a char offset is drawn on and where that row starts in its
+    /// line; an offset at a wrap point begins the next row.
+    pub fn place(&self, doc: &Document, offset: usize) -> (usize, usize) {
+        let b = doc.buffer();
+        let LineCol { line, col } = b.line_col(offset);
+        let Some((width, starts)) = &self.wrap else {
+            return (self.row(line), 0);
+        };
+        if self.hidden.iter().any(|r| r.contains(&line)) {
+            return (self.row(line), 0);
+        }
+        let chars: Vec<char> = b.line_text(line).chars().collect();
+        let points = wrap_points(&chars, *width);
+        let k = points.partition_point(|&p| p <= col).saturating_sub(1);
+        (starts[line] + k, points[k])
+    }
+
     pub fn new(doc: &Document) -> Self {
         let b = doc.buffer();
         let mut hidden: Vec<std::ops::Range<usize>> =
@@ -472,16 +559,27 @@ impl Rows {
         Self {
             hidden: merged,
             lines: b.len_lines(),
+            wrap: None,
         }
     }
 
-    /// Rows drawn: lines minus hidden ones.
+    /// Rows drawn: lines minus hidden ones (plus wrapped rows).
     pub fn count(&self) -> usize {
+        if let Some((_, starts)) = &self.wrap {
+            return starts.last().copied().unwrap_or(0);
+        }
         self.lines - self.hidden.iter().map(|r| r.len()).sum::<usize>()
     }
 
-    /// The row `line` is drawn on; a hidden line is on its fold's first line's row.
+    /// The (first) row `line` is drawn on; a hidden line is on its fold's first line's row.
     pub fn row(&self, line: usize) -> usize {
+        if let Some((_, starts)) = &self.wrap {
+            let line = match self.hidden.iter().find(|r| r.contains(&line)) {
+                Some(r) => r.start.saturating_sub(1),
+                None => line,
+            };
+            return starts.get(line).copied().unwrap_or(0);
+        }
         let mut before = 0;
         for r in &self.hidden {
             if r.end <= line {
@@ -497,6 +595,12 @@ impl Rows {
 
     /// The line drawn on `row` (the last one past the end).
     pub fn line(&self, row: usize) -> usize {
+        if let Some((_, starts)) = &self.wrap {
+            // The line whose rows hold `row`: hidden lines have none, so the
+            // last start at or before it is a shown line's.
+            let line = starts.partition_point(|&s| s <= row).saturating_sub(1);
+            return line.min(self.lines.saturating_sub(1));
+        }
         let mut line = row;
         for r in &self.hidden {
             if r.start <= line {
@@ -516,16 +620,15 @@ impl Rows {
 
 /// The line whose gutter (line numbers and fold control) is under `p`, if `p`
 /// is in the gutter: a click there folds or unfolds.
-pub fn gutter_line(doc: &Document, p: Point, opts: Options) -> Option<usize> {
+pub fn gutter_line(doc: &Document, rows: &Rows, p: Point, opts: Options) -> Option<usize> {
     let width = gutter_cols(doc.buffer().len_lines(), opts.line_numbers) as f32 * opts.char_width;
-    let rows = Rows::new(doc);
     let row = (p.y / opts.line_height).floor().max(0.0) as usize;
     (p.x < width && row < rows.count()).then(|| rows.line(row))
 }
 
 /// Columns of the line-number gutter (number plus padding), as drawn by `view`.
 /// Without numbers, the padding still leaves room for the quick diff bars.
-fn gutter_cols(lines: usize, numbers: LineNumbers) -> usize {
+pub fn gutter_cols(lines: usize, numbers: LineNumbers) -> usize {
     match numbers {
         LineNumbers::Off => 4,
         _ => lines.to_string().len().max(3) + 4,
@@ -575,24 +678,26 @@ fn visible_whitespace(chars: &[char], mode: Whitespace) -> Vec<std::ops::Range<u
 
 /// Top-left corner of the cell holding `offset`, in the text area's
 /// coordinates (the same ones `offset_at` takes).
-pub fn cell_origin(doc: &Document, offset: usize, opts: Options) -> Point {
+pub fn cell_origin(doc: &Document, rows: &Rows, offset: usize, opts: Options) -> Point {
     let buffer = doc.buffer();
     let LineCol { line, col } = buffer.line_col(offset);
+    let (row, from) = rows.place(doc, offset);
     let visual: usize = buffer
         .line_text(line)
         .chars()
         .take(col)
+        .skip(from)
         .map(|c| if c == '\t' { 4 } else { 1 })
         .sum();
     Point::new(
         (gutter_cols(buffer.len_lines(), opts.line_numbers) + visual) as f32 * opts.char_width,
-        Rows::new(doc).row(line) as f32 * opts.line_height,
+        row as f32 * opts.line_height,
     )
 }
 
 /// The line and visual column under a point (for column selection).
-pub fn grid_at(doc: &Document, p: Point, opts: Options) -> (usize, usize) {
-    let rows = Rows::new(doc);
+// LIMIT: with word wrap, the column is the row's, not the line's.
+pub fn grid_at(doc: &Document, rows: &Rows, p: Point, opts: Options) -> (usize, usize) {
     let row =
         ((p.y / opts.line_height).floor().max(0.0) as usize).min(rows.count().saturating_sub(1));
     let gutter = gutter_cols(doc.buffer().len_lines(), opts.line_numbers);
@@ -643,18 +748,27 @@ pub fn col_for_visual(line: &str, visual: usize) -> usize {
 /// Document offset under a point in the text area's coordinates (as reported
 /// by `ClickArea`): rows from the line height, columns from the measured cell width,
 /// rounded to the nearest char boundary. Points past the end clamp.
-pub fn offset_at(doc: &Document, p: Point, opts: Options) -> usize {
+pub fn offset_at(doc: &Document, rows: &Rows, p: Point, opts: Options) -> usize {
     let buffer = doc.buffer();
-    let rows = Rows::new(doc);
     let row =
         ((p.y / opts.line_height).floor().max(0.0) as usize).min(rows.count().saturating_sub(1));
-    let line = rows.line(row);
+    let (line, seg) = rows.segment(doc, row);
     let gutter = gutter_cols(buffer.len_lines(), opts.line_numbers);
     let visual = (p.x / opts.char_width - gutter as f32).round().max(0.0) as usize;
-    buffer.char_at(LineCol {
-        line,
-        col: col_for_visual(&buffer.line_text(line), visual),
-    })
+    let text: String = buffer
+        .line_text(line)
+        .chars()
+        .skip(seg.start)
+        .take(seg.len())
+        .collect();
+    // Past a wrapped row's end lands before its last char, not on the next row.
+    let wrapped = seg.end < buffer.line_len(line);
+    let col = (seg.start + col_for_visual(&text, visual)).min(if wrapped {
+        seg.end.saturating_sub(1).max(seg.start)
+    } else {
+        seg.end
+    });
+    buffer.char_at(LineCol { line, col })
 }
 
 /// Scroll offset to keep `row` (see `Rows`) visible, scrolling as little as
@@ -687,6 +801,7 @@ pub struct Events<'a, M> {
 /// Lines holding a cursor get VS Code's current-line border and a bright number.
 pub fn view<'a, M: Clone + 'a>(
     doc: &'a Document,
+    rows: &Rows,
     marks: Marks<'_>,
     opts: Options,
     top: f32,
@@ -711,7 +826,6 @@ pub fn view<'a, M: Clone + 'a>(
         unhover: on_unhover,
     } = events;
     let lines = doc.buffer().len_lines();
-    let rows = Rows::new(doc);
     let total = rows.count();
     let lh = opts.line_height;
     let first = ((top / lh).floor() as usize).min(total);
@@ -747,108 +861,120 @@ pub fn view<'a, M: Clone + 'a>(
         // Keyed by line number: when scrolling shifts the rows, each line keeps its
         // widget state (shaped text), so only newly visible lines get shaped
         // (`lines`, not iced's `keyed_column`: see there).
-        crate::lines::lines((first..last).map(|row| rows.line(row)).map(|line| {
-            let current = cursor_lines.contains(&line);
-            let color = if current {
-                colors.line_number_active
-            } else {
-                colors.line_number
-            };
-            let label = line_label(line, primary_line, opts.line_numbers);
-            let folded = rows.folded(line);
-            let number: Element<'a, M> = match (change_at(changes, line, lines), folded) {
-                (None, false) => code(format!("{label:>gutter$}    "), opts)
-                    .color(color)
-                    .into(),
-                // The bar and the fold chevron sit in the padding, so the gutter
-                // keeps its width.
-                (kind, folded) => {
-                    let bar: Element<'a, M> = match kind {
-                        Some(kind) => {
-                            let deleted = kind == LineChangeKind::Deleted;
-                            container(
-                                Space::new()
-                                    .width(if deleted { 6 } else { 3 })
-                                    .height(if deleted { 4.0 } else { lh }),
-                            )
-                            .style(move |_| filled(theme::gutter_color(kind)))
-                            .into()
-                        }
-                        None => Space::new().width(3).into(),
-                    };
-                    let chevron: Element<'a, M> = if folded {
-                        theme::icon(theme::glyph::CHEVRON_RIGHT, opts.font_size)
-                            .color(colors.line_number)
-                            .into()
-                    } else {
-                        Space::new().width(0).into()
-                    };
-                    // Fixed width, not a `stack` over spaces: stack layers lose
-                    // their content inside the scrolled view on the CPU renderer.
-                    row![
-                        code(format!("{label:>gutter$} "), opts).color(color),
-                        container(
-                            row![bar, chevron]
-                                .spacing(2)
-                                .align_y(iced::Alignment::Center)
-                        )
-                        .padding([0, 3])
-                        .width(3.0 * char_width),
-                    ]
-                    .into()
-                }
-            };
-            // A folded line ends with VS Code's "…" placeholder.
-            let placeholder: Element<'a, M> = if folded {
-                code(" \u{22ef} ".into(), opts)
-                    .color(colors.description_fg)
-                    .into()
-            } else {
-                Space::new().width(0).into()
-            };
-            let element: Element<'a, M> = container(row![
-                number,
-                render_line(
-                    doc,
-                    line,
-                    &LineMarks {
-                        tokens: spans.map_or(&[], |h| h.line(line)),
-                        squiggles: &squiggles(diagnostics, line, doc.buffer().line_len(line)),
-                        found: &matches_on(doc, found, current_match, line),
-                        brackets: &brackets,
-                        words: &needle.as_ref().map_or(Vec::new(), |(n, opts)| {
-                            find_in_text(&doc.buffer().line_text(line), n, *opts)
-                        }),
-                        word_bg,
-                        whitespace: opts.whitespace,
-                        bracket_depth: bracket_depths
-                            .and_then(|(from, d)| d.get(line.checked_sub(from)?).copied()),
-                        blank_indent: if opts.guide.is_some() && is_blank(doc, line) {
-                            blank_indent(doc, line)
+        // Keyed by row: with word wrap a line takes several.
+        crate::lines::lines((first..last).map(|row| (row, rows.segment(doc, row))).map(
+            |(row, (line, seg))| {
+                let first_row = seg.start == 0;
+                let last_row = seg.end >= doc.buffer().line_len(line);
+                let current = cursor_lines.contains(&line);
+                let color = if current {
+                    colors.line_number_active
+                } else {
+                    colors.line_number
+                };
+                // A wrapped line's later rows have an empty gutter.
+                let label = if first_row {
+                    line_label(line, primary_line, opts.line_numbers)
+                } else {
+                    String::new()
+                };
+                let folded = rows.folded(line);
+                let change = change_at(changes, line, lines).filter(|_| first_row);
+                let number: Element<'a, M> = match (change, folded && first_row) {
+                    (None, false) => code(format!("{label:>gutter$}    "), opts)
+                        .color(color)
+                        .into(),
+                    // The bar and the fold chevron sit in the padding, so the gutter
+                    // keeps its width.
+                    (kind, folded) => {
+                        let bar: Element<'a, M> = match kind {
+                            Some(kind) => {
+                                let deleted = kind == LineChangeKind::Deleted;
+                                container(
+                                    Space::new()
+                                        .width(if deleted { 6 } else { 3 })
+                                        .height(if deleted { 4.0 } else { lh }),
+                                )
+                                .style(move |_| filled(theme::gutter_color(kind)))
+                                .into()
+                            }
+                            None => Space::new().width(3).into(),
+                        };
+                        let chevron: Element<'a, M> = if folded {
+                            theme::icon(theme::glyph::CHEVRON_RIGHT, opts.font_size)
+                                .color(colors.line_number)
+                                .into()
                         } else {
-                            0
+                            Space::new().width(0).into()
+                        };
+                        // Fixed width, not a `stack` over spaces: stack layers lose
+                        // their content inside the scrolled view on the CPU renderer.
+                        row![
+                            code(format!("{label:>gutter$} "), opts).color(color),
+                            container(
+                                row![bar, chevron]
+                                    .spacing(2)
+                                    .align_y(iced::Alignment::Center)
+                            )
+                            .padding([0, 3])
+                            .width(3.0 * char_width),
+                        ]
+                        .into()
+                    }
+                };
+                // A folded line ends with VS Code's "…" placeholder.
+                let placeholder: Element<'a, M> = if folded && last_row {
+                    code(" \u{22ef} ".into(), opts)
+                        .color(colors.description_fg)
+                        .into()
+                } else {
+                    Space::new().width(0).into()
+                };
+                let element: Element<'a, M> = container(row![
+                    number,
+                    render_line(
+                        doc,
+                        line,
+                        seg,
+                        &LineMarks {
+                            tokens: spans.map_or(&[], |h| h.line(line)),
+                            squiggles: &squiggles(diagnostics, line, doc.buffer().line_len(line)),
+                            found: &matches_on(doc, found, current_match, line),
+                            brackets: &brackets,
+                            words: &needle.as_ref().map_or(Vec::new(), |(n, opts)| {
+                                find_in_text(&doc.buffer().line_text(line), n, *opts)
+                            }),
+                            word_bg,
+                            whitespace: opts.whitespace,
+                            bracket_depth: bracket_depths
+                                .and_then(|(from, d)| d.get(line.checked_sub(from)?).copied()),
+                            blank_indent: if opts.guide.is_some() && is_blank(doc, line) {
+                                blank_indent(doc, line)
+                            } else {
+                                0
+                            },
                         },
-                    },
-                    &colors,
-                    opts,
-                ),
-                placeholder,
-            ])
-            .width(Length::Fill)
-            .style(move |_| {
-                let mut style = container::Style::default();
-                if current {
-                    style.border = Border {
-                        color: theme::colors().line_highlight_border,
-                        width: 2.0,
-                        radius: 0.0.into(),
-                    };
-                }
-                style
-            })
-            .into();
-            (line, element)
-        })),
+                        &colors,
+                        opts,
+                    ),
+                    placeholder,
+                ])
+                .width(Length::Fill)
+                .style(move |_| {
+                    let mut style = container::Style::default();
+                    if current {
+                        style.border = Border {
+                            color: theme::colors().line_highlight_border,
+                            width: 2.0,
+                            radius: 0.0.into(),
+                        };
+                    }
+                    style
+                })
+                .into();
+                (row, element)
+            }
+        )),
         Space::new().height((total - last) as f32 * lh),
     ];
     let body = ClickArea::new(body, on_press, on_drag, on_double).on_hover(on_hover, on_unhover);
@@ -902,6 +1028,7 @@ struct LineMarks<'m> {
 fn render_line<'a, M: 'a>(
     doc: &'a Document,
     line: usize,
+    seg: std::ops::Range<usize>,
     marks: &LineMarks<'_>,
     colors: &theme::Colors,
     opts: Options,
@@ -979,8 +1106,12 @@ fn render_line<'a, M: 'a>(
                 .map(|s| s.head - start + 1),
         );
     }
+    // With word wrap this row shows only `seg` of the line.
+    cuts.retain(|&c| seg.start <= c && c <= seg.end);
+    cuts.extend([seg.start, seg.end]);
     cuts.sort_unstable();
     cuts.dedup();
+    let last_row = seg.end >= chars.len();
 
     let mut pieces: Vec<Element<'a, M>> = Vec::new();
     let mut spans: Vec<text::Span<'a, (), Font>> = Vec::new();
@@ -990,7 +1121,8 @@ fn render_line<'a, M: 'a>(
         2
     };
     for (i, &cut) in cuts.iter().enumerate() {
-        if !on_char && sels.iter().any(|s| s.head == start + cut) {
+        // A caret at a wrap point is drawn at the start of the next row.
+        if !on_char && (cut < seg.end || last_row) && sels.iter().any(|s| s.head == start + cut) {
             pieces.push(paragraph(std::mem::take(&mut spans), opts));
             pieces.push(
                 container(Space::new().width(bar).height(opts.line_height))
@@ -1076,11 +1208,11 @@ fn render_line<'a, M: 'a>(
         });
     }
     // A block or underline cursor past the line's end sits on a space.
-    if on_char && sels.iter().any(|s| s.head == end) {
+    if on_char && last_row && sels.iter().any(|s| s.head == end) {
         spans.push(cursor_on(span(" "), opts.cursor, colors));
     }
     // A blank line shorter than its block still shows the block's guides.
-    if let (true, Some(g)) = (blank, opts.guide) {
+    if let (true, Some(g), 0) = (blank, opts.guide, seg.start) {
         let mut col = lead_cols;
         let mut extra = String::new();
         for target in (lead_cols.next_multiple_of(tab)..guide_limit).step_by(tab) {
@@ -1243,7 +1375,7 @@ mod tests {
             guide: None,
             cursor: CursorStyle::Line,
         };
-        let at = |x: f32, y: f32| offset_at(&doc, Point::new(x, y), opts);
+        let at = |x: f32, y: f32| offset_at(&doc, &Rows::new(&doc), Point::new(x, y), opts);
         let x = |col: f32| (gutter_cols(3, LineNumbers::On) as f32 + col) * 10.0;
         assert_eq!(at(x(3.0), 5.0), 3); // line 0, col 3
         assert_eq!(at(x(3.4), 5.0), 3); // rounds to nearest boundary
@@ -1255,8 +1387,14 @@ mod tests {
             line_numbers: LineNumbers::Off,
             ..opts
         };
-        assert_eq!(offset_at(&doc, Point::new(70.0, 5.0), off), 3);
-        assert_eq!(cell_origin(&doc, 3, off), Point::new(70.0, 0.0));
+        assert_eq!(
+            offset_at(&doc, &Rows::new(&doc), Point::new(70.0, 5.0), off),
+            3
+        );
+        assert_eq!(
+            cell_origin(&doc, &Rows::new(&doc), 3, off),
+            Point::new(70.0, 0.0)
+        );
     }
 
     #[test]
@@ -1282,8 +1420,87 @@ mod tests {
         };
         let x = (gutter_cols(3, LineNumbers::On) as f32 + 3.0) * 10.0;
         assert_eq!(
-            grid_at(&doc, Point::new(x, LINE_HEIGHT * 1.5), opts),
+            grid_at(
+                &doc,
+                &Rows::new(&doc),
+                Point::new(x, LINE_HEIGHT * 1.5),
+                opts
+            ),
             (1, 3)
+        );
+    }
+
+    #[test]
+    fn word_wrap_breaks_after_spaces() {
+        let chars = |s: &str| s.chars().collect::<Vec<char>>();
+        assert_eq!(wrap_points(&chars("short"), 10), [0]);
+        assert_eq!(
+            wrap_points(&chars("aaa bbb ccc"), 8),
+            [0, 8],
+            "after the space that fits"
+        );
+        assert_eq!(
+            wrap_points(&chars("abcdefghij"), 4),
+            [0, 4, 8],
+            "no space: mid-word"
+        );
+        assert_eq!(wrap_points(&chars("\tab"), 4), [0, 1], "a tab is 4 cells");
+        assert_eq!(wrap_points(&chars(""), 4), [0]);
+    }
+
+    #[test]
+    fn wrapped_rows_map_lines_clicks_and_carets() {
+        use verdigris_application::{Command, execute};
+        //                          0         1         2
+        //                          0123456789012345678901234567
+        let mut doc = Document::new("aaa bbb ccc\nshort\nx {\n  y\n}\n");
+        let rows = Rows::wrapped(&doc, 8);
+        assert_eq!(rows.count(), 7, "the first line takes two rows");
+        assert_eq!(
+            (rows.row(0), rows.row(1), rows.line(1), rows.line(2)),
+            (0, 2, 0, 1)
+        );
+        assert_eq!(rows.segment(&doc, 1), (0, 8..11));
+        assert_eq!(
+            rows.place(&doc, 8),
+            (1, 8),
+            "a wrap point starts the next row"
+        );
+        assert_eq!(rows.place(&doc, 7), (0, 0));
+        let opts = Options {
+            char_width: 10.0,
+            font_size: FONT_SIZE,
+            line_height: LINE_HEIGHT,
+            line_numbers: LineNumbers::On,
+            whitespace: Whitespace::None,
+            tab_size: 4,
+            guide: None,
+            cursor: CursorStyle::Line,
+        };
+        let gutter = gutter_cols(6, LineNumbers::On) as f32 * 10.0;
+        let at = |x: f32, row: f32| Point::new(gutter + x * 10.0, (row + 0.5) * LINE_HEIGHT);
+        assert_eq!(
+            offset_at(&doc, &rows, at(1.0, 1.0), opts),
+            9,
+            "the second row of line 0"
+        );
+        assert_eq!(
+            offset_at(&doc, &rows, at(50.0, 0.0), opts),
+            7,
+            "past a wrapped row: its end"
+        );
+        assert_eq!(
+            cell_origin(&doc, &rows, 9, opts),
+            Point::new(gutter + 10.0, LINE_HEIGHT)
+        );
+        // With a fold too: "  y" is hidden, rows keep counting right.
+        execute(&mut doc, Command::FoldAll).unwrap();
+        let rows = Rows::wrapped(&doc, 8);
+        assert_eq!(rows.count(), 6);
+        assert_eq!(
+            (rows.row(3), rows.line(4)),
+            (3, 4),
+            "the hidden line sits on its fold's row"
         );
     }
 
@@ -1315,15 +1532,35 @@ mod tests {
             guide: None,
             cursor: CursorStyle::Line,
         };
-        let at = |row: f32| offset_at(&doc, Point::new(0.0, row * LINE_HEIGHT + 1.0), opts);
+        let at = |row: f32| {
+            offset_at(
+                &doc,
+                &Rows::new(&doc),
+                Point::new(0.0, row * LINE_HEIGHT + 1.0),
+                opts,
+            )
+        };
         assert_eq!(doc.buffer().line_col(at(1.0)).line, 3);
-        assert_eq!(cell_origin(&doc, at(2.0), opts).y, 2.0 * LINE_HEIGHT);
         assert_eq!(
-            gutter_line(&doc, Point::new(5.0, 2.5 * LINE_HEIGHT), opts),
+            cell_origin(&doc, &Rows::new(&doc), at(2.0), opts).y,
+            2.0 * LINE_HEIGHT
+        );
+        assert_eq!(
+            gutter_line(
+                &doc,
+                &Rows::new(&doc),
+                Point::new(5.0, 2.5 * LINE_HEIGHT),
+                opts
+            ),
             Some(4)
         );
         assert_eq!(
-            gutter_line(&doc, Point::new(500.0, 2.5 * LINE_HEIGHT), opts),
+            gutter_line(
+                &doc,
+                &Rows::new(&doc),
+                Point::new(500.0, 2.5 * LINE_HEIGHT),
+                opts
+            ),
             None
         );
     }

@@ -452,6 +452,8 @@ enum Action {
     Unfold,
     FoldAll,
     UnfoldAll,
+    /// View: Toggle Word Wrap (Alt+Z).
+    ToggleWordWrap,
     ZoomIn,
     ZoomOut,
     ZoomReset,
@@ -717,6 +719,7 @@ fn menu_items(menu: Menu) -> &'static [(&'static str, &'static str, Action)] {
             ("Toggle Status Bar", "", Action::ToggleStatusBar),
             ("Fold", "Shift+[", Action::Fold),
             ("Unfold", "Shift+]", Action::Unfold),
+            ("Word Wrap", "Alt+Z", Action::ToggleWordWrap),
             ("Zoom In", "=", Action::ZoomIn),
             ("Zoom Out", "-", Action::ZoomOut),
             ("Reset Zoom", "", Action::ZoomReset),
@@ -866,6 +869,15 @@ fn shortcut_action(key: &Key, m: Modifiers) -> Option<Action> {
             Some(Action::GoToLine)
         }
         Key::Named(Named::F2) => Some(Action::RenameSymbol),
+        Key::Character(c)
+            if m.alt()
+                && !m.shift()
+                && !m.control()
+                && !m.logo()
+                && c.eq_ignore_ascii_case("z") =>
+        {
+            Some(Action::ToggleWordWrap)
+        }
         // Expand/Shrink Selection: Shift+Alt+Right/Left, Ctrl+Shift+Cmd on macOS
         // (where Shift+Option+arrows select words).
         Key::Named(arrow @ (Named::ArrowLeft | Named::ArrowRight))
@@ -1109,6 +1121,13 @@ struct App {
     format_then_save: Option<(u64, u64)>,
     /// Quick diff per file, valid for one (document version, `git_gen`).
     diffs: std::cell::RefCell<std::collections::HashMap<PathBuf, QuickDiff>>,
+    /// Word wrap layouts per tab: (version, width, folds, rows), rebuilt when
+    /// any of those changes.
+    wrap_layouts: std::cell::RefCell<HashMap<u64, WrapLayout>>,
+    /// Each editor group's text area width, for word wrap.
+    editor_widths: HashMap<usize, f32>,
+    /// View: Toggle Word Wrap (Alt+Z) flips `editor.wordWrap` for this window.
+    wrap_toggled: bool,
     /// Bracket depth at each line start, per tab: (document version, depths
     /// from line 0 as far as has been shown).
     bracket_depths: std::cell::RefCell<std::collections::HashMap<u64, (u64, Vec<u32>)>>,
@@ -1386,6 +1405,8 @@ enum Message {
     FormatSaveTimeout(u64),
     /// The OUTLINE header: show or hide its symbols.
     ToggleOutline,
+    /// An editor group's text area got its size (word wrap follows the width).
+    EditorArea(usize, iced::Size),
     /// A sticky scroll line was clicked: go to it.
     StickyClick(usize, usize),
     FindInput(String),
@@ -1544,6 +1565,9 @@ impl App {
             format_then_save: None,
             diffs: Default::default(),
             bracket_depths: Default::default(),
+            wrap_layouts: Default::default(),
+            editor_widths: HashMap::new(),
+            wrap_toggled: false,
             replace_text: String::new(),
             replace_armed: false,
             save_as: None,
@@ -2153,16 +2177,31 @@ impl App {
                     return Task::none();
                 };
                 // A click in the gutter folds or unfolds the line's region.
-                if let Some(line) = editor::gutter_line(tab.doc(), point, self.editor_options())
-                    && (editor::Rows::new(tab.doc()).folded(line)
-                        || region_at(tab.doc().buffer(), line).is_some())
+                if let Some(line) = editor::gutter_line(
+                    tab.doc(),
+                    &self.rows_for_doc(tab.doc()),
+                    point,
+                    self.editor_options(),
+                ) && (self.rows_for(tab).folded(line)
+                    || region_at(tab.doc().buffer(), line).is_some())
                 {
                     return self.run(Command::ToggleFold(line));
                 }
-                let pos = editor::offset_at(tab.doc(), point, self.editor_options());
+                let pos = editor::offset_at(
+                    tab.doc(),
+                    &self.rows_for_doc(tab.doc()),
+                    point,
+                    self.editor_options(),
+                );
                 // Shift+Alt+drag selects a column (box), as in VS Code.
-                self.box_from = (modifiers.alt() && modifiers.shift())
-                    .then(|| editor::grid_at(tab.doc(), point, self.editor_options()));
+                self.box_from = (modifiers.alt() && modifiers.shift()).then(|| {
+                    editor::grid_at(
+                        tab.doc(),
+                        &self.rows_for_doc(tab.doc()),
+                        point,
+                        self.editor_options(),
+                    )
+                });
                 // VS Code: Alt+Click adds a cursor (Option on macOS), Shift+Click extends.
                 let cmd = if self.box_from.is_some() {
                     Command::SetCursor(pos)
@@ -2180,11 +2219,21 @@ impl App {
                     return Task::none();
                 };
                 if let Some(from) = self.box_from {
-                    let to = editor::grid_at(tab.doc(), point, self.editor_options());
+                    let to = editor::grid_at(
+                        tab.doc(),
+                        &self.rows_for_doc(tab.doc()),
+                        point,
+                        self.editor_options(),
+                    );
                     let ranges = editor::box_selection(tab.doc(), from, to);
                     return self.run(Command::Select(ranges));
                 }
-                let pos = editor::offset_at(tab.doc(), point, self.editor_options());
+                let pos = editor::offset_at(
+                    tab.doc(),
+                    &self.rows_for_doc(tab.doc()),
+                    point,
+                    self.editor_options(),
+                );
                 self.run(Command::SelectTo(pos))
             }
             Message::Escape => {
@@ -2229,7 +2278,12 @@ impl App {
                 let Some(tab) = self.workspace.active() else {
                     return Task::none();
                 };
-                let pos = editor::offset_at(tab.doc(), point, self.editor_options());
+                let pos = editor::offset_at(
+                    tab.doc(),
+                    &self.rows_for_doc(tab.doc()),
+                    point,
+                    self.editor_options(),
+                );
                 self.run(Command::SelectWordAt(pos))
             }
             Message::ReplaceInput(text) => {
@@ -3140,6 +3194,10 @@ impl App {
                 window::latest().and_then(move |id| window::drag_resize(id, direction))
             }
             Message::FilesChanged(paths) => self.on_files_changed(&paths),
+            Message::EditorArea(group, size) => {
+                self.editor_widths.insert(group, size.width);
+                Task::none()
+            }
             Message::ToggleOutline => {
                 self.outline_open ^= true;
                 Task::none()
@@ -3151,7 +3209,10 @@ impl App {
                 };
                 let pos = tab.doc().buffer().char_at(LineCol { line, col: 0 });
                 let _ = execute(tab.doc_mut(), Command::SetCursor(pos));
-                let row = editor::Rows::new(tab.doc()).row(line);
+                let row = self
+                    .workspace
+                    .active()
+                    .map_or(line, |tab| self.rows_for(tab).row(line));
                 self.top = row as f32 * self.line_height();
                 redraw_after(operation::scroll_to(
                     editor::scroll_id(group),
@@ -3302,7 +3363,10 @@ impl App {
                 };
                 let pos = tab.doc().buffer().char_at(LineCol { line, col });
                 let _ = execute(tab.doc_mut(), Command::SetCursor(pos));
-                let row = editor::Rows::new(tab.doc()).row(line);
+                let row = self
+                    .workspace
+                    .active()
+                    .map_or(line, |tab| self.rows_for(tab).row(line));
                 let lh = self.line_height();
                 self.height = self.height.max(lh);
                 let y = (row as f32 * lh - self.height / 3.0).max(0.0);
@@ -3931,6 +3995,10 @@ impl App {
                     self.focus_pane = None;
                 }
                 Task::none()
+            }
+            Action::ToggleWordWrap => {
+                self.wrap_toggled ^= true;
+                self.scroll_to_cursor()
             }
             Action::ZoomIn | Action::ZoomOut | Action::ZoomReset => {
                 let level = match action {
@@ -5143,11 +5211,16 @@ impl App {
             return;
         };
         let doc = tab.doc();
-        let rows = editor::Rows::new(doc).count();
-        let offset = editor::offset_at(doc, point, self.editor_options());
+        let rows = self.rows_for_doc(doc).count();
+        let offset = editor::offset_at(doc, &self.rows_for_doc(doc), point, self.editor_options());
         let word = doc.buffer().word_range_at(offset);
         // Below the last line or past a line's end is not over any word.
-        let cell = editor::cell_origin(doc, word.end, self.editor_options());
+        let cell = editor::cell_origin(
+            doc,
+            &self.rows_for_doc(doc),
+            word.end,
+            self.editor_options(),
+        );
         if word.is_empty() || point.y >= rows as f32 * self.line_height() || point.x > cell.x {
             return;
         }
@@ -6224,7 +6297,9 @@ impl App {
         let Some(last) = doc.selections().as_slice().last() else {
             return Task::none();
         };
-        let row = editor::Rows::new(doc).row(doc.buffer().line_col(last.head).line);
+        let row = self
+            .rows_for_doc(doc)
+            .row(doc.buffer().line_col(last.head).line);
         match editor::scroll_target(row, self.top, self.height, self.line_height()) {
             Some(y) => redraw_after(operation::scroll_to(
                 editor::scroll_id(self.focused),
@@ -6246,7 +6321,9 @@ impl App {
         let Some(last) = doc.selections().as_slice().last() else {
             return Task::none();
         };
-        let row = editor::Rows::new(doc).row(doc.buffer().line_col(last.head).line);
+        let row = self
+            .rows_for_doc(doc)
+            .row(doc.buffer().line_col(last.head).line);
         let lh = self.line_height();
         if editor::scroll_target(row, self.top, self.height, lh).is_none() {
             return Task::none();
@@ -8028,6 +8105,63 @@ impl App {
         .into()
     }
 
+    /// The wrap width in cells for `group`'s editor, or `None` without wrap.
+    fn wrap_cols(&self, group: usize, doc: &verdigris_application::Document) -> Option<usize> {
+        let on = (self.prefs.word_wrap != prefs::WordWrap::Off) != self.wrap_toggled;
+        if !on {
+            return None;
+        }
+        let opts = self.editor_options();
+        let gutter = editor::gutter_cols(doc.buffer().len_lines(), opts.line_numbers);
+        let width = self.editor_widths.get(&group).copied().unwrap_or(0.0);
+        // The scrollbar takes about two cells; unknown widths don't wrap yet.
+        let view = (width / opts.char_width) as usize;
+        let view = view.checked_sub(gutter + 2).filter(|&c| c > 0);
+        let column = self.prefs.word_wrap_column;
+        match self.prefs.word_wrap {
+            prefs::WordWrap::Column => Some(column),
+            prefs::WordWrap::Bounded => Some(view.map_or(column, |v| v.min(column))),
+            // On, or Off toggled on.
+            _ => view,
+        }
+    }
+
+    /// The rows of the active tab as drawn (folds, word wrap).
+    fn rows_for(&self, tab: &verdigris_application::Tab) -> std::rc::Rc<editor::Rows> {
+        self.rows_in(tab, self.focused)
+    }
+
+    /// `rows_for` given only the document: the active tab's.
+    fn rows_for_doc(&self, doc: &verdigris_application::Document) -> std::rc::Rc<editor::Rows> {
+        match self.workspace.active() {
+            Some(tab) if std::ptr::eq(tab.doc(), doc) => self.rows_for(tab),
+            _ => std::rc::Rc::new(editor::Rows::new(doc)),
+        }
+    }
+
+    /// The rows of `tab` in `group`: rebuilt for word wrap only when its text,
+    /// the width or its folds changed.
+    fn rows_in(&self, tab: &verdigris_application::Tab, group: usize) -> std::rc::Rc<editor::Rows> {
+        let doc = tab.doc();
+        let Some(cols) = self.wrap_cols(group, doc) else {
+            return std::rc::Rc::new(editor::Rows::new(doc));
+        };
+        let mut cache = self.wrap_layouts.borrow_mut();
+        if let Some((v, w, folds, rows)) = cache.get(&tab.id())
+            && *v == doc.version()
+            && *w == cols
+            && folds.as_slice() == doc.folds()
+        {
+            return rows.clone();
+        }
+        let rows = std::rc::Rc::new(editor::Rows::wrapped(doc, cols));
+        cache.insert(
+            tab.id(),
+            (doc.version(), cols, doc.folds().to_vec(), rows.clone()),
+        );
+        rows
+    }
+
     /// The symbols around the active cursor, outermost first (indices into the
     /// active file's outline), when its outline is current.
     fn symbol_path(&self) -> Vec<usize> {
@@ -8543,7 +8677,7 @@ impl App {
         top: f32,
         height: f32,
     ) -> std::ops::Range<usize> {
-        let rows = editor::Rows::new(tab.doc());
+        let rows = self.rows_for(tab);
         let (total, lh) = (rows.count(), self.line_height());
         let first = ((top / lh).floor().max(0.0) as usize).min(total);
         let last = (first + (height / lh).ceil() as usize + 2).min(total);
@@ -8726,7 +8860,8 @@ impl App {
     fn popups(&self, tab: &verdigris_application::Tab) -> Vec<Element<'_, Message>> {
         let doc = tab.doc();
         let place = |offset: usize, card, height, above| {
-            let cell = editor::cell_origin(doc, offset, self.editor_options());
+            let cell =
+                editor::cell_origin(doc, &self.rows_for_doc(doc), offset, self.editor_options());
             let line = self.line_height();
             place_card(
                 cell.x,
@@ -8788,8 +8923,10 @@ impl App {
         };
         let depths = self.depths_for(tab, top, height);
         let opts = self.editor_options();
+        let rows = self.rows_in(tab, group);
         let editor = editor::view(
             tab.doc(),
+            &rows,
             editor::Marks {
                 spans: self.spans_for(tab).as_deref(),
                 changes: &self.changes_for(tab),
@@ -8818,6 +8955,11 @@ impl App {
                 unhover: Message::EditorUnhover,
             },
         );
+        // Its width, for word wrap.
+        let editor: Element<'_, Message> = iced::widget::sensor(editor)
+            .on_show(move |size| Message::EditorArea(group, size))
+            .on_resize(move |size| Message::EditorArea(group, size))
+            .into();
         let sticky = self.sticky_for(tab, top);
         if sticky.is_empty() {
             return editor;
@@ -8836,7 +8978,7 @@ impl App {
             return Vec::new();
         }
         let doc = tab.doc();
-        let rows = editor::Rows::new(doc);
+        let rows = self.rows_for_doc(doc);
         let first = (top / self.line_height()).ceil() as usize;
         let lines = editor::sticky_lines(doc, rows.line(first), MAX);
         // The pinned lines hide as many below them: look past those once.
@@ -9523,6 +9665,14 @@ type FindKey = (
     String,
     FindOptions,
     Option<std::ops::Range<usize>>,
+);
+
+/// A tab's word wrap layout and what it was built for.
+type WrapLayout = (
+    u64,
+    usize,
+    Vec<std::ops::Range<usize>>,
+    std::rc::Rc<editor::Rows>,
 );
 
 /// Selections as (anchor, head) pairs.
@@ -11137,7 +11287,7 @@ mod tests {
         // A click on line 2 lands there at the new line height.
         let doc = verdigris_application::Document::new("a\nbc\n");
         let p = iced::Point::new(1000.0, 27.0 * 1.5);
-        assert_eq!(editor::offset_at(&doc, p, big), 4);
+        assert_eq!(editor::offset_at(&doc, &editor::Rows::new(&doc), p, big), 4);
     }
 
     #[test]
@@ -11520,6 +11670,41 @@ mod tests {
         LocalFs.write_atomic(&path, b"saved").unwrap();
         let batch = rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
         assert!(batch.contains(&path), "{batch:?}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn word_wrap_toggles_and_follows_the_width() {
+        let long = "word ".repeat(40);
+        let (dir, mut app, _) = split_app("wrap", &[("a.txt", &format!("{long}\nshort\n"))]);
+        let rows = |app: &App| app.rows_for(app.workspace.active().unwrap()).count();
+        assert_eq!(rows(&app), 3, "off by default");
+        assert_eq!(
+            shortcut_action(&Key::Character("z".into()), Modifiers::ALT),
+            Some(Action::ToggleWordWrap)
+        );
+        press(
+            &mut app,
+            Key::Character("z".into()),
+            Modifiers::ALT,
+            Some("z"),
+        );
+        assert_eq!(rows(&app), 3, "the width isn't known yet");
+        let cw = app.editor_options().char_width;
+        let _ = app.update(Message::EditorArea(0, iced::Size::new(cw * 60.0, 400.0)));
+        let wrapped = rows(&app);
+        assert!(wrapped > 3, "{wrapped}");
+        let _ = app.view();
+        // Narrower: more rows; the layout is rebuilt for the new width only.
+        let _ = app.update(Message::EditorArea(0, iced::Size::new(cw * 40.0, 400.0)));
+        assert!(rows(&app) > wrapped);
+        // editor.wordWrap: wordWrapColumn wraps at its column whatever the width.
+        app.wrap_toggled = false;
+        app.write_settings(&[
+            ("editor.wordWrap", Some(Value::from("wordWrapColumn"))),
+            ("editor.wordWrapColumn", Some(Value::from(100))),
+        ]);
+        assert_eq!(rows(&app), 4, "200 chars at 100 columns: two rows");
         let _ = std::fs::remove_dir_all(dir);
     }
 

@@ -49,6 +49,7 @@ Brand assets and guidelines: [docs/brand](docs/brand/README.md).
   - highlighted occurrences of the word or selection under the cursor;
   - Find/Replace with regular expressions (Alt+C / Alt+W / Alt+R, `$1` in replacements), Find in
     Selection (Alt+L), Preserve Case (Alt+P), Go to Line, grouped undo;
+  - word wrap (Alt+Z, `editor.wordWrap`: on, wordWrapColumn, bounded);
   - code folding (Ctrl+Shift+[ / ], gutter clicks, Fold All; remembered per folder), sticky scroll,
     indent guides, `editor.cursorStyle`, `editor.fontSize`, `editor.lineNumbers` (on, off,
     relative, interval) and `editor.renderWhitespace`.
