@@ -321,6 +321,9 @@ pub(crate) fn convert_indentation(doc: &mut Document, spaces: bool, tab: usize) 
 /// After typing a closing bracket that is the first thing on its line: the
 /// line takes its opener's indentation, as VS Code's decrease-indent rule.
 pub(crate) fn outdent_closer(doc: &mut Document, typed: &str) -> Result<()> {
+    if typed == ":" {
+        return outdent_clause(doc);
+    }
     if !matches!(typed, "}" | "]" | ")") {
         return Ok(());
     }
@@ -344,6 +347,42 @@ pub(crate) fn outdent_closer(doc: &mut Document, typed: &str) -> Result<()> {
         if indent != before {
             edits.push(Edit::replace(start..at, indent));
         }
+    }
+    if edits.is_empty() {
+        return Ok(());
+    }
+    doc.apply_grouped(Transaction::new(edits)?, UndoGroup::Typing)
+}
+
+/// After the `:` of an `else:`, `elif ...:`, `except ...:` or `finally:`
+/// line still indented as its block: it moves out to the line that opened
+/// the block, as VS Code's Python decrease-indent rule.
+// LIMIT: for every language (the keywords with a trailing `:` are Python's).
+fn outdent_clause(doc: &mut Document) -> Result<()> {
+    let b = doc.buffer();
+    let mut edits = Vec::new();
+    for s in doc.selections().iter() {
+        let line = b.line_col(s.head).line;
+        let start = line_start(b, line);
+        let text = b.line_text(line);
+        let lead = text.trim();
+        let keyword = lead.split(|c: char| !c.is_alphanumeric()).next();
+        if !matches!(keyword, Some("else" | "elif" | "except" | "finally")) || !lead.ends_with(':')
+        {
+            continue;
+        }
+        let indent = indent_of(&text);
+        // The nearest line above that is less indented opened the block.
+        let Some(opener) = (0..line)
+            .rev()
+            .map(|l| b.line_text(l))
+            .filter(|t| !t.trim().is_empty())
+            .find(|t| indent_of(t) < indent)
+        else {
+            continue;
+        };
+        let target: String = opener.chars().take(indent_of(&opener)).collect();
+        edits.push(Edit::replace(start..start + indent, target));
     }
     if edits.is_empty() {
         return Ok(());
@@ -1103,6 +1142,24 @@ mod tests {
         execute(&mut d, Command::TypePlain("}".into())).unwrap();
         d.undo().unwrap();
         assert_eq!(text(&d), "{\n    ");
+    }
+
+    #[test]
+    fn else_and_friends_move_out_of_their_block() {
+        let typed = |text: &str| {
+            let mut d = Document::new(text);
+            execute(&mut d, Command::SetCursor(text.chars().count())).unwrap();
+            execute(&mut d, Command::Type(":".into())).unwrap();
+            d.buffer().to_string()
+        };
+        assert_eq!(typed("if x:\n    y\n    else"), "if x:\n    y\nelse:");
+        assert_eq!(
+            typed("def f():\n    try:\n        g()\n        except ValueError"),
+            "def f():\n    try:\n        g()\n    except ValueError:"
+        );
+        // Already out, or not a clause: left alone.
+        assert_eq!(typed("if x:\n    y\nelse"), "if x:\n    y\nelse:");
+        assert_eq!(typed("if x:\n    elsewhere"), "if x:\n    elsewhere:");
     }
 
     #[test]
