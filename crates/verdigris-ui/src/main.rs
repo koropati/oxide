@@ -108,6 +108,7 @@ const SAVE_AS_INPUT_ID: &str = "save-as-input";
 const FIND_INPUT_ID: &str = "find-input";
 const REPLACE_INPUT_ID: &str = "replace-input";
 const BRANCH_INPUT_ID: &str = "branch-input";
+const STASH_INPUT_ID: &str = "stash-input";
 const VSIX_INPUT_ID: &str = "vsix-input";
 const OPEN_PATH_INPUT_ID: &str = "open-path-input";
 const EXPLORER_INPUT_ID: &str = "explorer-input";
@@ -1092,6 +1093,8 @@ struct App {
     confirm_discard: Option<Vec<PathBuf>>,
     /// Create Branch's name prompt.
     branch_input: Option<String>,
+    /// Git: Stash's message prompt: (include untracked, message so far).
+    stash_input: Option<(bool, String)>,
     /// Changes shown inline instead of side by side.
     diff_inline: bool,
     /// A save refused because this file changed on disk: the editor asks what to do.
@@ -1361,6 +1364,8 @@ enum Message {
     BranchesLoaded(Result<Vec<verdigris_application::Branch>, String>),
     BranchInput(String),
     BranchSubmit,
+    StashInput(String),
+    StashSubmit,
     /// Side by side or inline changes.
     ToggleDiffInline,
     /// The save conflict's answers.
@@ -1586,6 +1591,7 @@ impl App {
             git_busy: None,
             confirm_discard: None,
             branch_input: None,
+            stash_input: None,
             diff_inline: false,
             save_conflict: None,
             panel_tab: PanelTab::Problems,
@@ -2330,6 +2336,7 @@ impl App {
                     && self.explorer_prompt.take().is_none()
                     && self.vsix.take().is_none()
                     && self.branch_input.take().is_none()
+                    && self.stash_input.take().is_none()
                     && !self.close_palette()
                     && self.menu.take().is_none()
                     && self.corner.take().is_none()
@@ -2965,6 +2972,19 @@ impl App {
             Message::BranchInput(name) => {
                 self.branch_input = Some(name);
                 Task::none()
+            }
+            Message::StashInput(text) => {
+                if let Some((_, message)) = &mut self.stash_input {
+                    *message = text;
+                }
+                Task::none()
+            }
+            Message::StashSubmit => {
+                let Some((untracked, message)) = self.stash_input.take() else {
+                    return Task::none();
+                };
+                let message = Some(message.trim().to_string()).filter(|m| !m.is_empty());
+                self.git_stash("stash", StashOp::Push { untracked, message })
             }
             Message::BranchSubmit => {
                 let Some(name) = self.branch_input.take() else {
@@ -4108,7 +4128,16 @@ impl App {
                 operation::focus(BRANCH_INPUT_ID)
             }
             Action::GitPull => self.git_remote("pull", &[SyncOp::Pull]),
-            Action::GitStash { untracked } => self.git_stash("stash", StashOp::Push { untracked }),
+            // VS Code asks for an optional message first.
+            Action::GitStash { untracked } => {
+                if self.repo.is_none() {
+                    self.log("This folder isn't a git repository".into());
+                    return Task::none();
+                }
+                self.close_palette();
+                self.stash_input = Some((untracked, String::new()));
+                operation::focus(STASH_INPUT_ID)
+            }
             Action::GitStashLatest(pick) => self.git_stash(pick.verb(), pick.op(0)),
             Action::GitStashPick(pick) => {
                 if self.repo.is_none() {
@@ -7658,6 +7687,13 @@ impl App {
                 .on_input(Message::OpenPathInput)
                 .on_submit(Message::OpenPathSubmit);
             return prompt_overlay(base, title, input);
+        }
+        if let Some((_, message)) = &self.stash_input {
+            let input = text_input("Message (optional)", message)
+                .id(STASH_INPUT_ID)
+                .on_input(Message::StashInput)
+                .on_submit(Message::StashSubmit);
+            return prompt_overlay(base, "Stash Message (Enter to stash, Esc to cancel)", input);
         }
         if let Some(name) = &self.branch_input {
             let input = text_input("Branch name", name)
@@ -12901,6 +12937,20 @@ mod tests {
         );
         let _ = app.update(Message::Action(Action::GitStash { untracked: false }));
         assert!(app.message.contains("isn't a git repository"));
+        // In a repository it asks for a message first; Escape cancels.
+        app.repo = Some(RepoStatus::default());
+        let _ = app.update(Message::Action(Action::GitStash { untracked: true }));
+        assert_eq!(app.stash_input, Some((true, String::new())));
+        let _ = app.view();
+        let _ = app.update(Message::StashInput("wip parser".into()));
+        let _ = app.update(Message::Escape);
+        assert!(app.stash_input.is_none() && app.git_busy.is_none());
+        let _ = app.update(Message::Action(Action::GitStash { untracked: false }));
+        let _ = app.update(Message::StashSubmit);
+        assert!(app.stash_input.is_none());
+        assert_eq!(app.git_busy, Some("stash"));
+        app.git_busy = None;
+        app.repo = None;
         let _ = app.update(Message::StashesLoaded(StashPick::Pop, Ok(vec![])));
         assert_eq!(app.message, "There are no stashes in the repository");
         let list = vec![

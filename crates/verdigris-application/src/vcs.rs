@@ -142,11 +142,13 @@ pub struct Stash {
 }
 
 /// What `VersionControl::stash` does.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StashOp {
     /// Stash the working tree's changes; untracked files too when asked.
     Push {
         untracked: bool,
+        /// The stash's message; git writes "WIP on <branch>: ..." without one.
+        message: Option<String>,
     },
     Pop(usize),
     Apply(usize),
