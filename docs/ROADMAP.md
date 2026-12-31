@@ -127,7 +127,8 @@ Legenda: ✅ selesai · ⏳ berikutnya · ☐ belum
 - ✅ Bagian OUTLINE di Explorer seperti VS Code: simbol file aktif dari language server (bertingkat, ikon simbol VS Code), klik untuk melompat; diperbarui saat file atau teksnya berubah (satu permintaan sekaligus, hanya saat terlihat), bisa dilipat dan diubah tingginya
 - ✅ Breadcrumbs simbol seperti VS Code: setelah nama file tampil rantai simbol di sekitar kursor (`impl S › go`, dengan ikon), dan OUTLINE menyorot simbol di kursor; `DocumentSymbol` kini membawa range penuh dari LSP, simbol diminta setiap file aktif atau teksnya berubah (satu permintaan sekaligus)
 - ☐ Outline lanjutan: filter, klik breadcrumb untuk daftar simbol
-- ☐ Explorer lanjutan: drag & drop, copy/paste file, fokus keyboard (F2/Delete di Explorer)
+- ✅ Keyboard di Explorer seperti VS Code: setelah klik di pohon, Atas/Bawah memindah seleksi (disorot), Kanan/Kiri membuka/menutup folder, Enter membuka file (bukan preview, fokus pindah ke editor) atau folder, F2 rename, Delete ke tempat sampah, Shift+Delete permanen; ketikan biasa tidak masuk ke editor
+- ☐ Explorer lanjutan: drag & drop, copy/paste file, filter dengan mengetik
 - ✅ Preview tab seperti VS Code (`workbench.editor.enablePreview`): klik tunggal di Explorer membuka file di tab preview (judul italic) yang diganti klik berikutnya; tetap terbuka setelah diedit atau tabnya di-double-click; file yang sudah terbuka cukup diaktifkan
 - ☐ Tab lanjutan: pin tab, preview juga dari Quick Open, double-click di Explorer untuk pin
 - ☐ Dialog file native

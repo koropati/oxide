@@ -108,6 +108,24 @@ impl Explorer {
         }
     }
 
+    /// Is `dir` shown open?
+    pub fn is_open(&self, dir: &Path) -> bool {
+        self.expanded.contains_key(dir)
+    }
+
+    /// The row below (or above) `from`, as (path, is a folder): what Down and
+    /// Up move to; the first row when `from` isn't shown.
+    pub fn step(&self, from: Option<&Path>, down: bool) -> Option<(PathBuf, bool)> {
+        let rows = self.rows();
+        let at = from.and_then(|p| rows.iter().position(|r| r.entry.path == p));
+        let i = match at {
+            None => 0,
+            Some(i) if down => (i + 1).min(rows.len().saturating_sub(1)),
+            Some(i) => i.saturating_sub(1),
+        };
+        rows.get(i).map(|r| (r.entry.path.clone(), r.entry.is_dir))
+    }
+
     /// Is `path` a row of an open folder?
     #[cfg(test)]
     pub fn lists(&self, path: &Path) -> bool {
