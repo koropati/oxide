@@ -61,6 +61,18 @@ pub struct Explorer {
     error: Option<String>,
 }
 
+/// What happened on a row besides a click.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum RowEvent {
+    /// A right-click, at a window point.
+    Menu(iced::Point),
+    /// A drag started from it, or ended.
+    DragStart,
+    DragEnd,
+    /// A button came up over it (a drop, when something is dragged).
+    Drop,
+}
+
 /// A flattened, visible row.
 struct Row<'a> {
     entry: &'a DirEntry,
@@ -183,7 +195,8 @@ impl Explorer {
         icons: Option<FileIcons<'_>>,
         // (path, is a folder): a click on an entry.
         on_entry: impl Fn(PathBuf, bool) -> M + 'a,
-        on_right: impl Fn(PathBuf, iced::Point) -> M + Copy + 'a,
+        // A right-click or a drag on a row.
+        on_row: impl Fn(PathBuf, RowEvent) -> M + Copy + 'a,
         actions: Element<'a, M>,
     ) -> Element<'a, M> {
         let folder = self
@@ -267,13 +280,20 @@ impl Explorer {
             let selected = active == Some(entry.path.as_path());
             let message = on_entry(entry.path.clone(), entry.is_dir);
             let path = entry.path.clone();
-            list = list.push(crate::click_area::right_click(
+            let menu_path = path.clone();
+            let row = crate::click_area::right_click(
                 button(label)
                     .width(Length::Fill)
                     .padding([2, 0])
                     .on_press(message)
                     .style(move |_, status| theme::flat(selected, status, color)),
-                move |_, at| on_right(path.clone(), at),
+                move |_, at| on_row(menu_path.clone(), RowEvent::Menu(at)),
+            );
+            list = list.push(crate::click_area::drag_drop(
+                row,
+                on_row(path.clone(), RowEvent::DragStart),
+                on_row(path.clone(), RowEvent::DragEnd),
+                on_row(path, RowEvent::Drop),
             ));
         }
         if let Some(error) = &self.error {
