@@ -248,6 +248,14 @@ pub const DEFS: &[Def] = &[
         default: Fallback::Text(""),
     },
     Def {
+        key: "explorer.confirmDragAndDrop",
+        category: "Workbench",
+        title: "Explorer: Confirm Drag And Drop",
+        description: "Ask before moving files and folders by drag and drop.",
+        kind: Kind::Bool,
+        default: Fallback::Bool(true),
+    },
+    Def {
         key: "explorer.autoReveal",
         category: "Workbench",
         title: "Explorer: Auto Reveal",
@@ -399,6 +407,7 @@ pub struct Prefs {
     pub status_bar: bool,
     pub enable_preview: bool,
     pub auto_reveal: bool,
+    pub confirm_drag_and_drop: bool,
     pub restore_windows: bool,
     /// `window.zoomLevel`: the window is 1.2^level times its original size.
     pub zoom_level: i64,
@@ -466,6 +475,7 @@ impl Prefs {
             status_bar: flag("workbench.statusBar.visible"),
             enable_preview: flag("workbench.editor.enablePreview"),
             auto_reveal: flag("explorer.autoReveal"),
+            confirm_drag_and_drop: flag("explorer.confirmDragAndDrop"),
             restore_windows: text("window.restoreWindows") != "none",
             zoom_level: number("window.zoomLevel"),
             font_size: number("editor.fontSize").clamp(6, 100) as u16,
