@@ -255,7 +255,7 @@ impl Explorer {
                     .padding([2, 0])
                     .on_press(message)
                     .style(move |_, status| theme::flat(selected, status, color)),
-                move |at| on_right(path.clone(), at),
+                move |_, at| on_right(path.clone(), at),
             ));
         }
         if let Some(error) = &self.error {

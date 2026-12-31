@@ -872,6 +872,8 @@ pub struct Events<'a, M> {
     /// The pointer rested on a point, then moved on.
     pub hover: Box<dyn Fn(Point) -> M + 'a>,
     pub unhover: M,
+    /// A right-click: (point as `press` gives it, point in the window).
+    pub right: Box<dyn Fn(Point, Point) -> M + 'a>,
 }
 
 /// Only the visible lines exist as widgets; spacers stand in for the rest.
@@ -901,6 +903,7 @@ pub fn view<'a, M: Clone + 'a>(
         double: on_double,
         hover: on_hover,
         unhover: on_unhover,
+        right: on_right,
     } = events;
     let lines = doc.buffer().len_lines();
     let total = rows.count();
@@ -1055,6 +1058,7 @@ pub fn view<'a, M: Clone + 'a>(
         Space::new().height((total - last) as f32 * lh),
     ];
     let body = ClickArea::new(body, on_press, on_drag, on_double).on_hover(on_hover, on_unhover);
+    let body = crate::click_area::right_click(body, on_right);
     container(
         scrollable(body)
             .id(scroll_id)

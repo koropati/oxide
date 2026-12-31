@@ -266,11 +266,12 @@ impl<'a, M: Clone + 'a, Theme: 'a, R: renderer::Renderer + 'a> From<ClickArea<'a
     }
 }
 
-/// Reports a right-click with where it landed in the window, also inside a
-/// scrollable (whose content sees the cursor shifted by its offset).
+/// Reports a right-click with where it landed: in the content (as
+/// `ClickArea` reports presses) and in the window, also inside a scrollable
+/// (whose content sees the cursor shifted by its offset).
 pub struct RightClick<'a, M, Theme, R> {
     content: Element<'a, M, Theme, R>,
-    on_right: Box<dyn Fn(Point) -> M + 'a>,
+    on_right: Box<dyn Fn(Point, Point) -> M + 'a>,
 }
 
 /// The content's translation from window coordinates, as the last
@@ -280,7 +281,7 @@ struct Shift(Vector);
 
 pub fn right_click<'a, M, Theme, R>(
     content: impl Into<Element<'a, M, Theme, R>>,
-    on_right: impl Fn(Point) -> M + 'a,
+    on_right: impl Fn(Point, Point) -> M + 'a,
 ) -> RightClick<'a, M, Theme, R> {
     RightClick {
         content: content.into(),
@@ -350,11 +351,11 @@ impl<M, Theme, R: renderer::Renderer> Widget<M, Theme, R> for RightClick<'_, M, 
         );
         if let Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Right)) = event
             && !shell.is_event_captured()
-            && cursor.is_over(layout.bounds())
+            && let Some(local) = cursor.position_in(layout.bounds())
             && let Some(p) = cursor.position()
         {
             let Shift(shift) = *tree.state.downcast_ref::<Shift>();
-            shell.publish((self.on_right)(p + shift));
+            shell.publish((self.on_right)(local, p + shift));
             shell.capture_event();
         }
     }
