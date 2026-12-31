@@ -131,7 +131,8 @@ Legenda: ✅ selesai · ⏳ berikutnya · ☐ belum
 - ✅ Cut/Copy/Paste file dan folder di Explorer (Ctrl+X/C/V di pohon, menu klik kanan): nama bebas seperti VS Code (`a copy.rs`, `a copy 2.rs`), tidak pernah menimpa, folder tidak bisa ke dalam dirinya sendiri, Cut memindah dan tab yang terbuka ikut; disalin di luar thread UI
 - ☐ Explorer lanjutan: drag & drop, filter dengan mengetik, Paste banyak file sekaligus
 - ✅ Preview tab seperti VS Code (`workbench.editor.enablePreview`): klik tunggal di Explorer membuka file di tab preview (judul italic) yang diganti klik berikutnya; tetap terbuka setelah diedit atau tabnya di-double-click; file yang sudah terbuka cukup diaktifkan
-- ☐ Tab lanjutan: pin tab, preview juga dari Quick Open, double-click di Explorer untuk pin
+- ✅ Pin tab seperti VS Code (View: Pin Editor / Unpin Editor, Ctrl+K Shift+Enter, menu klik kanan tab): tab yang dipin pindah ke depan dengan ikon pin (klik untuk unpin), tidak ikut ditutup Close Others/to the Right/Saved/All
+- ☐ Tab lanjutan: pin disimpan di sesi, preview juga dari Quick Open, double-click di Explorer untuk pin
 - ☐ Dialog file native
 - ✅ Syntax highlighting tree-sitter (Rust, TOML, JSON, Python, JS/JSX, TS/TSX, Bash) dengan warna token VS Code, per jendela layar ([ADR-0004](adr/0004-syntax-highlighting.md)); ketik 6,4 ms/frame
 - ✅ Regresi scroll diperbaiki: 89,5 → 20,8 ms/frame di 1080p (editor lama 18,3 ms). Penyebab: dua lapisan latar penuh di bawah teks yang di-scroll; renderer CPU mengisinya ulang tiap frame. Latar editor kini jadi warna dasar jendela (tema)
