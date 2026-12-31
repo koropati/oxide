@@ -357,6 +357,8 @@ pub mod glyph {
     pub const CASE_SENSITIVE: char = '\u{eab1}';
     pub const WHOLE_WORD: char = '\u{eb7e}';
     pub const REGEX: char = '\u{eb38}';
+    pub const PRESERVE_CASE: char = '\u{eb2e}';
+    pub const IN_SELECTION: char = '\u{eb85}';
     pub const REPLACE: char = '\u{eb3d}';
     pub const DISCARD: char = '\u{eae2}';
     pub const SYNC: char = '\u{ea77}';

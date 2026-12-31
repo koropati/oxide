@@ -218,6 +218,29 @@ fn regex_matches(re: &regex::Regex, text: &str) -> Vec<Range<usize>> {
         .collect()
 }
 
+/// Replace's Preserve Case: the replacement in the match's casing, as VS
+/// Code does: all upper, all lower, or with its first letter capitalized.
+pub fn preserve_case(matched: &str, replacement: &str) -> String {
+    let letters: Vec<char> = matched.chars().filter(|c| c.is_alphabetic()).collect();
+    let Some(&first) = letters.first() else {
+        return replacement.to_string();
+    };
+    if letters.len() > 1 && letters.iter().all(|c| c.is_uppercase()) {
+        return replacement.to_uppercase();
+    }
+    if letters.iter().all(|c| c.is_lowercase()) {
+        return replacement.to_lowercase();
+    }
+    if first.is_uppercase() {
+        let mut chars = replacement.chars();
+        return match chars.next() {
+            Some(c) => c.to_uppercase().chain(chars).collect(),
+            None => String::new(),
+        };
+    }
+    replacement.to_string()
+}
+
 /// What replaces `matched` (one match of `query`); see [`Matcher::replacement`].
 pub fn expand_replacement(
     matched: &str,
@@ -365,6 +388,17 @@ mod tests {
         );
         let plain = FindOptions::default();
         assert_eq!(expand_replacement("ab", "(a)", plain, "$1"), "$1");
+    }
+
+    #[test]
+    fn preserve_case_follows_the_match() {
+        assert_eq!(preserve_case("foo", "barBaz"), "barbaz");
+        assert_eq!(preserve_case("FOO", "barBaz"), "BARBAZ");
+        assert_eq!(preserve_case("Foo", "barBaz"), "BarBaz");
+        assert_eq!(preserve_case("F", "bar"), "Bar", "one capital: capitalized");
+        assert_eq!(preserve_case("fOO", "bar"), "bar", "mixed: as typed");
+        assert_eq!(preserve_case("123", "Bar"), "Bar", "no letters: as typed");
+        assert_eq!(preserve_case("Éa", "ünd"), "Ünd");
     }
 
     #[test]

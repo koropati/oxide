@@ -36,7 +36,7 @@ pub use line_diff::{
 };
 pub use search::{
     FindOptions, MAX_FILES, Matcher, SearchHit, expand_replacement, find_in_document, find_in_text,
-    fuzzy_match, replace_in_document, replace_in_file, replace_matches, search,
+    fuzzy_match, preserve_case, replace_in_document, replace_in_file, replace_matches, search,
 };
 pub use syntax::{
     ByteToken, Highlighted, LineSpans, SyntaxHighlighter, TokenKind, highlight_window, line_spans,
