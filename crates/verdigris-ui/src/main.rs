@@ -459,6 +459,7 @@ enum Action {
     /// The status bar's "LF" / "CRLF".
     LineEndingPicker,
     CursorUndo,
+    CursorRedo,
     TriggerParameterHints,
     InsertLineBelow,
     InsertLineAbove,
@@ -716,6 +717,7 @@ fn menu_items(menu: Menu) -> &'static [(&'static str, &'static str, Action)] {
             ("Select All", "A", Action::SelectAll),
             ("Select Line", "L", Action::SelectLine),
             ("Cursor Undo", "U", Action::CursorUndo),
+            ("Cursor Redo", "Shift+U", Action::CursorRedo),
             ("Expand Selection", EXPAND_KEYS, Action::ExpandSelection),
             ("Shrink Selection", SHRINK_KEYS, Action::ShrinkSelection),
             ("Copy Line Up", COPY_LINE_UP, Action::CopyLineUp),
@@ -982,6 +984,7 @@ fn shortcut_action(key: &Key, m: Modifiers) -> Option<Action> {
                 ("]" | "}", true) => Some(Action::Unfold),
                 ("]", false) => Some(Action::IndentLines),
                 ("u", false) => Some(Action::CursorUndo),
+                ("u" | "U", true) => Some(Action::CursorRedo),
                 ("[", false) => Some(Action::OutdentLines),
                 // Shift may turn "=" into "+": both zoom in, as in VS Code.
                 ("=" | "+", _) => Some(Action::ZoomIn),
@@ -1275,6 +1278,8 @@ struct App {
     /// Cursor Undo: earlier cursors of the active tab (oldest first) while its
     /// text stays the same, and the cursors seen last: (tab, version, ranges).
     cursor_history: Vec<Ranges>,
+    /// What Cursor Undo went back from, for Cursor Redo.
+    cursor_redo: Vec<Ranges>,
     /// Shift+Alt+drag: where the column selection started (line, visual column).
     box_from: Option<(usize, usize)>,
     /// Column Selection Mode, and the box Shift+Arrows grow in it: (anchor,
@@ -1731,6 +1736,7 @@ impl App {
             expand_history: Vec::new(),
             expanded: None,
             cursor_history: Vec::new(),
+            cursor_redo: Vec::new(),
             indents: HashMap::new(),
             find_history: History::default(),
             replace_history: History::default(),
@@ -4425,10 +4431,17 @@ impl App {
                 ));
                 operation::focus(palette::INPUT_ID)
             }
-            Action::CursorUndo => {
-                let Some(before) = self.cursor_history.pop() else {
+            Action::CursorUndo | Action::CursorRedo => {
+                let now = self.selection_ranges();
+                let (from, to) = if action == Action::CursorUndo {
+                    (&mut self.cursor_history, &mut self.cursor_redo)
+                } else {
+                    (&mut self.cursor_redo, &mut self.cursor_history)
+                };
+                let Some(before) = from.pop() else {
                     return Task::none();
                 };
+                to.push(now);
                 let task = self.select(Command::Select(before));
                 // Going back isn't a move to remember.
                 self.cursor_seen = self
@@ -7467,12 +7480,17 @@ impl App {
         match self.cursor_seen.take() {
             Some((id, version, before)) if (id, version) == (now.0, now.1) => {
                 if before != now.2 {
+                    // A move of its own: what Cursor Undo left is gone.
+                    self.cursor_redo.clear();
                     self.cursor_history.push(before);
                     let excess = self.cursor_history.len().saturating_sub(50);
                     self.cursor_history.drain(..excess);
                 }
             }
-            _ => self.cursor_history.clear(),
+            _ => {
+                self.cursor_history.clear();
+                self.cursor_redo.clear();
+            }
         }
         self.cursor_seen = Some(now);
     }
@@ -13765,6 +13783,16 @@ mod tests {
         assert_eq!(selection_of(&app), 3..3);
         press(&mut app, ch("u"), Modifiers::COMMAND, None);
         assert_eq!(selection_of(&app), 1..1);
+        // Cursor Redo (Ctrl+Shift+U) steps forward again.
+        let redo = Modifiers::COMMAND | Modifiers::SHIFT;
+        press(&mut app, ch("U"), redo, None);
+        assert_eq!(selection_of(&app), 3..3);
+        press(&mut app, ch("u"), Modifiers::COMMAND, None);
+        assert_eq!(selection_of(&app), 1..1);
+        // A move of its own forgets what was undone.
+        let _ = app.update(Message::PalettePick(Target::Line(1, 3)));
+        press(&mut app, ch("U"), redo, None);
+        assert_eq!(selection_of(&app), 2..2);
         // An edit starts over: nothing to go back to.
         let _ = app.update(Message::Action(Action::InsertLineBelow));
         let at = selection_of(&app);

@@ -38,7 +38,7 @@ Brand assets and guidelines: [docs/brand](docs/brand/README.md).
 - **Editing:**
   - multi-cursor: Alt+Click, Ctrl+D, Ctrl+Shift+L, Add Cursor Above/Below, cursors at line ends
     (Shift+Alt+I), column selection (Shift+Alt+drag, or Column Selection Mode with Shift+Arrows and plain drags); Expand/Shrink Selection (Shift+Alt+Right/Left);
-    Cursor Undo (Ctrl+U);
+    Cursor Undo / Redo (Ctrl+U / Ctrl+Shift+U);
   - line commands: move, copy, delete, comment, indent/outdent (Ctrl+] / Ctrl+[), insert line
     below/above (Ctrl+Enter / Ctrl+Shift+Enter), sort, join, upper/lower/title case;
   - indentation detected per file (tabs or spaces, and how many), changeable from the status bar
