@@ -420,32 +420,73 @@ pub fn sticky_lines(doc: &Document, top: usize, max: usize) -> Vec<usize> {
 pub fn sticky_view<'a, M: Clone + 'a>(
     doc: &'a Document,
     lines: &[usize],
+    tokens: &[Vec<(std::ops::Range<usize>, TokenKind)>],
     opts: Options,
     on_click: impl Fn(usize) -> M,
 ) -> Element<'a, M> {
     let colors = theme::colors();
     let gutter = gutter_cols(doc.buffer().len_lines(), opts.line_numbers) - 4;
-    let rows = lines.iter().map(|&line| -> Element<'a, M> {
-        let label = match opts.line_numbers {
-            LineNumbers::Off => String::new(),
-            _ => (line + 1).to_string(),
-        };
-        let text = doc.buffer().line_text(line).replace('\t', "    ");
-        let row = row![
-            code(format!("{label:>gutter$}    "), opts).color(colors.line_number),
-            code(text, opts).color(colors.editor_fg),
-        ];
-        iced::widget::mouse_area(container(row).width(Length::Fill))
-            .on_press(on_click(line))
-            .interaction(iced::mouse::Interaction::Pointer)
-            .into()
-    });
+    let rows = lines
+        .iter()
+        .enumerate()
+        .map(|(i, &line)| -> Element<'a, M> {
+            let label = match opts.line_numbers {
+                LineNumbers::Off => String::new(),
+                _ => (line + 1).to_string(),
+            };
+            let text = colored_spans(
+                &doc.buffer().line_text(line),
+                tokens.get(i).map_or(&[], Vec::as_slice),
+                &colors,
+            );
+            let row = row![
+                code(format!("{label:>gutter$}    "), opts).color(colors.line_number),
+                paragraph(text, opts),
+            ];
+            iced::widget::mouse_area(container(row).width(Length::Fill))
+                .on_press(on_click(line))
+                .interaction(iced::mouse::Interaction::Pointer)
+                .into()
+        });
     let shadow = container(Space::new().width(Length::Fill).height(1))
         .style(|_| filled(theme::colors().sticky_shadow));
     container(column(rows).push(shadow))
         .width(Length::Fill)
         .style(|_| filled(theme::colors().sticky_bg))
         .into()
+}
+
+/// A line's text as spans in its tokens' colors (tabs drawn as 4 spaces).
+fn colored_spans<'a>(
+    text: &str,
+    tokens: &[(std::ops::Range<usize>, TokenKind)],
+    colors: &theme::Colors,
+) -> Vec<text::Span<'a, (), Font>> {
+    let color_at = |i: usize| {
+        tokens
+            .iter()
+            .find(|(r, _)| r.contains(&i))
+            .map_or(colors.editor_fg, |(_, k)| colors.token(*k))
+    };
+    let mut spans = Vec::new();
+    let mut piece = String::new();
+    let mut current = None;
+    for (i, c) in text.chars().enumerate() {
+        let color = color_at(i);
+        if current.is_some_and(|c| c != color) {
+            spans.push(span(std::mem::take(&mut piece)).color(current.unwrap_or(color)));
+        }
+        current = Some(color);
+        if c == '\t' {
+            piece.push_str("    ");
+        } else {
+            piece.push(c);
+        }
+    }
+    if let Some(color) = current {
+        spans.push(span(piece).color(color));
+    }
+    spans
 }
 
 /// Where lines are drawn once folds hide some: line <-> row (each row is one
@@ -1619,6 +1660,27 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn sticky_lines_keep_their_token_colors() {
+        let colors = theme::colors();
+        let tokens = [(0..2, TokenKind::Keyword), (3..4, TokenKind::Function)];
+        let spans = colored_spans("fn\tf() {", &tokens, &colors);
+        let parts: Vec<(&str, iced::Color)> = spans
+            .iter()
+            .map(|s| (s.text.as_ref(), s.color.unwrap_or(iced::Color::BLACK)))
+            .collect();
+        assert_eq!(
+            parts,
+            [
+                ("fn", colors.token(TokenKind::Keyword)),
+                ("    ", colors.editor_fg),
+                ("f", colors.token(TokenKind::Function)),
+                ("() {", colors.editor_fg),
+            ]
+        );
+        assert!(colored_spans("", &[], &colors).is_empty());
     }
 
     #[test]

@@ -64,7 +64,8 @@ Legenda: ✅ selesai · ⏳ berikutnya · ☐ belum
 - ✅ Code folding seperti VS Code (berbasis indentasi, fallback VS Code tanpa folding provider): Fold (Ctrl+Shift+[) dan Unfold (Ctrl+Shift+]) di kursor, klik gutter untuk fold/unfold, Fold All/Unfold All; chevron di gutter dan placeholder `⋯` di baris yang dilipat; lipatan disimpan di `Document` dan ikut setiap edit, undo, redo; kursor yang masuk ke lipatan membukanya; klik, caret, scroll, sticky scroll, highlight memakai pemetaan baris↔row
 - ✅ Folding: panah atas/bawah melompati lipatan (tidak membukanya) seperti VS Code; lipatan file terbuka disimpan di sesi folder dan kembali saat dibuka lagi
 - ☐ Folding lanjutan: folding range dari LSP, chevron saat hover
-- ☐ Sticky scroll lanjutan: warna sintaks di baris yang dipin, folding range dari language server
+- ✅ Sticky scroll berwarna sintaks: baris yang dipin di-highlight sendiri (jendela kecil per baris) dan di-cache per versi dan set baris
+- ☐ Sticky scroll lanjutan: folding range dari language server
 - ✅ Indent Line / Outdent Line (Ctrl+] / Ctrl+[, menu Edit) untuk baris terpilih dengan atau tanpa seleksi; Trigger Parameter Hints (Ctrl+Shift+Space) meminta signature help; Ctrl+Space hanya tanpa Shift
 - ✅ Expand/Shrink Selection (Shift+Alt+→/←, Ctrl+Shift+Cmd di macOS, menu Selection): kata → isi string → string → isi bracket → bracket → teks baris → baris → dokumen; Shrink kembali lewat riwayat selama seleksi tidak berubah
 - ✅ Cursor Undo (Ctrl+U, menu Selection, `cursorUndo`): kembali ke posisi kursor sebelumnya selama teks tidak berubah (50 langkah)
