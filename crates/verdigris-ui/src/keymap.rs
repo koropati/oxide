@@ -366,6 +366,8 @@ const COMMANDS: &[(&str, Action)] = &[
     ("git.sync", Action::GitSync),
     ("git.cleanAll", Action::GitDiscardAll),
     ("git.stageSelectedRanges", Action::GitStageSelectedRanges),
+    ("workbench.action.pinEditor", Action::PinEditor),
+    ("workbench.action.unpinEditor", Action::UnpinEditor),
     ("git.revertSelectedRanges", Action::GitRevertSelectedRanges),
     ("git.stash", Action::GitStash { untracked: false }),
     (
@@ -583,6 +585,8 @@ const CHORDS: &[(&str, &str, Action)] = &[
     ("ctrl+k", "ctrl+shift+c", Action::CopyRelativePath),
     ("ctrl+k", "ctrl+alt+s", Action::GitStageSelectedRanges),
     ("ctrl+k", "ctrl+r", Action::GitRevertSelectedRanges),
+    // VS Code's Pin, or Unpin on a pinned tab.
+    ("ctrl+k", "shift+enter", Action::PinEditor),
 ];
 
 /// Bindings, latest winning: VS Code's chords, then the user's in file order.

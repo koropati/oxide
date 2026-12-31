@@ -371,6 +371,9 @@ enum Action {
     ExplorerDelete,
     ExplorerDeletePermanently,
     /// The Explorer's Copy / Cut / Paste of files and folders.
+    /// Pin the active tab (Unpin when it is pinned already), or unpin it.
+    PinEditor,
+    UnpinEditor,
     ExplorerCopyFile,
     ExplorerCutFile,
     ExplorerPaste,
@@ -564,7 +567,7 @@ fn adds_cursor(m: Modifiers) -> bool {
     }
 }
 
-const PALETTE_ONLY: [(&str, Action); 45] = [
+const PALETTE_ONLY: [(&str, Action); 47] = [
     (
         "Preferences: Open Keyboard Shortcuts",
         Action::OpenKeyboardShortcuts,
@@ -608,6 +611,8 @@ const PALETTE_ONLY: [(&str, Action); 45] = [
         Action::CopyRelativePath,
     ),
     ("View: Close All Editors", Action::CloseAllEditors),
+    ("View: Pin Editor", Action::PinEditor),
+    ("View: Unpin Editor", Action::UnpinEditor),
     (
         "View: Close Other Editors in Group",
         Action::CloseOtherEditors,
@@ -1284,6 +1289,9 @@ struct App {
     explorer_focus: bool,
     /// Files copied or cut in the Explorer: (what, cut).
     file_clipboard: Option<(PathBuf, bool)>,
+    /// Pinned tabs: first in their group, with a pin, kept by Close Others/All.
+    // LIMIT: not kept in the session yet.
+    pinned: std::collections::HashSet<u64>,
     accounts: Option<Accounts>,
     /// Auto save after a delay: when it is due, and whether a timer runs.
     autosave_due: Option<Instant>,
@@ -1515,6 +1523,8 @@ enum Message {
     PreviewFile(PathBuf),
     /// Keep a preview tab open (a double-click on it).
     PinTab(u64),
+    /// The pin on a pinned tab was clicked.
+    Unpin(u64),
     /// A paste in the Explorer finished: (what, cut, where it went).
     Pasted(PathBuf, bool, Result<PathBuf, String>),
     /// A right-click, at a window point.
@@ -1707,6 +1717,7 @@ impl App {
             preview_tab: None,
             explorer_focus: false,
             file_clipboard: None,
+            pinned: Default::default(),
             accounts: None,
             autosave_due: None,
             autosave_timer: false,
@@ -3747,6 +3758,19 @@ impl App {
                 }
                 Task::none()
             }
+            Message::Unpin(id) => {
+                self.pinned.remove(&id);
+                // Out of the pinned run, to just after it.
+                let pinned = &self.pinned;
+                for g in &mut self.groups {
+                    if g.tabs.contains(&id) {
+                        g.tabs.retain(|&t| t != id);
+                        let at = g.tabs.iter().take_while(|t| pinned.contains(t)).count();
+                        g.tabs.insert(at, id);
+                    }
+                }
+                Task::none()
+            }
             Message::PinTab(id) => {
                 if self.preview_tab == Some(id) {
                     self.preview_tab = None;
@@ -4002,6 +4026,29 @@ impl App {
             }
             Action::ExplorerDelete => {
                 self.delete_selection(false);
+                Task::none()
+            }
+            Action::PinEditor | Action::UnpinEditor => {
+                let Some(id) = self.group_tab(self.focused).map(|t| t.id()) else {
+                    return Task::none();
+                };
+                let pin = action == Action::PinEditor && !self.pinned.contains(&id);
+                if pin {
+                    self.pinned.insert(id);
+                    // A pinned tab can't be the preview one.
+                    if self.preview_tab == Some(id) {
+                        self.preview_tab = None;
+                    }
+                } else {
+                    self.pinned.remove(&id);
+                }
+                // Pinned tabs first: it goes to the end of their run, or just after it.
+                let pinned = &self.pinned;
+                if let Some(g) = self.groups.get_mut(self.focused) {
+                    g.tabs.retain(|&t| t != id);
+                    let at = g.tabs.iter().take_while(|t| pinned.contains(t)).count();
+                    g.tabs.insert(at, id);
+                }
                 Task::none()
             }
             Action::ExplorerCopyFile | Action::ExplorerCutFile => {
@@ -6502,11 +6549,12 @@ impl App {
         };
         let ws = &self.workspace;
         let dirty = |id: u64| ws.index_of(id).is_some_and(|i| ws.tabs()[i].is_dirty());
+        let pinned = &self.pinned;
         let (kept, ids): (Vec<u64>, Vec<u64>) = g
             .tabs
             .iter()
             .enumerate()
-            .filter(|&(pos, &id)| pick(pos, id))
+            .filter(|&(pos, &id)| pick(pos, id) && !pinned.contains(&id))
             .map(|(_, &id)| id)
             .partition(|&id| dirty(id));
         let mut task = Task::none();
@@ -6604,6 +6652,7 @@ impl App {
     /// the focused group shows the workspace's active tab.
     fn sync_groups(&mut self) {
         let open: Vec<u64> = self.workspace.tabs().iter().map(|t| t.id()).collect();
+        self.pinned.retain(|id| open.contains(id));
         for g in &mut self.groups {
             g.tabs.retain(|id| open.contains(id));
             if g.active.is_some_and(|a| !g.tabs.contains(&a)) {
@@ -8044,6 +8093,16 @@ impl App {
                 Some(("Delete", "Delete", Action::ExplorerDelete)),
             ],
         };
+        let mut entries = entries.to_vec();
+        if let ContextMenu::Tab(_, id) = menu {
+            let label = if self.pinned.contains(id) {
+                "Unpin"
+            } else {
+                "Pin"
+            };
+            entries.push(None);
+            entries.push(Some((label, "Ctrl+K Shift+Enter", Action::PinEditor)));
+        }
         let mut height = 8.0;
         let items = entries
             .iter()
@@ -9436,8 +9495,12 @@ impl App {
             let active = shown == Some(id);
             // Only the focused group's active tab gets the accent line, as in VS Code.
             let marked = active && group == self.focused;
-            // VS Code shows a dot instead of the close button on unsaved tabs.
-            let close_glyph = if tab.is_dirty() {
+            // VS Code shows a dot instead of the close button on unsaved tabs,
+            // and a pin on pinned ones (a click unpins).
+            let pinned = self.pinned.contains(&id);
+            let close_glyph = if pinned {
+                glyph::PINNED
+            } else if tab.is_dirty() {
                 glyph::DIRTY
             } else {
                 glyph::CLOSE
@@ -9448,7 +9511,11 @@ impl App {
                 theme::colors().tab_inactive_fg
             }))
             .padding([1, 2])
-            .on_press(Message::CloseTab(group, id))
+            .on_press(if pinned {
+                Message::Unpin(id)
+            } else {
+                Message::CloseTab(group, id)
+            })
             .style(|_, status| theme::flat(false, status, theme::colors().fg));
             let file_icon = self
                 .file_icons()
@@ -12952,6 +13019,35 @@ mod tests {
             Some("q"),
         );
         assert_eq!(text_of(&app), "qx");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn pinned_tabs_go_first_and_stay_on_close_all() {
+        let files = [("a.rs", "a"), ("b.rs", "b"), ("c.rs", "c")];
+        let (dir, mut app, ids) = split_app("pin", &files);
+        let order = |app: &App| app.groups[0].tabs.clone();
+        // Pin c: it moves to the front.
+        let _ = app.update(Message::Action(Action::PinEditor));
+        assert_eq!(order(&app), [ids[2], ids[0], ids[1]]);
+        let _ = app.view();
+        // Pin b from its context menu: after c.
+        let _ = app.update(Message::ContextMenu(
+            ContextMenu::Tab(0, ids[1]),
+            iced::Point::ORIGIN,
+        ));
+        let _ = app.view();
+        let _ = app.update(Message::ContextPick(Action::PinEditor));
+        assert_eq!(order(&app), [ids[2], ids[1], ids[0]]);
+        // Close All keeps the pinned ones; the pin unpins.
+        let _ = app.update(Message::Action(Action::CloseAllEditors));
+        assert_eq!(order(&app), [ids[2], ids[1]]);
+        let _ = app.update(Message::Unpin(ids[2]));
+        assert_eq!(order(&app), [ids[1], ids[2]], "after the pinned run");
+        // Pin Editor on a pinned tab unpins it (the shared Ctrl+K Shift+Enter).
+        let _ = app.update(Message::ActivateTab(0, ids[1]));
+        let _ = app.update(Message::Action(Action::PinEditor));
+        assert!(app.pinned.is_empty());
         let _ = std::fs::remove_dir_all(dir);
     }
 

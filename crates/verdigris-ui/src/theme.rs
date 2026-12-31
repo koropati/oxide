@@ -296,6 +296,7 @@ pub mod glyph {
     pub const CHEVRON_RIGHT: char = '\u{eab6}';
     pub const CHEVRON_DOWN: char = '\u{eab4}';
     pub const CLOSE: char = '\u{ea76}';
+    pub const PINNED: char = '\u{eba0}';
     pub const DIRTY: char = '\u{ea71}';
     pub const SIDEBAR: char = '\u{ebf3}';
     pub const PANEL: char = '\u{ebf2}';
