@@ -1546,6 +1546,8 @@ enum Message {
     ConfirmMove(bool),
     /// The answer to "discard these changes?".
     ConfirmDiscard(bool),
+    /// A file or folder dropped on the window from outside.
+    FileDropped(PathBuf),
     /// Show a file or folder in the Explorer, its folders opened (a breadcrumb click).
     Reveal(PathBuf),
     /// A paste in the Explorer finished: (what, cut, where it went).
@@ -3811,6 +3813,22 @@ impl App {
                 Some((from, dir)) if yes => move_entry(from, dir),
                 _ => Task::none(),
             },
+            // As VS Code: a file opens, a folder of this one shows in the
+            // Explorer, another folder is opened in place of this one.
+            Message::FileDropped(path) if path.is_dir() => {
+                if path.starts_with(self.root()) {
+                    self.update_inner(Message::Reveal(path))
+                } else {
+                    self.replace_window(&path)
+                }
+            }
+            Message::FileDropped(path) => {
+                let task = self.open(&path);
+                if self.preview_tab == self.workspace.active().map(|t| t.id()) {
+                    self.preview_tab = None;
+                }
+                task
+            }
             Message::Reveal(path) => {
                 let root = self.root();
                 if !path.starts_with(&root) {
@@ -10778,6 +10796,10 @@ impl App {
             || (self.config.bench_frames > 0);
         let unfocused = event::listen_with(|event, _status, _window| match event {
             iced::Event::Window(window::Event::Unfocused) => Some(Message::WindowUnfocused),
+            // Files dragged in from the system; nothing while they only hover.
+            iced::Event::Window(window::Event::FileDropped(path)) => {
+                Some(Message::FileDropped(path))
+            }
             _ => None,
         });
         let mut subs = vec![
@@ -13384,6 +13406,25 @@ mod tests {
         let _ = app.update(Message::DragEnd);
         let _ = app.update(Message::DragDone);
         assert!(app.dragging.is_none());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn dropped_files_open_and_folders_show() {
+        let (dir, mut app, _) = split_app("dropped", &[("a.rs", "a")]);
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        let outside =
+            std::env::temp_dir().join(format!("verdigris-dropped-{}.txt", std::process::id()));
+        std::fs::write(&outside, "from outside").unwrap();
+        app.explorer = explorer::Explorer::new(dir.clone());
+        let _ = app.update(Message::FileDropped(outside.clone()));
+        assert_eq!(text_of(&app), "from outside");
+        let _ = app.update(Message::FileDropped(dir.join("sub")));
+        assert_eq!(app.explorer_target, Some(dir.join("sub")));
+        // Another folder starts its own window (tests start no process).
+        let _ = app.update(Message::FileDropped(std::env::temp_dir()));
+        assert!(app.message.contains("Can't start"), "{}", app.message);
+        let _ = std::fs::remove_file(outside);
         let _ = std::fs::remove_dir_all(dir);
     }
 
