@@ -1477,6 +1477,8 @@ enum Message {
     ContextMenu(ContextMenu, iced::Point),
     /// A pick in the context menu: done to what was right-clicked.
     ContextPick(Action),
+    /// A pick in the context menu that is a message of its own.
+    ContextRun(Box<Message>),
     ShowView(View),
     SearchInput(String),
     SearchToggle(FindToggle),
@@ -3302,6 +3304,10 @@ impl App {
                 self.context_menu = Some((ContextMenu::Editor, at));
                 task
             }
+            Message::ContextRun(message) => {
+                self.context_menu = None;
+                self.update_inner(*message)
+            }
             Message::ContextMenu(menu, at) => {
                 self.menu = None;
                 self.corner = None;
@@ -3314,21 +3320,23 @@ impl App {
                     let activated = self.update_inner(Message::ActivateTab(group, id));
                     Task::batch([activated, self.perform(action)])
                 }
-                Some((ContextMenu::Explorer(path), _)) => match action {
-                    Action::CopyPath | Action::CopyRelativePath => {
-                        let shown = match action {
-                            Action::CopyRelativePath => {
-                                path.strip_prefix(self.explorer.root()).unwrap_or(&path)
-                            }
-                            _ => &path,
-                        };
-                        iced::clipboard::write(shown.display().to_string())
+                Some((ContextMenu::Explorer(path) | ContextMenu::Scm(path, _), _)) => {
+                    match action {
+                        Action::CopyPath | Action::CopyRelativePath => {
+                            let shown = match action {
+                                Action::CopyRelativePath => {
+                                    path.strip_prefix(self.explorer.root()).unwrap_or(&path)
+                                }
+                                _ => &path,
+                            };
+                            iced::clipboard::write(shown.display().to_string())
+                        }
+                        _ => {
+                            self.explorer_target = Some(path);
+                            self.perform(action)
+                        }
                     }
-                    _ => {
-                        self.explorer_target = Some(path);
-                        self.perform(action)
-                    }
-                },
+                }
                 Some((ContextMenu::Editor, _)) => self.perform(action),
                 None => Task::none(),
             },
@@ -7661,7 +7669,11 @@ impl App {
     /// A context menu's rows, and about how tall they are.
     fn context_items(&self, menu: &ContextMenu) -> (Vec<Element<'static, Message>>, f32) {
         // (label, default keys, action); `None` is a separator.
+        if let ContextMenu::Scm(path, staged) = menu {
+            return self.scm_context_items(path, *staged);
+        }
         let entries: &[Option<(&str, &str, Action)>] = match menu {
+            ContextMenu::Scm(..) => &[],
             ContextMenu::Tab(..) => &[
                 Some(("Close", "Ctrl+W", Action::CloseTab)),
                 Some(("Close Others", "", Action::CloseOtherEditors)),
@@ -7713,6 +7725,51 @@ impl App {
                         .keys_for(action)
                         .map_or_else(|| keys.replace("Ctrl+", PRIMARY), |(k, _)| k);
                     menu_row(label.into(), keys, Message::ContextPick(action))
+                }
+                None => {
+                    height += 9.0;
+                    menu_separator()
+                }
+            })
+            .collect();
+        (items, height)
+    }
+
+    /// A Source Control change's context menu, as `context_items`.
+    fn scm_context_items(
+        &self,
+        path: &Path,
+        staged: bool,
+    ) -> (Vec<Element<'static, Message>>, f32) {
+        let run = |m: Message| Message::ContextRun(Box::new(m));
+        let one = vec![path.to_path_buf()];
+        let mut rows = vec![
+            Some((
+                "Open Changes",
+                run(Message::OpenChanges(path.to_path_buf(), staged)),
+            )),
+            Some(("Open File", run(Message::OpenFile(path.to_path_buf())))),
+            None,
+        ];
+        if staged {
+            rows.push(Some(("Unstage Changes", run(Message::Unstage(one)))));
+        } else {
+            rows.push(Some(("Stage Changes", run(Message::Stage(one.clone())))));
+            rows.push(Some(("Discard Changes", run(Message::Discard(one)))));
+        }
+        rows.push(None);
+        rows.push(Some(("Copy Path", Message::ContextPick(Action::CopyPath))));
+        rows.push(Some((
+            "Copy Relative Path",
+            Message::ContextPick(Action::CopyRelativePath),
+        )));
+        let mut height = 8.0;
+        let items = rows
+            .into_iter()
+            .map(|row| match row {
+                Some((label, message)) => {
+                    height += 26.0;
+                    menu_row(label.into(), String::new(), message)
                 }
                 None => {
                     height += 9.0;
@@ -8312,13 +8369,18 @@ impl App {
                 ]
                 .spacing(6)
                 .align_y(Alignment::Center);
+                let file = path.to_path_buf();
+                let label = click_area::right_click(
+                    button(label)
+                        .width(Length::Fill)
+                        .padding([2, 4])
+                        .on_press(Message::OpenChanges(path.to_path_buf(), staged))
+                        .style(|_, status| theme::flat(false, status, theme::colors().fg)),
+                    move |_, at| Message::ContextMenu(ContextMenu::Scm(file.clone(), staged), at),
+                );
                 list = list.push(
                     row![
-                        button(label)
-                            .width(Length::Fill)
-                            .padding([2, 4])
-                            .on_press(Message::OpenChanges(path.to_path_buf(), staged))
-                            .style(|_, status| theme::flat(false, status, theme::colors().fg)),
+                        label,
                         icon_button(
                             glyph::GO_TO_FILE,
                             false,
@@ -10149,6 +10211,8 @@ pub enum ContextMenu {
     Explorer(PathBuf),
     /// The focused group's text.
     Editor,
+    /// A change in Source Control: (file, in Staged Changes).
+    Scm(PathBuf, bool),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -12818,6 +12882,21 @@ mod tests {
             matches!(&app.explorer_prompt, Some((ExplorerOp::Rename(p), name)) if *p == c && name == "c.rs")
         );
         assert_eq!(titles(&app), ["a.rs"], "closed right of a, not of c");
+        app.explorer_prompt = None;
+        // On a Source Control change: its own messages, then the menu closes.
+        let b = dir.join("b.rs");
+        for staged in [false, true] {
+            let menu = ContextMenu::Scm(b.clone(), staged);
+            let _ = app.update(Message::ContextMenu(menu, at));
+            let _ = app.view();
+        }
+        let open = Message::OpenFile(b.clone());
+        let _ = app.update(Message::ContextRun(Box::new(open)));
+        assert!(app.context_menu.is_none());
+        assert_eq!(
+            app.workspace.active().and_then(|t| t.path()),
+            Some(b.as_path())
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 

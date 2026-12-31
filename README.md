@@ -69,7 +69,7 @@ Brand assets and guidelines: [docs/brand](docs/brand/README.md).
   hover, signature help, Go to Definition, references, symbols in the file (Ctrl+Shift+O) and the
   workspace (Ctrl+T), Quick Fix and refactorings (Ctrl+.), rename and formatting (also on save with
   `editor.formatOnSave`).
-- **Git:** status in the Explorer, gutter markers, Source Control (stage, commit, discard), branches,
+- **Git:** status in the Explorer, gutter markers, Source Control (stage, commit, discard; also on right-click), branches,
   pull/push/sync, stash (stash, pop, apply, drop), side-by-side diffs, Timeline.
 - **Keys:** VS Code's shortcuts and `Ctrl+K` chords (Ctrl+K Ctrl+O, Ctrl+K Ctrl+0, Ctrl+K Ctrl+W...),
   and your own: the Keyboard Shortcuts editor (Ctrl+K Ctrl+S) lists every command with its keys and
