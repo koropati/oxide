@@ -130,6 +130,7 @@ Legenda: ✅ selesai · ⏳ berikutnya · ☐ belum
 - ☐ Outline lanjutan: filter, daftar saudara simbol langsung di breadcrumb
 - ✅ Keyboard di Explorer seperti VS Code: setelah klik di pohon, Atas/Bawah memindah seleksi (disorot), Kanan/Kiri membuka/menutup folder, Enter membuka file (bukan preview, fokus pindah ke editor) atau folder, F2 rename, Delete ke tempat sampah, Shift+Delete permanen; ketikan biasa tidak masuk ke editor
 - ✅ Cut/Copy/Paste file dan folder di Explorer (Ctrl+X/C/V di pohon, menu klik kanan): nama bebas seperti VS Code (`a copy.rs`, `a copy 2.rs`), tidak pernah menimpa, folder tidak bisa ke dalam dirinya sendiri, Cut memindah dan tab yang terbuka ikut; disalin di luar thread UI
+- ✅ `explorer.autoReveal` (default on): saat file aktif berganti, folder di jalurnya dibuka di Explorer dan file itu terpilih (fokus tetap di editor); File: Reveal Active File in Explorer View (palette, menu klik kanan tab) menampilkan dan memfokuskannya
 - ☐ Explorer lanjutan: drag & drop, filter dengan mengetik, Paste banyak file sekaligus
 - ✅ Preview tab seperti VS Code (`workbench.editor.enablePreview`): klik tunggal di Explorer membuka file di tab preview (judul italic) yang diganti klik berikutnya; tetap terbuka setelah diedit atau tabnya di-double-click; file yang sudah terbuka cukup diaktifkan
 - ✅ Pin tab seperti VS Code (View: Pin Editor / Unpin Editor, Ctrl+K Shift+Enter, menu klik kanan tab): tab yang dipin pindah ke depan dengan ikon pin (klik untuk unpin), tidak ikut ditutup Close Others/to the Right/Saved/All

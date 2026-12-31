@@ -371,6 +371,8 @@ enum Action {
     ExplorerDelete,
     ExplorerDeletePermanently,
     /// The Explorer's Copy / Cut / Paste of files and folders.
+    /// Show the active file in the Explorer, focused.
+    RevealActiveFile,
     /// Pin the active tab (Unpin when it is pinned already), or unpin it.
     PinEditor,
     UnpinEditor,
@@ -567,7 +569,7 @@ fn adds_cursor(m: Modifiers) -> bool {
     }
 }
 
-const PALETTE_ONLY: [(&str, Action); 47] = [
+const PALETTE_ONLY: [(&str, Action); 48] = [
     (
         "Preferences: Open Keyboard Shortcuts",
         Action::OpenKeyboardShortcuts,
@@ -606,6 +608,10 @@ const PALETTE_ONLY: [(&str, Action); 47] = [
         Action::ExplorerCollapse,
     ),
     ("File: Copy Path of Active File", Action::CopyPath),
+    (
+        "File: Reveal Active File in Explorer View",
+        Action::RevealActiveFile,
+    ),
     (
         "File: Copy Relative Path of Active File",
         Action::CopyRelativePath,
@@ -1291,6 +1297,8 @@ struct App {
     file_clipboard: Option<(PathBuf, bool)>,
     /// Pinned tabs: first in their group, with a pin, kept by Close Others/All.
     pinned: std::collections::HashSet<u64>,
+    /// The active file `explorer.autoReveal` last showed.
+    revealed: Option<PathBuf>,
     accounts: Option<Accounts>,
     /// Auto save after a delay: when it is due, and whether a timer runs.
     autosave_due: Option<Instant>,
@@ -1719,6 +1727,7 @@ impl App {
             explorer_focus: false,
             file_clipboard: None,
             pinned: Default::default(),
+            revealed: None,
             accounts: None,
             autosave_due: None,
             autosave_timer: false,
@@ -2251,6 +2260,7 @@ impl App {
         self.sync_outline();
         self.sync_folding();
         self.sync_preview_tab();
+        self.sync_reveal();
         self.sync_completion();
         self.sync_signature();
         // Frames stop once the window is idle, so a pending shot is checked after every update.
@@ -4051,6 +4061,10 @@ impl App {
                 self.delete_selection(false);
                 Task::none()
             }
+            Action::RevealActiveFile => match self.group_tab(self.focused).and_then(|t| t.path()) {
+                Some(path) => self.update_inner(Message::Reveal(path.to_path_buf())),
+                None => Task::none(),
+            },
             Action::PinEditor | Action::UnpinEditor => {
                 let Some(id) = self.group_tab(self.focused).map(|t| t.id()) else {
                     return Task::none();
@@ -8091,6 +8105,7 @@ impl App {
                 None,
                 Some(("Copy Path", "", Action::CopyPath)),
                 Some(("Copy Relative Path", "", Action::CopyRelativePath)),
+                Some(("Reveal in Explorer View", "", Action::RevealActiveFile)),
             ],
             ContextMenu::Editor => &[
                 Some(("Go to Definition", "F12", Action::GoToDefinition)),
@@ -9008,6 +9023,35 @@ impl App {
             _ => return None,
         };
         Some(task)
+    }
+
+    /// `explorer.autoReveal`: as the active file changes, the Explorer opens
+    /// its folders and selects it (without taking the keys).
+    fn sync_reveal(&mut self) {
+        if !self.prefs.auto_reveal {
+            return;
+        }
+        let Some(path) = self.workspace.active().and_then(|t| t.path()) else {
+            return;
+        };
+        if self.revealed.as_deref() == Some(path) {
+            return;
+        }
+        let path = path.to_path_buf();
+        let root = self.root();
+        if path.starts_with(&root) {
+            for dir in path
+                .ancestors()
+                .skip(1)
+                .take_while(|d| d.starts_with(&root))
+            {
+                self.explorer.open_dir(dir);
+            }
+            if !self.explorer_focus {
+                self.explorer_target = Some(path.clone());
+            }
+        }
+        self.revealed = Some(path);
     }
 
     /// The preview tab stays one until it is edited (or closed).
@@ -13127,6 +13171,18 @@ mod tests {
         // Outside the folder: nothing.
         let _ = app.update(Message::Reveal(std::env::temp_dir()));
         assert_eq!(app.explorer_target.as_deref(), Some(file.as_path()));
+        // explorer.autoReveal: another active file opens its folders too.
+        std::fs::create_dir_all(dir.join("other")).unwrap();
+        let other = dir.join("other/y.rs");
+        std::fs::write(&other, "y").unwrap();
+        app.explorer_focus = false;
+        let _ = app.update(Message::OpenFile(other.clone()));
+        assert!(app.explorer.lists(&other));
+        assert_eq!(app.explorer_target.as_deref(), Some(other.as_path()));
+        assert!(!app.explorer_focus, "the editor keeps the keys");
+        // Reveal Active File (also in the tab menu) gives the tree the keys.
+        let _ = app.update(Message::Action(Action::RevealActiveFile));
+        assert!(app.explorer_focus);
         let _ = std::fs::remove_dir_all(dir);
     }
 

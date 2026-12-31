@@ -367,6 +367,10 @@ const COMMANDS: &[(&str, Action)] = &[
     ("git.cleanAll", Action::GitDiscardAll),
     ("git.stageSelectedRanges", Action::GitStageSelectedRanges),
     ("workbench.action.pinEditor", Action::PinEditor),
+    (
+        "workbench.files.action.showActiveFileInExplorer",
+        Action::RevealActiveFile,
+    ),
     ("workbench.action.unpinEditor", Action::UnpinEditor),
     ("git.revertSelectedRanges", Action::GitRevertSelectedRanges),
     ("git.stash", Action::GitStash { untracked: false }),

@@ -248,6 +248,14 @@ pub const DEFS: &[Def] = &[
         default: Fallback::Text(""),
     },
     Def {
+        key: "explorer.autoReveal",
+        category: "Workbench",
+        title: "Explorer: Auto Reveal",
+        description: "Open the Explorer's folders down to the active file and select it, as the active editor changes.",
+        kind: Kind::Bool,
+        default: Fallback::Bool(true),
+    },
+    Def {
         key: "workbench.editor.enablePreview",
         category: "Workbench",
         title: "Editor: Enable Preview",
@@ -390,6 +398,7 @@ pub struct Prefs {
     pub sidebar_right: bool,
     pub status_bar: bool,
     pub enable_preview: bool,
+    pub auto_reveal: bool,
     pub restore_windows: bool,
     /// `window.zoomLevel`: the window is 1.2^level times its original size.
     pub zoom_level: i64,
@@ -456,6 +465,7 @@ impl Prefs {
             sidebar_right: text("workbench.sideBar.location") == "right",
             status_bar: flag("workbench.statusBar.visible"),
             enable_preview: flag("workbench.editor.enablePreview"),
+            auto_reveal: flag("explorer.autoReveal"),
             restore_windows: text("window.restoreWindows") != "none",
             zoom_level: number("window.zoomLevel"),
             font_size: number("editor.fontSize").clamp(6, 100) as u16,
