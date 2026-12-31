@@ -27,13 +27,15 @@ pub struct SearchHit {
 
 /// Search over the workspace with the find options (case-insensitive plain
 /// text by default, as VS Code). Binary and non-UTF-8 files are skipped; stops
-/// after `max_hits`. An invalid regex finds nothing.
+/// after `max_hits`. An invalid regex finds nothing. Only files `filter`
+/// allows (files to include / exclude) are read.
 // LIMIT: one hit per line (the first match), and a regex never spans lines.
 pub fn search(
     fs: &impl FileSystem,
     root: &Path,
     query: &str,
     opts: FindOptions,
+    filter: &crate::PathFilter,
     max_hits: usize,
 ) -> Result<Vec<SearchHit>, FileError> {
     let mut hits = Vec::new();
@@ -42,6 +44,9 @@ pub fn search(
         return Ok(hits);
     }
     for path in workspace_files(fs, root, MAX_FILES)? {
+        if !filter.allows(path.strip_prefix(root).unwrap_or(&path)) {
+            continue;
+        }
         let Ok(bytes) = fs.read(&path) else { continue };
         if bytes.iter().take(8192).any(|&b| b == 0) {
             continue; // binary
@@ -419,7 +424,15 @@ mod tests {
             regex,
         };
         let lines = |o| {
-            let mut hits = search(&fs(), Path::new("."), "greeting", o, 100).unwrap();
+            let mut hits = search(
+                &fs(),
+                Path::new("."),
+                "greeting",
+                o,
+                &crate::PathFilter::default(),
+                100,
+            )
+            .unwrap();
             hits.sort_by(|a, b| a.path.cmp(&b.path));
             hits.iter()
                 .map(|h| (h.path.display().to_string(), h.col, h.len))
@@ -435,6 +448,7 @@ mod tests {
             Path::new("."),
             r"(?-i)G\w+",
             opts(false, false, true),
+            &crate::PathFilter::default(),
             100,
         )
         .unwrap();
@@ -444,9 +458,16 @@ mod tests {
             "{cols:?}"
         );
         assert!(
-            search(&fs(), Path::new("."), "(", opts(false, false, true), 9)
-                .unwrap()
-                .is_empty()
+            search(
+                &fs(),
+                Path::new("."),
+                "(",
+                opts(false, false, true),
+                &crate::PathFilter::default(),
+                9
+            )
+            .unwrap()
+            .is_empty()
         );
         // Whole word: "greeting" isn't a whole word inside "greetings".
         let mut doc = Document::new("greetings greeting");
@@ -480,6 +501,7 @@ mod tests {
             Path::new("."),
             "greeting",
             FindOptions::default(),
+            &crate::PathFilter::default(),
             100,
         )
         .unwrap();
@@ -502,27 +524,50 @@ mod tests {
             Path::new("."),
             "GREETING",
             FindOptions::default(),
+            &crate::PathFilter::default(),
             100,
         )
         .unwrap();
         // "// greeting: café GREETING": the first match is at col 3 either way,
         // so search for something after the é to check char (not byte) columns.
         assert_eq!(hits[1].col, 3);
-        let after = search(&fs(), Path::new("."), "é GREE", FindOptions::default(), 100).unwrap();
+        let after = search(
+            &fs(),
+            Path::new("."),
+            "é GREE",
+            FindOptions::default(),
+            &crate::PathFilter::default(),
+            100,
+        )
+        .unwrap();
         assert_eq!(after[0].col, 16);
     }
 
     #[test]
     fn empty_query_and_hit_limit() {
         assert!(
-            search(&fs(), Path::new("."), "", FindOptions::default(), 100)
-                .unwrap()
-                .is_empty()
+            search(
+                &fs(),
+                Path::new("."),
+                "",
+                FindOptions::default(),
+                &crate::PathFilter::default(),
+                100
+            )
+            .unwrap()
+            .is_empty()
         );
         assert_eq!(
-            search(&fs(), Path::new("."), "e", FindOptions::default(), 2)
-                .unwrap()
-                .len(),
+            search(
+                &fs(),
+                Path::new("."),
+                "e",
+                FindOptions::default(),
+                &crate::PathFilter::default(),
+                2
+            )
+            .unwrap()
+            .len(),
             2
         );
     }

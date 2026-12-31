@@ -307,6 +307,7 @@ pub mod glyph {
     pub const CHECK: char = '\u{eab2}';
     pub const REFRESH: char = '\u{eb37}';
     pub const NEW_FILE: char = '\u{ea7f}';
+    pub const ELLIPSIS: char = '\u{ea7c}';
     pub const NEW_FOLDER: char = '\u{ea80}';
     pub const COLLAPSE_ALL: char = '\u{eac5}';
     pub const DIFF: char = '\u{eae1}';
