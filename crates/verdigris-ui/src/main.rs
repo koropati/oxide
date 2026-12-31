@@ -1246,8 +1246,8 @@ struct App {
     /// The open Accounts or Manage menu, and the accounts it shows (`None`
     /// while they load).
     corner: Option<Corner>,
-    /// A tab's context menu: (group, tab, where the right-click was).
-    tab_menu: Option<(usize, u64, iced::Point)>,
+    /// The open context menu and where the right-click was.
+    context_menu: Option<(ContextMenu, iced::Point)>,
     accounts: Option<Accounts>,
     /// Auto save after a delay: when it is due, and whether a timer runs.
     autosave_due: Option<Instant>,
@@ -1467,10 +1467,10 @@ enum Message {
     LeaveMenu,
     Resize(Part, f32),
     CloseMenu,
-    /// A right-click on a tab: (group, tab, window point).
-    TabMenu(usize, u64, iced::Point),
-    /// A pick in the tab's context menu: done to that tab.
-    TabMenuPick(Action),
+    /// A right-click, at a window point.
+    ContextMenu(ContextMenu, iced::Point),
+    /// A pick in the context menu: done to what was right-clicked.
+    ContextPick(Action),
     ShowView(View),
     SearchInput(String),
     SearchToggle(FindToggle),
@@ -1642,7 +1642,7 @@ impl App {
             settings_ui: None,
             keys_ui: None,
             corner: None,
-            tab_menu: None,
+            context_menu: None,
             accounts: None,
             autosave_due: None,
             autosave_timer: false,
@@ -2307,7 +2307,7 @@ impl App {
                     && !self.close_palette()
                     && self.menu.take().is_none()
                     && self.corner.take().is_none()
-                    && self.tab_menu.take().is_none()
+                    && self.context_menu.take().is_none()
                     && self.find.take().is_none()
                 {
                     self.diff = None;
@@ -3264,20 +3264,35 @@ impl App {
                     Task::none()
                 }
             }
-            Message::TabMenu(group, id, at) => {
+            Message::ContextMenu(menu, at) => {
                 self.menu = None;
                 self.corner = None;
-                self.tab_menu = Some((group, id, at));
+                self.context_menu = Some((menu, at));
                 Task::none()
             }
-            Message::TabMenuPick(action) => {
-                let Some((group, id, _)) = self.tab_menu.take() else {
-                    return Task::none();
-                };
+            Message::ContextPick(action) => match self.context_menu.take() {
                 // VS Code acts on the clicked tab: make it the active one first.
-                let activated = self.update_inner(Message::ActivateTab(group, id));
-                Task::batch([activated, self.perform(action)])
-            }
+                Some((ContextMenu::Tab(group, id), _)) => {
+                    let activated = self.update_inner(Message::ActivateTab(group, id));
+                    Task::batch([activated, self.perform(action)])
+                }
+                Some((ContextMenu::Explorer(path), _)) => match action {
+                    Action::CopyPath | Action::CopyRelativePath => {
+                        let shown = match action {
+                            Action::CopyRelativePath => {
+                                path.strip_prefix(self.explorer.root()).unwrap_or(&path)
+                            }
+                            _ => &path,
+                        };
+                        iced::clipboard::write(shown.display().to_string())
+                    }
+                    _ => {
+                        self.explorer_target = Some(path);
+                        self.perform(action)
+                    }
+                },
+                None => Task::none(),
+            },
             Message::Maximized(maximized) => {
                 self.maximized = maximized;
                 Task::none()
@@ -3653,7 +3668,7 @@ impl App {
     fn perform(&mut self, action: Action) -> Task<Message> {
         self.menu = None;
         self.corner = None;
-        self.tab_menu = None;
+        self.context_menu = None;
         match action {
             Action::NewFile => {
                 self.workspace.new_untitled();
@@ -7551,10 +7566,10 @@ impl App {
             ];
             return stack![base, backdrop, overlay].into();
         }
-        if let Some((_, _, at)) = self.tab_menu {
+        if let Some((menu, at)) = &self.context_menu {
             let backdrop = mouse_area(Space::new().width(Length::Fill).height(Length::Fill))
                 .on_press(Message::Escape);
-            let (items, height) = self.tab_menu_items();
+            let (items, height) = self.context_items(menu);
             // Inside the window, as VS Code flips a menu that would run off it.
             let x = at.x.min(self.window_size.width - MENU_WIDTH - 8.0).max(0.0);
             let y = at.y.min(self.window_size.height - height - 8.0).max(0.0);
@@ -7584,27 +7599,50 @@ impl App {
         stack![base, backdrop, dropdown].into()
     }
 
-    /// A tab's context menu, and about how tall it is.
-    fn tab_menu_items(&self) -> (Vec<Element<'static, Message>>, f32) {
-        let act = |label: &str, keys: &str, action: Action| {
-            let keys = self
-                .keymap
-                .keys_for(action)
-                .map_or_else(|| shortcut_label(keys), |(k, _)| k);
-            menu_row(label.into(), keys, Message::TabMenuPick(action))
+    /// A context menu's rows, and about how tall they are.
+    fn context_items(&self, menu: &ContextMenu) -> (Vec<Element<'static, Message>>, f32) {
+        // (label, default keys, action); `None` is a separator.
+        let entries: &[Option<(&str, &str, Action)>] = match menu {
+            ContextMenu::Tab(..) => &[
+                Some(("Close", "Ctrl+W", Action::CloseTab)),
+                Some(("Close Others", "", Action::CloseOtherEditors)),
+                Some(("Close to the Right", "", Action::CloseEditorsToRight)),
+                Some(("Close Saved", "", Action::CloseSavedEditors)),
+                Some(("Close All", "", Action::CloseAllEditors)),
+                None,
+                Some(("Copy Path", "", Action::CopyPath)),
+                Some(("Copy Relative Path", "", Action::CopyRelativePath)),
+            ],
+            ContextMenu::Explorer(_) => &[
+                Some(("New File...", "", Action::ExplorerNewFile)),
+                Some(("New Folder...", "", Action::ExplorerNewFolder)),
+                None,
+                Some(("Copy Path", "", Action::CopyPath)),
+                Some(("Copy Relative Path", "", Action::CopyRelativePath)),
+                None,
+                Some(("Rename...", "F2", Action::ExplorerRename)),
+                Some(("Delete", "Delete", Action::ExplorerDelete)),
+            ],
         };
-        let items = vec![
-            act("Close", "W", Action::CloseTab),
-            act("Close Others", "", Action::CloseOtherEditors),
-            act("Close to the Right", "", Action::CloseEditorsToRight),
-            act("Close Saved", "", Action::CloseSavedEditors),
-            act("Close All", "", Action::CloseAllEditors),
-            menu_separator(),
-            act("Copy Path", "", Action::CopyPath),
-            act("Copy Relative Path", "", Action::CopyRelativePath),
-        ];
-        // Rows are about 26 px, a separator 9, plus the card's padding.
-        (items, 7.0 * 26.0 + 9.0 + 8.0)
+        let mut height = 8.0;
+        let items = entries
+            .iter()
+            .map(|entry| match *entry {
+                Some((label, keys, action)) => {
+                    height += 26.0;
+                    let keys = self
+                        .keymap
+                        .keys_for(action)
+                        .map_or_else(|| keys.replace("Ctrl+", PRIMARY), |(k, _)| k);
+                    menu_row(label.into(), keys, Message::ContextPick(action))
+                }
+                None => {
+                    height += 9.0;
+                    menu_separator()
+                }
+            })
+            .collect();
+        (items, height)
     }
 
     /// VS Code's Accounts and Manage (gear) menus.
@@ -8041,8 +8079,14 @@ impl App {
                         self.workspace.active().and_then(|t| t.path()),
                         self.repo.as_ref(),
                         self.file_icons(),
-                        Message::ToggleDir,
-                        Message::OpenFile,
+                        |path, dir| {
+                            if dir {
+                                Message::ToggleDir(path)
+                            } else {
+                                Message::OpenFile(path)
+                            }
+                        },
+                        |path, at| Message::ContextMenu(ContextMenu::Explorer(path), at),
                         self.explorer_actions(),
                     ),
                     self.outline_view(),
@@ -8809,7 +8853,7 @@ impl App {
                 mouse_area(cell)
                     .on_press(Message::ActivateTab(group, id))
                     .on_middle_press(Message::CloseTab(group, id)),
-                move |at| Message::TabMenu(group, id, at),
+                move |at| Message::ContextMenu(ContextMenu::Tab(group, id), at),
             ));
         }
         // VS Code's editor actions at the tab bar's right end.
@@ -9990,6 +10034,15 @@ type WrapLayout = (
 type Ranges = Vec<(usize, usize)>;
 
 /// The Explorer's prompts.
+/// What a context menu was opened on.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ContextMenu {
+    /// A tab: (group, tab).
+    Tab(usize, u64),
+    /// An Explorer entry.
+    Explorer(PathBuf),
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum ExplorerOp {
     /// In this folder.
@@ -12601,7 +12654,7 @@ mod tests {
     }
 
     #[test]
-    fn tab_context_menu_acts_on_the_clicked_tab() {
+    fn context_menus_act_on_what_was_clicked() {
         let files = [("a.rs", "a"), ("b.rs", "b"), ("c.rs", "c")];
         let (dir, mut app, ids) = split_app("tabmenu", &files);
         let titles =
@@ -12609,14 +12662,23 @@ mod tests {
         let _ = app.update(Message::ActivateTab(0, ids[2]));
         // Near the window's corner: the menu stays inside it.
         let at = iced::Point::new(5000.0, 5000.0);
-        let _ = app.update(Message::TabMenu(0, ids[0], at));
+        let tab = ContextMenu::Tab(0, ids[0]);
+        let _ = app.update(Message::ContextMenu(tab.clone(), at));
         let _ = app.view();
-        assert!(app.tab_menu.is_some());
+        assert!(app.context_menu.is_some());
         let _ = app.update(Message::Escape);
-        assert!(app.tab_menu.is_none(), "Escape closes it");
-        let _ = app.update(Message::TabMenu(0, ids[0], at));
-        let _ = app.update(Message::TabMenuPick(Action::CloseEditorsToRight));
-        assert!(app.tab_menu.is_none());
+        assert!(app.context_menu.is_none(), "Escape closes it");
+        let _ = app.update(Message::ContextMenu(tab, at));
+        let _ = app.update(Message::ContextPick(Action::CloseEditorsToRight));
+        assert!(app.context_menu.is_none());
+        // On an Explorer entry: Rename asks for c.rs's new name.
+        let c = dir.join("c.rs");
+        let _ = app.update(Message::ContextMenu(ContextMenu::Explorer(c.clone()), at));
+        let _ = app.view();
+        let _ = app.update(Message::ContextPick(Action::ExplorerRename));
+        assert!(
+            matches!(&app.explorer_prompt, Some((ExplorerOp::Rename(p), name)) if *p == c && name == "c.rs")
+        );
         assert_eq!(titles(&app), ["a.rs"], "closed right of a, not of c");
         let _ = std::fs::remove_dir_all(dir);
     }

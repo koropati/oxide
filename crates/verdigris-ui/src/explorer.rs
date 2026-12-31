@@ -163,8 +163,9 @@ impl Explorer {
         active: Option<&'a Path>,
         repo: Option<&RepoStatus>,
         icons: Option<FileIcons<'_>>,
-        on_dir: impl Fn(PathBuf) -> M + 'a,
-        on_file: impl Fn(PathBuf) -> M + 'a,
+        // (path, is a folder): a click on an entry.
+        on_entry: impl Fn(PathBuf, bool) -> M + 'a,
+        on_right: impl Fn(PathBuf, iced::Point) -> M + Copy + 'a,
         actions: Element<'a, M>,
     ) -> Element<'a, M> {
         let folder = self
@@ -246,18 +247,16 @@ impl Explorer {
             .spacing(4)
             .align_y(iced::Alignment::Center);
             let selected = active == Some(entry.path.as_path());
-            let message = if entry.is_dir {
-                on_dir(entry.path.clone())
-            } else {
-                on_file(entry.path.clone())
-            };
-            list = list.push(
+            let message = on_entry(entry.path.clone(), entry.is_dir);
+            let path = entry.path.clone();
+            list = list.push(crate::click_area::right_click(
                 button(label)
                     .width(Length::Fill)
                     .padding([2, 0])
                     .on_press(message)
                     .style(move |_, status| theme::flat(selected, status, color)),
-            );
+                move |at| on_right(path.clone(), at),
+            ));
         }
         if let Some(error) = &self.error {
             list = list.push(

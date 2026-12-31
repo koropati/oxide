@@ -56,7 +56,7 @@ Brand assets and guidelines: [docs/brand](docs/brand/README.md).
     indent guides, `editor.cursorStyle`, `editor.fontSize`, `editor.lineNumbers` (on, off,
     relative, interval) and `editor.renderWhitespace`.
 - **Workbench:** New Window (Ctrl+Shift+N), Open File (Ctrl+O), Open Folder, Open Recent (Ctrl+R),
-  Explorer (New File, New Folder, Rename, Delete to the trash or permanently, Collapse, Copy Path) with
+  Explorer (New File, New Folder, Rename, Delete to the trash or permanently, Collapse, Copy Path, also on right-click) with
   OUTLINE and TIMELINE sections, breadcrumbs with the symbols around the cursor, tabs that follow their files on disk (reloaded when changed, marked
   "(deleted)" when removed; middle-click, a right-click menu, Close All/Others/to the Right/Saved, Reopen Closed Editor
   with Ctrl+Shift+T), split editors, Quick Open (Ctrl+P), Command Palette (Ctrl+Shift+P),
