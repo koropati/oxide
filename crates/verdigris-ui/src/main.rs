@@ -1248,6 +1248,9 @@ struct App {
     /// the keys (so Up/Down walk them instead of moving the cursor).
     search_history: History,
     search_focus: bool,
+    /// Of the Search view's inputs, the replace one has the keys; its history.
+    search_in_replace: bool,
+    search_replace_history: History,
     /// Per tab, the indentation detected in its file or picked in the status
     /// bar, over `editor.insertSpaces` / `editor.tabSize`: (spaces, size).
     indents: HashMap<u64, (bool, usize)>,
@@ -1673,6 +1676,8 @@ impl App {
             replace_history: History::default(),
             search_history: History::default(),
             search_focus: false,
+            search_in_replace: false,
+            search_replace_history: History::default(),
             box_from: None,
             cursor_seen: None,
             workspace_settings: None,
@@ -2370,9 +2375,16 @@ impl App {
             Message::ReplaceInput(text) => {
                 self.replace_text = text;
                 self.replace_armed = false;
+                self.search_focus = true;
+                self.search_in_replace = true;
+                self.search_replace_history.keep_place = false;
                 Task::none()
             }
-            Message::ReplaceAll => self.replace_all(),
+            Message::ReplaceAll => {
+                self.search_replace_history.keep_place = false;
+                self.search_replace_history.remember(&self.replace_text);
+                self.replace_all()
+            }
             Message::SaveAsInput(path) => {
                 self.save_as = Some((path, false));
                 Task::none()
@@ -3298,18 +3310,20 @@ impl App {
                 if self.search_focus && self.sidebar && self.view == View::Search && !find_has_keys
                 {
                     if let Key::Named(arrow @ (Named::ArrowUp | Named::ArrowDown)) = &key {
-                        // What was typed is kept, and Up goes to the one before it.
-                        let history = &mut self.search_history;
-                        history.remember(&self.search_query);
-                        if history.at.is_none() && history.items.last() == Some(&self.search_query)
-                        {
-                            history.at = Some(history.items.len() - 1);
+                        let back = *arrow == Named::ArrowUp;
+                        if self.search_in_replace {
+                            let replace = &self.replace_text;
+                            if let Some(text) = self.search_replace_history.walk(replace, back) {
+                                self.replace_text = text;
+                                self.replace_armed = false;
+                            }
+                            return Task::none();
                         }
-                        if let Some(query) = self.search_history.step(*arrow == Named::ArrowUp) {
-                            self.search_history.keep_place = true;
-                            return self.start_search(query);
-                        }
-                        return Task::none();
+                        let query = &self.search_query;
+                        return match self.search_history.walk(query, back) {
+                            Some(query) => self.start_search(query),
+                            None => Task::none(),
+                        };
                     }
                 } else {
                     self.search_focus = false;
@@ -3748,6 +3762,7 @@ impl App {
             Message::ShowView(view) => self.show_view(view),
             Message::SearchInput(query) => {
                 self.search_focus = true;
+                self.search_in_replace = false;
                 self.search_history.keep_place = false;
                 self.start_search(query)
             }
@@ -10734,6 +10749,18 @@ impl History {
         self.items.drain(..excess);
     }
 
+    /// Up/Down from an input showing `current`: what was typed is kept, and
+    /// Up goes to the one before it; walking keeps its place.
+    fn walk(&mut self, current: &str, back: bool) -> Option<String> {
+        self.remember(current);
+        if self.at.is_none() && self.items.last().is_some_and(|q| q == current) {
+            self.at = Some(self.items.len() - 1);
+        }
+        let found = self.step(back)?;
+        self.keep_place = true;
+        Some(found)
+    }
+
     /// One step back (Up) or forward (Down), from the latest at first.
     fn step(&mut self, back: bool) -> Option<String> {
         let last = self.items.len().checked_sub(1)?;
@@ -14220,6 +14247,15 @@ mod tests {
         assert_eq!(app.search_query, "gam");
         assert_eq!(app.search_history.items, ["alpha", "beta", "gam"]);
         assert_eq!(selection_of(&app), before, "the cursor stayed");
+        // The replace input has a history of its own, kept on Replace All.
+        for with in ["one", "two"] {
+            let _ = app.update(Message::ReplaceInput(with.into()));
+            let _ = app.update(Message::ReplaceAll);
+        }
+        let _ = app.update(Message::ReplaceInput("thr".into()));
+        up(&mut app, true);
+        assert_eq!(app.replace_text, "two");
+        assert_eq!(app.search_query, "gam", "the query stays");
         // Once the editor has the keys, Up is the editor's again.
         let _ = app.update(Message::EditorPress(
             0,
