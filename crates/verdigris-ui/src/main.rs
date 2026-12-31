@@ -370,6 +370,10 @@ enum Action {
     ExplorerRename,
     ExplorerDelete,
     ExplorerDeletePermanently,
+    /// The Explorer's Copy / Cut / Paste of files and folders.
+    ExplorerCopyFile,
+    ExplorerCutFile,
+    ExplorerPaste,
     ExplorerCollapse,
     CopyPath,
     CopyRelativePath,
@@ -1278,6 +1282,8 @@ struct App {
     /// The Explorer's tree has the keys (after a click in it), as in VS Code:
     /// arrows move its selection, Enter opens, F2 renames, Delete deletes.
     explorer_focus: bool,
+    /// Files copied or cut in the Explorer: (what, cut).
+    file_clipboard: Option<(PathBuf, bool)>,
     accounts: Option<Accounts>,
     /// Auto save after a delay: when it is due, and whether a timer runs.
     autosave_due: Option<Instant>,
@@ -1509,6 +1515,8 @@ enum Message {
     PreviewFile(PathBuf),
     /// Keep a preview tab open (a double-click on it).
     PinTab(u64),
+    /// A paste in the Explorer finished: (what, cut, where it went).
+    Pasted(PathBuf, bool, Result<PathBuf, String>),
     /// A right-click, at a window point.
     ContextMenu(ContextMenu, iced::Point),
     /// A pick in the context menu: done to what was right-clicked.
@@ -1698,6 +1706,7 @@ impl App {
             context_menu: None,
             preview_tab: None,
             explorer_focus: false,
+            file_clipboard: None,
             accounts: None,
             autosave_due: None,
             autosave_timer: false,
@@ -3721,6 +3730,23 @@ impl App {
                     .map(|t| t.id());
                 Task::batch([task, opened])
             }
+            Message::Pasted(from, cut, result) => {
+                match result {
+                    Ok(to) => {
+                        if cut {
+                            self.workspace.moved(&from, &to);
+                            self.file_clipboard = None;
+                        }
+                        if let Some(dir) = to.parent() {
+                            self.explorer.open_dir(dir);
+                        }
+                        self.explorer.refresh(&[to.clone(), from]);
+                        self.explorer_target = Some(to);
+                    }
+                    Err(e) => self.message = format!("Couldn't paste: {e}"),
+                }
+                Task::none()
+            }
             Message::PinTab(id) => {
                 if self.preview_tab == Some(id) {
                     self.preview_tab = None;
@@ -3977,6 +4003,37 @@ impl App {
             Action::ExplorerDelete => {
                 self.delete_selection(false);
                 Task::none()
+            }
+            Action::ExplorerCopyFile | Action::ExplorerCutFile => {
+                let target = self.explorer_selection();
+                if target != self.root() {
+                    let cut = action == Action::ExplorerCutFile;
+                    self.file_clipboard = Some((target, cut));
+                }
+                Task::none()
+            }
+            Action::ExplorerPaste => {
+                let Some((from, cut)) = self.file_clipboard.clone() else {
+                    return Task::none();
+                };
+                // Into the selected folder, or the selected file's.
+                let target = self.explorer_selection();
+                let dir = if target.is_dir() {
+                    target
+                } else {
+                    target
+                        .parent()
+                        .map_or_else(|| self.root(), Path::to_path_buf)
+                };
+                // Off the UI thread: a folder may be big.
+                Task::perform(
+                    async move {
+                        let to = verdigris_application::paste(&LocalFs, &from, &dir, cut)
+                            .map_err(|e| e.to_string());
+                        (from, to)
+                    },
+                    move |(from, to)| Message::Pasted(from, cut, to),
+                )
             }
             Action::ExplorerDeletePermanently => {
                 self.delete_selection(true);
@@ -7976,6 +8033,10 @@ impl App {
                 Some(("New File...", "", Action::ExplorerNewFile)),
                 Some(("New Folder...", "", Action::ExplorerNewFolder)),
                 None,
+                Some(("Cut", "Ctrl+X", Action::ExplorerCutFile)),
+                Some(("Copy", "Ctrl+C", Action::ExplorerCopyFile)),
+                Some(("Paste", "Ctrl+V", Action::ExplorerPaste)),
+                None,
                 Some(("Copy Path", "", Action::CopyPath)),
                 Some(("Copy Relative Path", "", Action::CopyRelativePath)),
                 None,
@@ -8796,6 +8857,15 @@ impl App {
         if !self.explorer_focus || !shown || typing_elsewhere {
             self.explorer_focus &= shown;
             return None;
+        }
+        if m.command() && !m.shift() && !m.alt() {
+            let action = match key {
+                Key::Character(c) if c.eq_ignore_ascii_case("c") => Action::ExplorerCopyFile,
+                Key::Character(c) if c.eq_ignore_ascii_case("x") => Action::ExplorerCutFile,
+                Key::Character(c) if c.eq_ignore_ascii_case("v") => Action::ExplorerPaste,
+                _ => return None,
+            };
+            return Some(self.perform(action));
         }
         if m.control() || m.alt() || m.logo() {
             return None;
@@ -12882,6 +12952,41 @@ mod tests {
             Some("q"),
         );
         assert_eq!(text_of(&app), "qx");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn explorer_copy_cut_and_paste() {
+        let (dir, mut app, _) = split_app("explpaste", &[("a.rs", "a")]);
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        app.explorer = explorer::Explorer::new(dir.clone());
+        let a = dir.join("a.rs");
+        let _ = app.update(Message::PreviewFile(a.clone()));
+        let ctrl = |app: &mut App, k: &str| {
+            press(app, Key::Character(k.into()), Modifiers::COMMAND, None);
+        };
+        ctrl(&mut app, "c");
+        assert_eq!(app.file_clipboard, Some((a.clone(), false)));
+        assert_eq!(
+            text_of(&app),
+            "a",
+            "the editor's Copy didn't run on the text"
+        );
+        ctrl(&mut app, "x");
+        assert_eq!(app.file_clipboard, Some((a.clone(), true)));
+        // The paste itself runs off the UI thread; its answer moves the tab along.
+        ctrl(&mut app, "v");
+        let to = dir.join("sub/a.rs");
+        std::fs::rename(&a, &to).unwrap();
+        let _ = app.update(Message::Pasted(a.clone(), true, Ok(to.clone())));
+        assert_eq!(
+            app.workspace.active().and_then(|t| t.path()),
+            Some(to.as_path())
+        );
+        assert_eq!(app.explorer_target.as_deref(), Some(to.as_path()));
+        assert!(app.file_clipboard.is_none(), "a cut pastes once");
+        let _ = app.update(Message::Pasted(to.clone(), false, Err("disk full".into())));
+        assert!(app.message.contains("disk full"));
         let _ = std::fs::remove_dir_all(dir);
     }
 
