@@ -145,7 +145,8 @@ Legenda: ✅ selesai · ⏳ berikutnya · ☐ belum
 - ✅ `keybindings.json` user seperti VS Code (di samping settings.json, JSON dengan komentar): string key VS Code (`ctrl+shift+k`, chord `ctrl+k ctrl+d`), ±120 command id VS Code dipetakan ke perintah Verdigris, `-command` membebaskan key dari default, binding user menang atas default; berlaku begitu file disimpan; Preferences: Open Keyboard Shortcuts (JSON) (Ctrl+K Ctrl+S)
 - ✅ Chord default VS Code: Ctrl+K Ctrl+O (Open Folder), Ctrl+K Ctrl+0/J (Fold/Unfold All), Ctrl+K Ctrl+[/] , Ctrl+K Ctrl+W, Ctrl+K U, Ctrl+K Ctrl+T, Ctrl+K Ctrl+C/U, Ctrl+K Ctrl+F, Ctrl+K V, Ctrl+K P (Cmd di macOS), dengan pesan "(Ctrl+K) was pressed. Waiting for second key of chord..."
 - ✅ Editor Keyboard Shortcuts seperti VS Code (Ctrl+K Ctrl+S, Preferences: Open Keyboard Shortcuts): semua perintah dengan keybinding, sumber (Default/User), dan command id VS Code; pencarian; pilih baris lalu tekan kombinasi tombol untuk mengikatnya (Escape batal), ditulis ke `keybindings.json` sebagai teks sehingga komentar pengguna tetap utuh, langsung berlaku; tombol Remove menulis entri `-command` (Remove Keybinding)
-- ☐ Keymap lanjutan: klausa `when`, key `mac`/`linux`/`win`, reset binding dari UI, Remove hanya untuk key tertentu bila satu perintah punya beberapa key, chord direkam dari UI
+- ✅ Reset Keybinding di Keyboard Shortcuts: tombol Reset pada baris dengan sumber User memotong entri perintah itu (binding dan `-command`) dari `keybindings.json` sebagai teks, komentar lain tetap; key default kembali
+- ☐ Keymap lanjutan: klausa `when`, key `mac`/`linux`/`win`, Remove hanya untuk key tertentu bila satu perintah punya beberapa key, chord direkam dari UI
 
 **Keluar bila**: memenuhi target startup <150 ms dan RAM idle <80 MB (atau target direvisi lewat ADR berdasarkan data ukur).
 

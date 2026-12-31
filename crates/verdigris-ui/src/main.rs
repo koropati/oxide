@@ -3462,6 +3462,15 @@ impl App {
                         state.recording = None;
                         self.unbind_keys(i);
                     }
+                    keys_view::Msg::Reset(i) => {
+                        state.recording = None;
+                        if let Some(r) = self.keys_rows.get(i).cloned()
+                            && let Some(id) = r.id
+                            && self.edit_keybindings(|text| keymap::reset_bindings(text, id))
+                        {
+                            self.message = format!("{} is back to its default", r.label);
+                        }
+                    }
                     keys_view::Msg::OpenJson => {
                         self.keys_ui = None;
                         return self.perform(Action::OpenKeybindingsJson);
@@ -7196,12 +7205,17 @@ impl App {
     /// One more keybindings.json entry (as text, keeping its comments),
     /// applied at once; false if it couldn't be written.
     fn append_keybinding(&mut self, key: &str, command: &str) -> bool {
+        self.edit_keybindings(|text| keymap::append_binding(text, key, command))
+    }
+
+    /// Rewrite keybindings.json's text with `edit`, then apply it.
+    fn edit_keybindings(&mut self, edit: impl FnOnce(&str) -> String) -> bool {
         let Some(file) = self.config.keybindings.clone() else {
             self.log("There is no settings folder on this system".into());
             return false;
         };
         let text = std::fs::read_to_string(&file).unwrap_or_default();
-        let new = keymap::append_binding(&text, key, command);
+        let new = edit(&text);
         let written = file
             .parent()
             .map_or(Ok(()), std::fs::create_dir_all)
@@ -12852,6 +12866,13 @@ mod tests {
             Some("d"),
         );
         assert_eq!(text_of(&app), "two\n", "nothing deleted");
+        // Reset: both entries go, the default keys are back.
+        let _ = app.update(Message::Action(Action::OpenKeyboardShortcuts));
+        let _ = app.update(Message::Keys(keys_view::Msg::Reset(row)));
+        let reset = std::fs::read_to_string(&file).unwrap();
+        assert!(!reset.contains("deleteLines"), "{reset}");
+        let r = &app.keys_rows[row];
+        assert!(!r.user && !r.keys.is_empty(), "{r:?}");
         let _ = std::fs::remove_dir_all(dir);
     }
 
