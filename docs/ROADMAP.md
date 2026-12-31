@@ -127,8 +127,9 @@ Legenda: ✅ selesai · ⏳ berikutnya · ☐ belum
 - ✅ Bagian OUTLINE di Explorer seperti VS Code: simbol file aktif dari language server (bertingkat, ikon simbol VS Code), klik untuk melompat; diperbarui saat file atau teksnya berubah (satu permintaan sekaligus, hanya saat terlihat), bisa dilipat dan diubah tingginya
 - ✅ Breadcrumbs simbol seperti VS Code: setelah nama file tampil rantai simbol di sekitar kursor (`impl S › go`, dengan ikon), dan OUTLINE menyorot simbol di kursor; `DocumentSymbol` kini membawa range penuh dari LSP, simbol diminta setiap file aktif atau teksnya berubah (satu permintaan sekaligus)
 - ☐ Outline lanjutan: filter, klik breadcrumb untuk daftar simbol
-- ☐ Explorer lanjutan: menu konteks, drag & drop, copy/paste file, fokus keyboard (F2/Delete di Explorer)
-- ☐ Menu konteks tab (klik kanan), pin tab, preview tab (italic)
+- ☐ Explorer lanjutan: drag & drop, copy/paste file, fokus keyboard (F2/Delete di Explorer)
+- ✅ Preview tab seperti VS Code (`workbench.editor.enablePreview`): klik tunggal di Explorer membuka file di tab preview (judul italic) yang diganti klik berikutnya; tetap terbuka setelah diedit atau tabnya di-double-click; file yang sudah terbuka cukup diaktifkan
+- ☐ Tab lanjutan: pin tab, preview juga dari Quick Open, double-click di Explorer untuk pin
 - ☐ Dialog file native
 - ✅ Syntax highlighting tree-sitter (Rust, TOML, JSON, Python, JS/JSX, TS/TSX, Bash) dengan warna token VS Code, per jendela layar ([ADR-0004](adr/0004-syntax-highlighting.md)); ketik 6,4 ms/frame
 - ✅ Regresi scroll diperbaiki: 89,5 → 20,8 ms/frame di 1080p (editor lama 18,3 ms). Penyebab: dua lapisan latar penuh di bawah teks yang di-scroll; renderer CPU mengisinya ulang tiap frame. Latar editor kini jadi warna dasar jendela (tema)

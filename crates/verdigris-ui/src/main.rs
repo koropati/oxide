@@ -1272,6 +1272,9 @@ struct App {
     corner: Option<Corner>,
     /// The open context menu and where the right-click was.
     context_menu: Option<(ContextMenu, iced::Point)>,
+    /// The preview tab (italic): the next file opened from the Explorer
+    /// replaces it, until it is edited or double-clicked.
+    preview_tab: Option<u64>,
     accounts: Option<Accounts>,
     /// Auto save after a delay: when it is due, and whether a timer runs.
     autosave_due: Option<Instant>,
@@ -1499,6 +1502,10 @@ enum Message {
     CloseMenu,
     /// A right-click in a group's text: (group, point in the text, in the window).
     EditorRightClick(usize, iced::Point, iced::Point),
+    /// A single click on a file in the Explorer: open it in the preview tab.
+    PreviewFile(PathBuf),
+    /// Keep a preview tab open (a double-click on it).
+    PinTab(u64),
     /// A right-click, at a window point.
     ContextMenu(ContextMenu, iced::Point),
     /// A pick in the context menu: done to what was right-clicked.
@@ -1686,6 +1693,7 @@ impl App {
             keys_ui: None,
             corner: None,
             context_menu: None,
+            preview_tab: None,
             accounts: None,
             autosave_due: None,
             autosave_timer: false,
@@ -2217,6 +2225,7 @@ impl App {
         let language = self.sync_language();
         self.sync_outline();
         self.sync_folding();
+        self.sync_preview_tab();
         self.sync_completion();
         self.sync_signature();
         // Frames stop once the window is idle, so a pending shot is checked after every update.
@@ -3677,6 +3686,37 @@ impl App {
             Message::OpenFile(path) => {
                 self.explorer_target = Some(path.clone());
                 self.open(&path)
+            }
+            Message::PreviewFile(path) => {
+                self.explorer_target = Some(path.clone());
+                let open = self
+                    .workspace
+                    .tabs()
+                    .iter()
+                    .any(|t| t.path() == Some(path.as_path()));
+                if !self.prefs.enable_preview || open {
+                    return self.open(&path);
+                }
+                // The file takes the preview tab's place.
+                let mut task = Task::none();
+                if let Some(old) = self.preview_tab.take()
+                    && let Some(group) = self.groups.iter().position(|g| g.tabs.contains(&old))
+                {
+                    task = self.close_tab(group, old);
+                }
+                let opened = self.open(&path);
+                self.preview_tab = self
+                    .workspace
+                    .active()
+                    .filter(|t| t.path() == Some(path.as_path()) && !t.is_viewer())
+                    .map(|t| t.id());
+                Task::batch([task, opened])
+            }
+            Message::PinTab(id) => {
+                if self.preview_tab == Some(id) {
+                    self.preview_tab = None;
+                }
+                Task::none()
             }
             Message::OpenAt(path, line, col) => {
                 // A result opened from the Search view: its query is kept.
@@ -8492,7 +8532,7 @@ impl App {
                             if dir {
                                 Message::ToggleDir(path)
                             } else {
-                                Message::OpenFile(path)
+                                Message::PreviewFile(path)
                             }
                         },
                         |path, at| Message::ContextMenu(ContextMenu::Explorer(path), at),
@@ -8727,6 +8767,18 @@ impl App {
             }
             // No server: say so once, not on every update.
             None => self.outline = Some((path, version, Vec::new())),
+        }
+    }
+
+    /// The preview tab stays one until it is edited (or closed).
+    fn sync_preview_tab(&mut self) {
+        if let Some(id) = self.preview_tab
+            && self
+                .workspace
+                .index_of(id)
+                .is_none_or(|i| self.workspace.tabs()[i].is_dirty())
+        {
+            self.preview_tab = None;
         }
     }
 
@@ -9268,6 +9320,16 @@ impl App {
                 .size(13)
                 .color(fg)
                 .into()
+            } else if self.preview_tab == Some(id) {
+                // VS Code's preview tab: its title in italics.
+                text(tab.title())
+                    .size(13)
+                    .color(fg)
+                    .font(iced::Font {
+                        style: iced::font::Style::Italic,
+                        ..iced::Font::DEFAULT
+                    })
+                    .into()
             } else {
                 text(tab.title()).size(13).color(fg).into()
             };
@@ -9294,6 +9356,7 @@ impl App {
             tabs = tabs.push(click_area::right_click(
                 mouse_area(cell)
                     .on_press(Message::ActivateTab(group, id))
+                    .on_double_click(Message::PinTab(id))
                     .on_middle_press(Message::CloseTab(group, id)),
                 move |_, at| Message::ContextMenu(ContextMenu::Tab(group, id), at),
             ));
@@ -12692,6 +12755,49 @@ mod tests {
         let _ = app.run(Command::InsertText("x".into()));
         assert!(app.outline_request.is_none());
         let _ = app.view();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn explorer_clicks_share_one_preview_tab() {
+        let (dir, mut app, ids) = split_app("previewtab", &[("a.rs", "a")]);
+        for name in ["b.rs", "c.rs", "d.rs"] {
+            std::fs::write(dir.join(name), name).unwrap();
+        }
+        let titles =
+            |app: &App| -> Vec<String> { app.workspace.tabs().iter().map(|t| t.title()).collect() };
+        let click = |app: &mut App, name: &str| {
+            let _ = app.update(Message::PreviewFile(dir.join(name)));
+        };
+        click(&mut app, "b.rs");
+        let b = app.workspace.active().unwrap().id();
+        assert_eq!(app.preview_tab, Some(b));
+        let _ = app.view();
+        click(&mut app, "c.rs");
+        assert_eq!(titles(&app), ["a.rs", "c.rs"], "c took b's preview tab");
+        // An already open file just comes forward, a.rs stays pinned.
+        click(&mut app, "a.rs");
+        assert_eq!(app.workspace.active().unwrap().id(), ids[0]);
+        assert_eq!(titles(&app).len(), 2);
+        // Edited, the preview tab is kept.
+        click(&mut app, "c.rs");
+        let _ = app.update(Message::Paste(Some("!".into())));
+        assert_eq!(app.preview_tab, None);
+        click(&mut app, "d.rs");
+        assert_eq!(titles(&app), ["a.rs", "c.rs", "d.rs"]);
+        // A double-click on its tab keeps it too.
+        let d = app.workspace.active().unwrap().id();
+        let _ = app.update(Message::PinTab(d));
+        click(&mut app, "b.rs");
+        assert_eq!(titles(&app), ["a.rs", "c.rs", "d.rs", "b.rs"]);
+        // workbench.editor.enablePreview off: every click keeps its tab.
+        app.prefs.enable_preview = false;
+        let b = app.workspace.active().unwrap().id();
+        let _ = app.update(Message::PinTab(b));
+        std::fs::write(dir.join("e.rs"), "e").unwrap();
+        click(&mut app, "e.rs");
+        assert_eq!(app.preview_tab, None);
+        assert_eq!(titles(&app).len(), 5);
         let _ = std::fs::remove_dir_all(dir);
     }
 
