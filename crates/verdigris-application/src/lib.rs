@@ -33,6 +33,7 @@ pub use language::{
 };
 pub use line_diff::{
     DiffLine, DiffLineKind, LineChange, LineChangeKind, line_changes, quick_diff, unified_diff,
+    with_changes_in, with_changes_reverted,
 };
 pub use search::{
     FindOptions, MAX_FILES, Matcher, SearchHit, expand_replacement, find_in_document, find_in_text,

@@ -366,6 +366,7 @@ const COMMANDS: &[(&str, Action)] = &[
     ("git.sync", Action::GitSync),
     ("git.cleanAll", Action::GitDiscardAll),
     ("git.stageSelectedRanges", Action::GitStageSelectedRanges),
+    ("git.revertSelectedRanges", Action::GitRevertSelectedRanges),
     ("git.stash", Action::GitStash { untracked: false }),
     (
         "git.stashIncludeUntracked",
@@ -488,6 +489,7 @@ const CHORDS: &[(&str, &str, Action)] = &[
     ("ctrl+k", "p", Action::CopyPath),
     ("ctrl+k", "ctrl+shift+c", Action::CopyRelativePath),
     ("ctrl+k", "ctrl+alt+s", Action::GitStageSelectedRanges),
+    ("ctrl+k", "ctrl+r", Action::GitRevertSelectedRanges),
 ];
 
 /// Bindings, latest winning: VS Code's chords, then the user's in file order.

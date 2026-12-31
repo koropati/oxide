@@ -82,6 +82,18 @@ pub fn line_changes(original: &str, current: &str) -> Vec<LineChange> {
 /// index. A deletion counts as touching the lines around where it was.
 /// Lines are compared without their line endings and copied with them.
 pub fn with_changes_in(original: &str, current: &str, selected: &[Range<usize>]) -> String {
+    mix(original, current, selected, false)
+}
+
+/// `current` with the changes that touch `selected` undone back to
+/// `original`: Revert Selected Ranges.
+pub fn with_changes_reverted(original: &str, current: &str, selected: &[Range<usize>]) -> String {
+    mix(original, current, selected, true)
+}
+
+/// Each change from `original` to `current` taken from `current` when it
+/// touches `selected`, else from `original`; `revert` swaps the two.
+fn mix(original: &str, current: &str, selected: &[Range<usize>], revert: bool) -> String {
     let a: Vec<&str> = original.lines().collect();
     let b: Vec<&str> = current.lines().collect();
     let a_full: Vec<&str> = original.split_inclusive('\n').collect();
@@ -96,7 +108,7 @@ pub fn with_changes_in(original: &str, current: &str, selected: &[Range<usize>])
             .iter()
             .any(|s| s.start < near.end && near.start < s.end.max(s.start + 1))
     };
-    let mut out = String::with_capacity(original.len());
+    let mut out = String::with_capacity(original.len().max(current.len()));
     // A last line without its break gets one when lines follow it.
     let mut push = |line: &str| {
         if !out.is_empty() && !out.ends_with('\n') {
@@ -106,13 +118,15 @@ pub fn with_changes_in(original: &str, current: &str, selected: &[Range<usize>])
     };
     let (mut ai, mut bi) = (0, 0);
     for (x, y) in align(&a, &b).into_iter().chain([(a.len(), b.len())]) {
-        let lines = if touches(&(bi..y)) {
+        let lines = if touches(&(bi..y)) != revert {
             &b_full[bi..y]
         } else {
             &a_full[ai..x]
         };
         lines.iter().for_each(|l| push(l));
-        if let Some(same) = a_full.get(x) {
+        // Unchanged lines as the side being kept has them.
+        let same = if revert { b_full.get(y) } else { a_full.get(x) };
+        if let Some(same) = same {
             push(same);
         }
         (ai, bi) = (x + 1, y + 1);
@@ -280,6 +294,24 @@ mod tests {
         );
         assert_eq!(with_changes_in("a", "a\nb\n", &one(1..1)), "a\nb\n");
         assert_eq!(with_changes_in("", "x\n", &one(0..0)), "x\n");
+    }
+
+    #[test]
+    fn only_the_selected_changes_are_reverted() {
+        let original = "a\nb\nc\nd\ne\n";
+        let current = "a\nB\nc\nd\nE\nf\n";
+        let undo = |sel: &[Range<usize>]| with_changes_reverted(original, current, sel);
+        assert_eq!(undo(&one(1..2)), "a\nb\nc\nd\nE\nf\n");
+        assert_eq!(undo(&one(0..6)), original);
+        assert_eq!(undo(&one(2..3)), current);
+        assert_eq!(
+            with_changes_reverted("a\nb\nc\n", "a\nc\n", &one(1..1)),
+            "a\nb\nc\n"
+        );
+        assert_eq!(
+            with_changes_reverted("a\n", "a\r\nX\r\n", &one(1..1)),
+            "a\r\n"
+        );
     }
 
     fn change(kind: LineChangeKind, lines: Range<usize>) -> LineChange {
