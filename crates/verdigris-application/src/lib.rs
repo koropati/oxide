@@ -172,6 +172,9 @@ pub enum Command {
     ToggleFold(usize),
     FoldAll,
     UnfoldAll,
+    /// The regions a language server says can fold (first line, last line);
+    /// `None` goes back to indentation.
+    SetFoldRegions(Option<Vec<(usize, usize)>>),
 }
 
 pub fn execute(doc: &mut Document, cmd: Command) -> Result<()> {
@@ -182,6 +185,7 @@ pub fn execute(doc: &mut Document, cmd: Command) -> Result<()> {
             | Command::ToggleFold(_)
             | Command::FoldAll
             | Command::UnfoldAll
+            | Command::SetFoldRegions(_)
     );
     run_command(doc, cmd)?;
     if !folding {
@@ -293,6 +297,10 @@ fn run_command(doc: &mut Document, cmd: Command) -> Result<()> {
         Command::Unfold => folding::unfold(doc),
         Command::ToggleFold(line) => folding::toggle(doc, line),
         Command::FoldAll => folding::fold_all(doc),
+        Command::SetFoldRegions(regions) => {
+            doc.set_fold_regions(regions);
+            Ok(())
+        }
         Command::UnfoldAll => {
             doc.set_folds(Vec::new());
             Ok(())

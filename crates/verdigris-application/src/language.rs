@@ -134,6 +134,8 @@ pub enum LanguageEvent {
     /// Answer to `references`, sorted by file and position.
     References(u64, Vec<Location>),
     Symbols(u64, Vec<DocumentSymbol>),
+    /// Answer to `folding_ranges`: (first line, last line), as the server sent them.
+    FoldingRanges(u64, Vec<(usize, usize)>),
     /// Answer to `code_actions`: those that come with their edits, preferred first.
     CodeActions(u64, Vec<CodeAction>),
     /// Answer to `workspace_symbols`, in the server's order (best first).
@@ -163,6 +165,8 @@ pub trait LanguageClient {
     /// Every use of the symbol at `pos`, its declaration included.
     fn references(&mut self, path: &Path, pos: LineCol) -> u64;
     fn document_symbols(&mut self, path: &Path) -> u64;
+    /// The regions that can fold, whole lines each.
+    fn folding_ranges(&mut self, path: &Path) -> u64;
     /// Fixes and refactorings for `range`, given the problems reported there.
     fn code_actions(&mut self, path: &Path, range: Range<LineCol>, problems: &[Diagnostic]) -> u64;
     /// Symbols across the project whose names match `query`.

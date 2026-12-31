@@ -1035,6 +1035,10 @@ struct App {
     outline_height: f32,
     outline: Option<(PathBuf, u64, Vec<verdigris_application::DocumentSymbol>)>,
     outline_request: Option<(u64, PathBuf, u64)>,
+    /// The file and version whose folding ranges the document holds, and
+    /// the request in flight for the active file.
+    folding: Option<(PathBuf, u64)>,
+    folding_request: Option<(u64, PathBuf, u64)>,
     menu: Option<Menu>,
     palette: Option<Palette>,
     /// Workspace files for Quick Open, loaded once in the background.
@@ -1523,6 +1527,8 @@ impl App {
             outline_height: TIMELINE_HEIGHT,
             outline: None,
             outline_request: None,
+            folding: None,
+            folding_request: None,
             menu: None,
             palette: None,
             vsix: None,
@@ -2175,6 +2181,7 @@ impl App {
         let original = self.sync_original();
         let language = self.sync_language();
         self.sync_outline();
+        self.sync_folding();
         self.sync_completion();
         self.sync_signature();
         // Frames stop once the window is idle, so a pending shot is checked after every update.
@@ -2223,8 +2230,7 @@ impl App {
                     &self.rows_for_doc(tab.doc()),
                     point,
                     self.editor_options(),
-                ) && (self.rows_for(tab).folded(line)
-                    || region_at(tab.doc().buffer(), line).is_some())
+                ) && (self.rows_for(tab).folded(line) || region_at(tab.doc(), line).is_some())
                 {
                     return self.run(Command::ToggleFold(line));
                 }
@@ -5127,6 +5133,23 @@ impl App {
                     palette.symbols = Some(symbols);
                 }
             }
+            LanguageEvent::FoldingRanges(id, ranges) => {
+                let Some((request, path, version)) = self.folding_request.take() else {
+                    return Task::none();
+                };
+                if request != id {
+                    self.folding_request = Some((request, path, version));
+                    return Task::none();
+                }
+                // For the tab still shown; another one asks again when shown.
+                if let Some(tab) = self.workspace.active_mut()
+                    && tab.path() == Some(path.as_path())
+                {
+                    let regions = (!ranges.is_empty()).then_some(ranges);
+                    let _ = execute(tab.doc_mut(), Command::SetFoldRegions(regions));
+                    self.folding = Some((path, version));
+                }
+            }
             LanguageEvent::CodeActions(id, actions) => {
                 if self.code_actions_request != Some(id) {
                     return Task::none();
@@ -5211,6 +5234,9 @@ impl App {
                 self.lsp.remove(server);
                 self.lsp_failed.insert(server);
                 self.lsp_synced.retain(|_, (s, _)| *s != server);
+                // Its answers won't come: ask the next server.
+                self.outline_request = None;
+                self.folding_request = None;
                 self.log(format!("{server} stopped: {why}"));
             }
         }
@@ -8365,6 +8391,33 @@ impl App {
             }
             // No server: say so once, not on every update.
             None => self.outline = Some((path, version, Vec::new())),
+        }
+    }
+
+    /// Keep the active file's folding ranges current, as `sync_outline` its
+    /// symbols; with no server (or none given) indentation folds.
+    fn sync_folding(&mut self) {
+        if self.folding_request.is_some() {
+            return;
+        }
+        let Some(tab) = self.workspace.active() else {
+            return;
+        };
+        let Some(path) = tab.path().map(Path::to_path_buf) else {
+            return;
+        };
+        let version = tab.doc().version();
+        if self
+            .folding
+            .as_ref()
+            .is_some_and(|(p, v)| *p == path && *v == version)
+        {
+            return;
+        }
+        // Without a server yet, asked again on a later update.
+        if let Some((client, _, _)) = self.active_client() {
+            let request = client.folding_ranges(&path);
+            self.folding_request = Some((request, path, version));
         }
     }
 
@@ -12208,6 +12261,36 @@ mod tests {
         let _ = app.run(Command::InsertText("x".into()));
         assert!(app.outline_request.is_none());
         let _ = app.view();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn folding_ranges_from_the_server_fold_comments() {
+        let text = "// a\n// b\nfn f() {\n    x;\n}\n";
+        let (dir, mut app, _) = split_app("foldlsp", &[("a.rs", text)]);
+        let path = dir.join("a.rs");
+        let _ = app.view();
+        assert!(app.folding_request.is_none(), "no server: nothing asked");
+        let version = app.workspace.active().unwrap().doc().version();
+        app.folding_request = Some((9, path.clone(), version));
+        // An answer to another request changes nothing.
+        let ranges = vec![(0, 1), (2, 3)];
+        let _ = app.update(Message::Lsp(
+            "rust",
+            LanguageEvent::FoldingRanges(8, ranges.clone()),
+        ));
+        assert!(app.folding_request.is_some());
+        let _ = app.update(Message::Lsp(
+            "rust",
+            LanguageEvent::FoldingRanges(9, ranges),
+        ));
+        assert!(app.folding_request.is_none());
+        assert_eq!(app.folding, Some((path, version)));
+        let doc = app.workspace.active().unwrap().doc();
+        assert_eq!(region_at(doc, 0), Some((0, 1)), "the comment block folds");
+        let _ = app.update(Message::Action(Action::FoldAll));
+        let doc = app.workspace.active().unwrap().doc();
+        assert_eq!(doc.folds().len(), 2);
         let _ = std::fs::remove_dir_all(dir);
     }
 

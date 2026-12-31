@@ -1,7 +1,9 @@
-//! Code folding by indentation, as VS Code folds languages without a folding
-//! provider: a line opens a region when the lines after it are indented
-//! deeper; the region ends at the last of them (blank lines after it stay out).
-//! Folded regions live in the document (`Document::folds`) and follow edits.
+//! Code folding: by the regions a language server gives
+//! (`Document::fold_regions`), else by indentation, as VS Code folds languages
+//! without a folding provider: a line opens a region when the lines after it
+//! are indented deeper; the region ends at the last of them (blank lines after
+//! it stay out). Folded regions live in the document (`Document::folds`) and
+//! follow edits.
 
 use std::ops::Range;
 
@@ -14,8 +16,29 @@ fn content_end(b: &Buffer, line: usize) -> usize {
     b.char_at(LineCol { line, col: 0 }) + b.line_len(line)
 }
 
-/// Every region, as `(first line, last line)`, in one pass over the lines.
-pub fn regions(b: &Buffer) -> Vec<(usize, usize)> {
+/// Every region, as `(first line, last line)`, sorted.
+pub fn regions(doc: &Document) -> Vec<(usize, usize)> {
+    let lines = doc.buffer().len_lines();
+    match doc.fold_regions() {
+        Some(given) => given.iter().copied().filter(|r| r.1 < lines).collect(),
+        None => indent_regions(doc.buffer()),
+    }
+}
+
+/// The region opening at `line`, if it opens one.
+pub fn region_at(doc: &Document, line: usize) -> Option<(usize, usize)> {
+    let lines = doc.buffer().len_lines();
+    match doc.fold_regions() {
+        Some(given) => given
+            .iter()
+            .copied()
+            .find(|&(first, last)| first == line && last < lines),
+        None => indent_region_at(doc.buffer(), line),
+    }
+}
+
+/// Every indentation region in one pass over the lines.
+fn indent_regions(b: &Buffer) -> Vec<(usize, usize)> {
     let mut out = Vec::new();
     // Open regions: (first line, its indentation); and the last non-blank line.
     let mut open: Vec<(usize, usize)> = Vec::new();
@@ -54,8 +77,7 @@ pub fn regions(b: &Buffer) -> Vec<(usize, usize)> {
     out
 }
 
-/// The region opening at `line`, if it opens one.
-pub fn region_at(b: &Buffer, line: usize) -> Option<(usize, usize)> {
+fn indent_region_at(b: &Buffer, line: usize) -> Option<(usize, usize)> {
     let indent = b.indent(line, TAB)?;
     let mut end = None;
     for l in line + 1..b.len_lines() {
@@ -87,7 +109,7 @@ pub(crate) fn fold(doc: &mut Document) -> Result<()> {
         let line = b.line_col(s.head).line;
         let around = (0..=line)
             .rev()
-            .filter_map(|l| region_at(b, l))
+            .filter_map(|l| region_at(doc, l))
             .filter(|&(first, last)| first <= line && line <= last)
             .map(|r| fold_of(b, r))
             .find(|f| !folds.contains(f));
@@ -127,7 +149,7 @@ pub(crate) fn toggle(doc: &mut Document, line: usize) -> Result<()> {
     let before = folds.len();
     folds.retain(|f| b.line_col(f.start).line != line);
     if folds.len() == before
-        && let Some(r) = region_at(b, line)
+        && let Some(r) = region_at(doc, line)
     {
         folds.push(fold_of(b, r));
     }
@@ -137,7 +159,7 @@ pub(crate) fn toggle(doc: &mut Document, line: usize) -> Result<()> {
 /// Fold All.
 pub(crate) fn fold_all(doc: &mut Document) -> Result<()> {
     let b = doc.buffer();
-    let folds = regions(b).into_iter().map(|r| fold_of(b, r)).collect();
+    let folds = regions(doc).into_iter().map(|r| fold_of(b, r)).collect();
     set_and_place(doc, folds)
 }
 
@@ -213,19 +235,19 @@ mod tests {
     #[test]
     fn regions_by_indentation() {
         let b = Buffer::from_text(CODE);
-        assert_eq!(regions(&b), [(0, 5), (1, 2)]);
-        assert_eq!(region_at(&b, 0), Some((0, 5)));
+        assert_eq!(indent_regions(&b), [(0, 5), (1, 2)]);
+        assert_eq!(indent_region_at(&b, 0), Some((0, 5)));
         assert_eq!(
-            region_at(&b, 1),
+            indent_region_at(&b, 1),
             Some((1, 2)),
             "its closing brace stays out"
         );
-        assert_eq!(region_at(&b, 2), None);
-        assert_eq!(region_at(&b, 8), None);
-        assert!(regions(&Buffer::from_text("")).is_empty());
+        assert_eq!(indent_region_at(&b, 2), None);
+        assert_eq!(indent_region_at(&b, 8), None);
+        assert!(indent_regions(&Buffer::from_text("")).is_empty());
         // Tabs and a region running to the end of the text.
         assert_eq!(
-            regions(&Buffer::from_text("a\n\tb\n\t\tc")),
+            indent_regions(&Buffer::from_text("a\n\tb\n\t\tc")),
             [(0, 2), (1, 2)]
         );
     }
@@ -272,5 +294,28 @@ mod tests {
         );
         execute(&mut d, Command::UnfoldAll).unwrap();
         assert!(d.folds().is_empty());
+    }
+    #[test]
+    fn a_language_servers_regions_win_over_indentation() {
+        // A comment block indentation can't fold, and a region past the end.
+        let hidden = |d: &Document| -> Vec<Range<usize>> {
+            d.folds()
+                .iter()
+                .map(|f| hidden_lines(d.buffer(), f))
+                .collect()
+        };
+        let mut d = Document::new("// a\n// b\n// c\nfn x() {\n    y;\n}\n");
+        assert_eq!(region_at(&d, 0), None);
+        let given = vec![(0, 2), (3, 4), (5, 99)];
+        execute(&mut d, Command::SetFoldRegions(Some(given))).unwrap();
+        assert_eq!(regions(&d), [(0, 2), (3, 4)], "the one past the end is out");
+        assert_eq!(region_at(&d, 0), Some((0, 2)));
+        execute(&mut d, Command::ToggleFold(0)).unwrap();
+        assert_eq!(hidden(&d), vec![(1..3)]);
+        execute(&mut d, Command::FoldAll).unwrap();
+        assert_eq!(hidden(&d), [1..3, 4..5]);
+        // Without them, indentation decides again.
+        execute(&mut d, Command::SetFoldRegions(None)).unwrap();
+        assert_eq!(regions(&d), [(3, 4)]);
     }
 }
