@@ -41,6 +41,8 @@ Brand assets and guidelines: [docs/brand](docs/brand/README.md).
     Cursor Undo (Ctrl+U);
   - line commands: move, copy, delete, comment, indent/outdent (Ctrl+] / Ctrl+[), insert line
     below/above (Ctrl+Enter / Ctrl+Shift+Enter), sort, join, upper/lower/title case;
+  - indentation detected per file (tabs or spaces, and how many), changeable from the status bar
+    with Convert Indentation; line endings switchable there (LF/CRLF);
   - Enter keeps the indentation, indents after `{`, `(`, `[` and `:`, and opens `{}` onto its own lines;
     a closing bracket typed first on a line goes back to its opener's indentation;
   - brackets: auto-closing, pair colorization, matching, Go to Bracket (Ctrl+Shift+\\);

@@ -302,7 +302,11 @@ mod tests {
     fn search_and_categories_filter() {
         let keys = |q: &str, c| -> Vec<&str> { matching(q, c).iter().map(|d| d.key).collect() };
         assert_eq!(keys("", None).len(), DEFS.len());
-        assert_eq!(keys("TAB SIZE", None), ["editor.tabSize"]);
+        assert_eq!(
+            keys("TAB SIZE", None),
+            ["editor.tabSize", "editor.detectIndentation"],
+            "titles and descriptions"
+        );
         assert!(keys("save", None).contains(&"files.autoSave"));
         assert!(
             keys("", Some("Chat"))
