@@ -250,6 +250,7 @@ const COMMANDS: &[(&str, Action)] = &[
         "workbench.action.focusFourthEditorGroup",
         Action::FocusGroup(3),
     ),
+    ("editor.action.toggleWordWrap", Action::ToggleWordWrap),
     ("workbench.action.zoomIn", Action::ZoomIn),
     ("workbench.action.zoomOut", Action::ZoomOut),
     ("workbench.action.zoomReset", Action::ZoomReset),

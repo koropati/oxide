@@ -133,6 +133,22 @@ pub const DEFS: &[Def] = &[
         default: Fallback::Bool(true),
     },
     Def {
+        key: "editor.wordWrap",
+        category: "Text Editor",
+        title: "Word Wrap",
+        description: "Wrap long lines: off, at the editor's width (on), at Word Wrap Column, or at the smaller of the two (bounded).",
+        kind: Kind::Choice(&["off", "on", "wordWrapColumn", "bounded"]),
+        default: Fallback::Text("off"),
+    },
+    Def {
+        key: "editor.wordWrapColumn",
+        category: "Text Editor",
+        title: "Word Wrap Column",
+        description: "The column lines wrap at with Word Wrap set to wordWrapColumn or bounded.",
+        kind: Kind::Number { min: 1, max: 1000 },
+        default: Fallback::Number(80),
+    },
+    Def {
         key: "editor.lineNumbers",
         category: "Text Editor",
         title: "Line Numbers",
@@ -326,6 +342,18 @@ pub fn effective(settings: &Settings, def: &Def) -> Value {
         .unwrap_or_else(|| def.default.value())
 }
 
+/// `editor.wordWrap`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WordWrap {
+    Off,
+    /// At the editor's width.
+    On,
+    /// At `editor.wordWrapColumn`.
+    Column,
+    /// At the smaller of the two.
+    Bounded,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AutoSave {
     Off,
@@ -361,6 +389,8 @@ pub struct Prefs {
     pub sticky_scroll: bool,
     pub word_suggestions: bool,
     pub detect_indentation: bool,
+    pub word_wrap: WordWrap,
+    pub word_wrap_column: usize,
 }
 
 impl std::default::Default for Prefs {
@@ -407,6 +437,13 @@ impl Prefs {
             sticky_scroll: flag("editor.stickyScroll.enabled"),
             word_suggestions: text("editor.wordBasedSuggestions") != "off",
             detect_indentation: flag("editor.detectIndentation"),
+            word_wrap: match text("editor.wordWrap").as_str() {
+                "on" => WordWrap::On,
+                "wordWrapColumn" => WordWrap::Column,
+                "bounded" => WordWrap::Bounded,
+                _ => WordWrap::Off,
+            },
+            word_wrap_column: number("editor.wordWrapColumn").max(1) as usize,
             cursor_style: match text("editor.cursorStyle").as_str() {
                 "block" => CursorStyle::Block,
                 "underline" => CursorStyle::Underline,

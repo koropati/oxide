@@ -274,6 +274,40 @@ impl Buffer {
             .min()
     }
 
+    /// Every line's width in cells (`tab` per tab, one per other char), in
+    /// one pass over the text's bytes: what word wrap measures lines with.
+    // LIMIT: wide (CJK) and combining chars count as one cell, as the renderer's grid.
+    pub fn line_widths(&self, tab: usize) -> Vec<usize> {
+        let mut out = Vec::with_capacity(self.len_lines());
+        let (mut width, mut after_cr) = (0usize, false);
+        for chunk in self.rope.chunks() {
+            for &byte in chunk.as_bytes() {
+                match byte {
+                    b'\n' if after_cr => {}
+                    b'\n' | b'\r' => {
+                        out.push(width);
+                        width = 0;
+                    }
+                    b'\t' => width += tab,
+                    0x80..=0xBF => {} // the rest of a multi-byte char
+                    _ => width += 1,
+                }
+                after_cr = byte == b'\r';
+            }
+        }
+        out.push(width);
+        out
+    }
+
+    /// The chars of `line` without its line break, without copying it.
+    pub fn line_chars(&self, line: usize) -> impl Iterator<Item = char> + '_ {
+        self.rope
+            .get_line(line)
+            .into_iter()
+            .flat_map(|l| l.chars())
+            .filter(|c| *c != '\n' && *c != '\r')
+    }
+
     /// The width of `line`'s indentation in cells (a tab is `tab` cells);
     /// `None` for a blank line or one past the end. Allocates nothing.
     pub fn indent(&self, line: usize, tab: usize) -> Option<usize> {
@@ -666,6 +700,22 @@ mod tests {
         let e = Buffer::from_text("{}");
         assert_eq!(e.bracket_jump(1), Some(2));
         assert_eq!(e.bracket_jump(2), Some(1));
+    }
+
+    #[test]
+    fn line_widths_in_one_pass() {
+        let b = Buffer::from_text("ab\r\n\té\rx\n");
+        assert_eq!(b.line_widths(4), [2, 5, 1, 0]);
+        assert_eq!(b.line_widths(4).len(), b.len_lines());
+        assert_eq!(Buffer::from_text("").line_widths(4), [0]);
+    }
+
+    #[test]
+    fn line_chars_without_the_break() {
+        let b = Buffer::from_text("ab\r\ncd\n");
+        assert_eq!(b.line_chars(0).collect::<String>(), "ab");
+        assert_eq!(b.line_chars(1).collect::<String>(), "cd");
+        assert_eq!(b.line_chars(9).count(), 0);
     }
 
     #[test]
