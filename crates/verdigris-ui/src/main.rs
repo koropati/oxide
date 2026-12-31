@@ -58,7 +58,7 @@ use verdigris_application::{
     Commit, CompletionItem, Diagnostic, DiffLine, DiffLineKind, LanguageClient as _, LanguageEvent,
     RepoStatus, Revision, Severity, SignatureHelp, TextEdit, apply_text_edits, commit_staged,
     next_problem, problem_counts, problems, rank_completions, stage_ranges, symbol_path,
-    triggers_completion, unified_diff, word_before_cursor, word_completions,
+    triggers_completion, unified_diff, with_changes_reverted, word_before_cursor, word_completions,
 };
 use verdigris_extensions::{
     IconTheme, IconThemeEntry, Settings as UserSettings, ThemeEntry, ThemeKind, ThemeSource,
@@ -486,6 +486,8 @@ enum Action {
     GitDiscardAll,
     /// Stage only the changes on the selected lines of the active file.
     GitStageSelectedRanges,
+    /// Undo the active file's unstaged changes on the selected lines.
+    GitRevertSelectedRanges,
     GitStash {
         untracked: bool,
     },
@@ -556,7 +558,7 @@ fn adds_cursor(m: Modifiers) -> bool {
     }
 }
 
-const PALETTE_ONLY: [(&str, Action); 44] = [
+const PALETTE_ONLY: [(&str, Action); 45] = [
     (
         "Preferences: Open Keyboard Shortcuts",
         Action::OpenKeyboardShortcuts,
@@ -633,6 +635,10 @@ const PALETTE_ONLY: [(&str, Action); 44] = [
     ("Git: Sync", Action::GitSync),
     ("Git: Discard All Changes", Action::GitDiscardAll),
     ("Git: Stage Selected Ranges", Action::GitStageSelectedRanges),
+    (
+        "Git: Revert Selected Ranges",
+        Action::GitRevertSelectedRanges,
+    ),
     ("Git: Stash", Action::GitStash { untracked: false }),
     (
         "Git: Stash (Include Untracked)",
@@ -4127,23 +4133,41 @@ impl App {
                 else {
                     return Task::none();
                 };
-                let b = doc.buffer();
-                // Selected lines; a selection ending at a line's start leaves that line out.
-                let lines: Vec<std::ops::Range<usize>> = doc
-                    .selections()
-                    .iter()
-                    .map(|s| {
-                        let (start, end) = (b.line_col(s.start()), b.line_col(s.end()));
-                        let last = if end.col == 0 && end.line > start.line {
-                            end.line - 1
-                        } else {
-                            end.line
-                        };
-                        start.line..last + 1
-                    })
-                    .collect();
-                let current = b.to_string();
+                let lines = selected_lines(doc);
+                let current = doc.buffer().to_string();
                 self.git_task(move |root| stage_ranges(&GitCli, &root, &path, &current, &lines))
+            }
+            Action::GitRevertSelectedRanges => {
+                let Some(tab) = self.workspace.active() else {
+                    return Task::none();
+                };
+                // The staged text, as the gutter compares against.
+                let Some((_, Some(index))) = tab.path().and_then(|p| self.originals.get(p)) else {
+                    return Task::none();
+                };
+                let doc = tab.doc();
+                let current = doc.buffer().to_string();
+                let new = with_changes_reverted(index, &current, &selected_lines(doc));
+                // One edit over what differs, so undo brings it back in one step.
+                let pre = current
+                    .chars()
+                    .zip(new.chars())
+                    .take_while(|(a, b)| a == b)
+                    .count();
+                let (cur_len, new_len) = (current.chars().count(), new.chars().count());
+                if pre == cur_len && cur_len == new_len {
+                    return Task::none();
+                }
+                let suf = current
+                    .chars()
+                    .rev()
+                    .zip(new.chars().rev())
+                    .take_while(|(a, b)| a == b)
+                    .count()
+                    .min(cur_len - pre)
+                    .min(new_len - pre);
+                let text: String = new.chars().skip(pre).take(new_len - pre - suf).collect();
+                self.run(Command::ReplaceAll(vec![(pre..cur_len - suf, text)]))
             }
             Action::GitDiscardAll => {
                 let paths: Vec<PathBuf> = self
@@ -10467,6 +10491,24 @@ fn menu_dropdown(menu: Menu) -> Element<'static, Message> {
 /// Gutter markers with the (document version, `git_gen`) they were computed for.
 type QuickDiff = (u64, u64, std::rc::Rc<Vec<LineChange>>);
 
+/// The lines under the selections; a selection ending at a line's start
+/// leaves that line out.
+fn selected_lines(doc: &verdigris_application::Document) -> Vec<std::ops::Range<usize>> {
+    let b = doc.buffer();
+    doc.selections()
+        .iter()
+        .map(|s| {
+            let (start, end) = (b.line_col(s.start()), b.line_col(s.end()));
+            let last = if end.col == 0 && end.line > start.line {
+                end.line - 1
+            } else {
+                end.line
+            };
+            start.line..last + 1
+        })
+        .collect()
+}
+
 /// Earlier queries of an input, latest last and without repeats, walked
 /// with Up/Down as in VS Code.
 #[derive(Debug, Default)]
@@ -13880,6 +13922,27 @@ mod tests {
         let _ = app.update(Message::ReplaceAll);
         assert_eq!(text_of(&app), "1a 2b\n");
         assert_eq!(std::fs::read_to_string(dir.join("b.rs")).unwrap(), "3c\n");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn revert_selected_ranges_from_the_staged_text() {
+        let (dir, mut app, _) = split_app("revert", &[("a.rs", "a\nB\nc\nD\n")]);
+        let path = dir.join("a.rs");
+        // No staged text known (untracked, or not loaded): nothing happens.
+        let _ = app.update(Message::Action(Action::GitRevertSelectedRanges));
+        assert_eq!(text_of(&app), "a\nB\nc\nD\n");
+        app.originals
+            .insert(path, (app.git_gen, Some("a\nb\nc\nd\n".into())));
+        let _ = app.run(Command::SetCursor(7)); // on `D`
+        let _ = app.update(Message::Action(Action::GitRevertSelectedRanges));
+        assert_eq!(
+            text_of(&app),
+            "a\nB\nc\nd\n",
+            "only the change at the cursor"
+        );
+        let _ = app.update(Message::Action(Action::Undo));
+        assert_eq!(text_of(&app), "a\nB\nc\nD\n", "one undo step");
         let _ = std::fs::remove_dir_all(dir);
     }
 

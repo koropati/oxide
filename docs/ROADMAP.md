@@ -134,7 +134,8 @@ Legenda: ✅ selesai · ⏳ berikutnya · ☐ belum
 - ✅ Git: Checkout to… (klik branch di status bar; + Create new branch), Pull, Push (publish otomatis bila belum ada upstream), Fetch, Sync (↓behind ↑ahead di status bar), Discard Changes per file dan semua (konfirmasi dua klik; file untracked dihapus), diff berdampingan dengan toggle inline; perintah "Git: …" di Command Palette
 - ✅ Git stash seperti VS Code (Command Palette): Git: Stash, Stash (Include Untracked), Pop Latest Stash, Apply Latest Stash, Pop/Apply/Drop Stash... (quick pick daftar stash); berjalan di background lalu status git diperbarui
 - ✅ Git: Stage Selected Ranges (Ctrl+K Ctrl+Alt+S, Command Palette) seperti VS Code: hanya perubahan yang menyentuh baris terpilih/kursor masuk index (`git hash-object` + `update-index`, filter clean/line ending ikut), file tetap; file yang belum dilacak di-stage utuh; diuji dengan git sungguhan
-- ☐ Git lanjutan: unstage/revert per hunk, stash dengan pesan, merge conflict view, graph riwayat
+- ✅ Git: Revert Selected Ranges (Ctrl+K Ctrl+R): perubahan belum di-stage di baris terpilih/kursor dikembalikan ke teks index sebagai satu edit (satu langkah undo), perubahan lain tetap
+- ☐ Git lanjutan: unstage per hunk, stash dengan pesan, merge conflict view, graph riwayat
 - ✅ Preview file ([ADR-0011](adr/0011-file-previews.md)): Markdown (Ctrl+Shift+V, atau di samping dengan update langsung; HTML README ikut tampil), gambar sebagai tab viewer, SVG, HTML lewat browser, file biner lewat aplikasi sistem
 - ☐ Preview lanjutan: warna blok kode, gambar remote, anchor, zoom gambar
 - ☐ Parsing inkremental tree-sitter, Markdown, injection
