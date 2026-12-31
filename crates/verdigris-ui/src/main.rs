@@ -1524,6 +1524,8 @@ enum Message {
     PinTab(u64),
     /// The pin on a pinned tab was clicked.
     Unpin(u64),
+    /// Show a file or folder in the Explorer, its folders opened (a breadcrumb click).
+    Reveal(PathBuf),
     /// A paste in the Explorer finished: (what, cut, where it went).
     Pasted(PathBuf, bool, Result<PathBuf, String>),
     /// A right-click, at a window point.
@@ -3739,6 +3741,28 @@ impl App {
                     .filter(|t| t.path() == Some(path.as_path()) && !t.is_viewer())
                     .map(|t| t.id());
                 Task::batch([task, opened])
+            }
+            Message::Reveal(path) => {
+                let root = self.root();
+                if !path.starts_with(&root) {
+                    return Task::none();
+                }
+                // Every folder on the way down opens.
+                for dir in path
+                    .ancestors()
+                    .skip(1)
+                    .take_while(|d| d.starts_with(&root))
+                {
+                    self.explorer.open_dir(dir);
+                }
+                if path.is_dir() {
+                    self.explorer.open_dir(&path);
+                }
+                self.explorer_target = Some(path);
+                self.explorer_focus = true;
+                self.sidebar = true;
+                self.view = View::Explorer;
+                Task::none()
             }
             Message::Pasted(from, cut, result) => {
                 match result {
@@ -9655,35 +9679,51 @@ impl App {
         let Some(path) = self.group_tab(group).and_then(|t| t.path()) else {
             return Space::new().height(0).into();
         };
-        let rel = path.strip_prefix(self.explorer.root()).unwrap_or(path);
+        let root = self.explorer.root();
+        let rel = path.strip_prefix(root).unwrap_or(path);
+        // Each part is a click away: a folder or the file shows in the Explorer.
+        let clickable = |label: Element<'static, Message>, message: Message| {
+            mouse_area(label)
+                .on_press(message)
+                .interaction(iced::mouse::Interaction::Pointer)
+        };
         let mut crumbs = row![].spacing(2).align_y(Alignment::Center);
+        let mut at = if rel == path {
+            PathBuf::new()
+        } else {
+            root.to_path_buf()
+        };
         for (i, part) in rel.iter().enumerate() {
             if i > 0 {
                 crumbs = crumbs
                     .push(icon(glyph::CHEVRON_RIGHT, 12).color(theme::colors().breadcrumb_fg));
             }
-            crumbs = crumbs.push(
-                text(part.to_string_lossy().into_owned())
-                    .size(12)
-                    .color(theme::colors().breadcrumb_fg),
-            );
+            at.push(part);
+            let label = text(part.to_string_lossy().into_owned())
+                .size(12)
+                .color(theme::colors().breadcrumb_fg);
+            crumbs = crumbs.push(clickable(label.into(), Message::Reveal(at.clone())));
         }
         // Then the symbols around the cursor, as VS Code: `file.rs › impl S › go`.
         let symbols = self.outline.as_ref().map(|(_, _, s)| s.as_slice());
         if group == self.focused
             && let Some(symbols) = symbols
         {
+            // A symbol opens Go to Symbol in Editor, to pick where to go.
             for i in self.symbol_path() {
                 let s = &symbols[i];
                 let (glyph, color) = theme::completion_icon(s.kind);
+                let label = row![
+                    icon(glyph, 12).color(color),
+                    text(s.name.clone())
+                        .size(12)
+                        .color(theme::colors().breadcrumb_fg)
+                ]
+                .spacing(2)
+                .align_y(Alignment::Center);
                 crumbs = crumbs
                     .push(icon(glyph::CHEVRON_RIGHT, 12).color(theme::colors().breadcrumb_fg))
-                    .push(icon(glyph, 12).color(color))
-                    .push(
-                        text(s.name.clone())
-                            .size(12)
-                            .color(theme::colors().breadcrumb_fg),
-                    );
+                    .push(clickable(label.into(), Message::Action(Action::GoToSymbol)));
             }
         }
         container(crumbs)
@@ -13067,6 +13107,26 @@ mod tests {
         let _ = app.update(Message::ActivateTab(0, ids[1]));
         let _ = app.update(Message::Action(Action::PinEditor));
         assert!(app.pinned.is_empty());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn breadcrumb_clicks_reveal_in_the_explorer() {
+        let (dir, mut app, _) = split_app("crumbs", &[("a.rs", "a")]);
+        std::fs::create_dir_all(dir.join("src/deep")).unwrap();
+        let file = dir.join("src/deep/x.rs");
+        std::fs::write(&file, "x").unwrap();
+        app.explorer = explorer::Explorer::new(dir.clone());
+        let _ = app.update(Message::OpenFile(file.clone()));
+        let _ = app.view();
+        app.sidebar = false;
+        let _ = app.update(Message::Reveal(file.clone()));
+        assert!(app.sidebar && app.view == View::Explorer && app.explorer_focus);
+        assert_eq!(app.explorer_target.as_deref(), Some(file.as_path()));
+        assert!(app.explorer.lists(&file), "its folders opened");
+        // Outside the folder: nothing.
+        let _ = app.update(Message::Reveal(std::env::temp_dir()));
+        assert_eq!(app.explorer_target.as_deref(), Some(file.as_path()));
         let _ = std::fs::remove_dir_all(dir);
     }
 
