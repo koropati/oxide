@@ -3267,6 +3267,10 @@ impl App {
                 match msg {
                     keys_view::Msg::Query(q) => state.query = q,
                     keys_view::Msg::Record(i) => state.recording = Some(i),
+                    keys_view::Msg::Remove(i) => {
+                        state.recording = None;
+                        self.unbind_keys(i);
+                    }
                     keys_view::Msg::OpenJson => {
                         self.keys_ui = None;
                         return self.perform(Action::OpenKeybindingsJson);
@@ -6891,12 +6895,34 @@ impl App {
         let Some(r) = self.keys_rows.get(row).cloned() else {
             return;
         };
-        let (Some(id), Some(file)) = (r.id, self.config.keybindings.clone()) else {
-            self.log("There is no settings folder on this system".into());
+        if let Some(id) = r.id
+            && self.append_keybinding(&stroke.json(), id)
+        {
+            self.message = format!("{} is now {}", r.label, stroke.label());
+        }
+    }
+
+    /// Keyboard Shortcuts' Remove: a `-command` entry for the row's keys.
+    fn unbind_keys(&mut self, row: usize) {
+        let Some(r) = self.keys_rows.get(row).cloned() else {
             return;
         };
+        if let (Some(id), Some(key)) = (r.id, keymap::key_json(&r.keys))
+            && self.append_keybinding(&key, &format!("-{id}"))
+        {
+            self.message = format!("{} has no keybinding now", r.label);
+        }
+    }
+
+    /// One more keybindings.json entry (as text, keeping its comments),
+    /// applied at once; false if it couldn't be written.
+    fn append_keybinding(&mut self, key: &str, command: &str) -> bool {
+        let Some(file) = self.config.keybindings.clone() else {
+            self.log("There is no settings folder on this system".into());
+            return false;
+        };
         let text = std::fs::read_to_string(&file).unwrap_or_default();
-        let new = keymap::append_binding(&text, &stroke.json(), id);
+        let new = keymap::append_binding(&text, key, command);
         let written = file
             .parent()
             .map_or(Ok(()), std::fs::create_dir_all)
@@ -6905,9 +6931,12 @@ impl App {
             Ok(()) => {
                 self.load_keymap();
                 self.keys_rows = self.make_keys_rows();
-                self.message = format!("{} is now {}", r.label, stroke.label());
+                true
             }
-            Err(e) => self.log(format!("{}: {e}", file.display())),
+            Err(e) => {
+                self.log(format!("{}: {e}", file.display()));
+                false
+            }
         }
     }
 
@@ -12190,6 +12219,22 @@ mod tests {
         );
         assert!(app.keys_ui.as_ref().unwrap().recording.is_none());
         assert_eq!(std::fs::read_to_string(&file).unwrap(), saved);
+        // Remove: Alt+D does nothing any more and the row shows no keys.
+        let _ = app.update(Message::Keys(keys_view::Msg::Remove(row)));
+        let saved = std::fs::read_to_string(&file).unwrap();
+        assert!(
+            saved.contains("\"key\": \"alt+d\", \"command\": \"-editor.action.deleteLines\""),
+            "{saved}"
+        );
+        assert_eq!(app.keys_rows[row].keys, "");
+        let _ = app.update(Message::Keys(keys_view::Msg::Close));
+        press(
+            &mut app,
+            Key::Character("d".into()),
+            Modifiers::ALT,
+            Some("d"),
+        );
+        assert_eq!(text_of(&app), "two\n", "nothing deleted");
         let _ = std::fs::remove_dir_all(dir);
     }
 

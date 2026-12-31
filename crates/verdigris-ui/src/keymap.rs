@@ -418,6 +418,18 @@ pub fn append_binding(text: &str, key: &str, id: &str) -> String {
     format!("{}{comma}\n{entry}\n{}", before.trim_end(), &text[end..])
 }
 
+/// A shown key label (`Ctrl+K Ctrl+S`) as keybindings.json writes it.
+pub fn key_json(label: &str) -> Option<String> {
+    let strokes = strokes(&label.replace(',', " "), false)?;
+    Some(
+        strokes
+            .iter()
+            .map(Stroke::json)
+            .collect::<Vec<_>>()
+            .join(" "),
+    )
+}
+
 /// `text` with `//` and `/* */` comments blanked out (strings kept).
 fn strip_comments(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
@@ -483,6 +495,8 @@ pub struct Keymap {
     bindings: Vec<(Vec<Stroke>, Option<Action>)>,
     /// Where the user's bindings start in `bindings` (VS Code's chords come first).
     user_from: usize,
+    /// `-command` entries: where in `bindings` the command lost its keys.
+    removed: Vec<(usize, Action)>,
 }
 
 /// What a key press did.
@@ -524,6 +538,7 @@ impl Keymap {
             .collect();
         let user_from = bindings.len();
         let mut problems = Vec::new();
+        let mut removed = Vec::new();
         let text = file.and_then(|f| std::fs::read_to_string(f).ok());
         let entries = match text.as_deref().map(verdigris_extensions::parse_jsonc) {
             None => Vec::new(),
@@ -546,7 +561,12 @@ impl Keymap {
                 continue;
             };
             match id.strip_prefix('-') {
-                Some(_) => bindings.push((keys, None)),
+                Some(id) => {
+                    if let Some(action) = command(id) {
+                        removed.push((bindings.len(), action));
+                    }
+                    bindings.push((keys, None));
+                }
                 None => match command(id) {
                     Some(action) => bindings.push((keys, Some(action))),
                     None => problems.push(format!(
@@ -559,20 +579,30 @@ impl Keymap {
             Self {
                 bindings,
                 user_from,
+                removed,
             },
             problems,
         )
     }
 
     /// The key(s) bound to `action`: the user's latest binding, else VS Code's
-    /// chord; `(label, from the user)`.
+    /// chord; `(label, from the user)`. A user's later `-command` makes it
+    /// `("", true)`.
+    // LIMIT: a removal unbinds the command whatever key it names; VS Code
+    // removes only that key, which matters once a command has several.
     pub fn keys_for(&self, action: Action) -> Option<(String, bool)> {
-        let (i, (keys, _)) = self
+        let bound = self
             .bindings
             .iter()
             .enumerate()
             .rev()
-            .find(|(_, (_, a))| *a == Some(action))?;
+            .find(|(_, (_, a))| *a == Some(action));
+        let removed = self.removed.iter().rev().find(|(_, a)| *a == action);
+        let (i, (keys, _)) = match (bound, removed) {
+            (Some(b), Some(&(r, _))) if r > b.0 => return Some((String::new(), true)),
+            (None, Some(_)) => return Some((String::new(), true)),
+            (b, _) => b?,
+        };
         let label = keys.iter().map(Stroke::label).collect::<Vec<_>>().join(" ");
         Some((label, i >= self.user_from))
     }
@@ -679,6 +709,33 @@ mod tests {
             command("editor.action.deleteLines"),
             Some(Action::DeleteLine)
         );
+    }
+
+    #[test]
+    fn labels_back_to_json_and_removed_keys() {
+        assert_eq!(key_json("Ctrl+Shift+K").as_deref(), Some("ctrl+shift+k"));
+        assert_eq!(key_json("Ctrl+K Ctrl+S").as_deref(), Some("ctrl+k ctrl+s"));
+        assert_eq!(key_json("Ctrl+K, Ctrl+S").as_deref(), Some("ctrl+k ctrl+s"));
+        assert_eq!(key_json(""), None);
+        let dir = std::env::temp_dir().join(format!("verdigris-keyrm-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("keybindings.json");
+        let rm = r#"{ "key": "alt+d", "command": "-editor.action.deleteLines" }"#;
+        let bind = r#"{ "key": "alt+e", "command": "editor.action.deleteLines" }"#;
+        std::fs::write(&file, format!("[{bind}, {rm}]")).unwrap();
+        let (map, _) = Keymap::load(Some(&file));
+        assert_eq!(
+            map.keys_for(Action::DeleteLine),
+            Some((String::new(), true))
+        );
+        // Bound again after the removal: the new keys count.
+        std::fs::write(&file, format!("[{rm}, {bind}]")).unwrap();
+        let (map, _) = Keymap::load(Some(&file));
+        assert_eq!(
+            map.keys_for(Action::DeleteLine),
+            Some(("Alt+E".into(), true))
+        );
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
