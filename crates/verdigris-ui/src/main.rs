@@ -1275,6 +1275,9 @@ struct App {
     /// The preview tab (italic): the next file opened from the Explorer
     /// replaces it, until it is edited or double-clicked.
     preview_tab: Option<u64>,
+    /// The Explorer's tree has the keys (after a click in it), as in VS Code:
+    /// arrows move its selection, Enter opens, F2 renames, Delete deletes.
+    explorer_focus: bool,
     accounts: Option<Accounts>,
     /// Auto save after a delay: when it is due, and whether a timer runs.
     autosave_due: Option<Instant>,
@@ -1694,6 +1697,7 @@ impl App {
             corner: None,
             context_menu: None,
             preview_tab: None,
+            explorer_focus: false,
             accounts: None,
             autosave_due: None,
             autosave_timer: false,
@@ -2260,6 +2264,7 @@ impl App {
                     find.focus = None;
                 }
                 self.search_focus = false;
+                self.explorer_focus = false;
                 self.focus_group(group);
                 self.focus_pane = None;
                 self.completion = None;
@@ -3253,6 +3258,9 @@ impl App {
                 if let Some(pane) = self.focused_pane() {
                     return self.terminal_key(pane, &key, modifiers, text.as_deref());
                 }
+                if let Some(task) = self.explorer_key(&key, modifiers) {
+                    return task;
+                }
                 self.hover = None;
                 if let Some(task) = self.completion_key(&key, modifiers) {
                     return task;
@@ -3689,6 +3697,7 @@ impl App {
             }
             Message::PreviewFile(path) => {
                 self.explorer_target = Some(path.clone());
+                self.explorer_focus = true;
                 let open = self
                     .workspace
                     .tabs()
@@ -3751,9 +3760,11 @@ impl App {
             Message::ToggleDir(dir) => {
                 self.explorer.toggle(&dir);
                 self.explorer_target = Some(dir);
+                self.explorer_focus = true;
                 Task::none()
             }
             Message::ActivateTab(group, id) => {
+                self.explorer_focus = false;
                 self.diff = None;
                 self.settings_ui = None;
                 self.focus_group(group);
@@ -8525,7 +8536,12 @@ impl App {
                 "EXPLORER",
                 column![
                     self.explorer.view(
-                        self.workspace.active().and_then(|t| t.path()),
+                        // The tree's own selection while it has the keys.
+                        if self.explorer_focus {
+                            self.explorer_target.as_deref()
+                        } else {
+                            self.workspace.active().and_then(|t| t.path())
+                        },
                         self.repo.as_ref(),
                         self.file_icons(),
                         |path, dir| {
@@ -8768,6 +8784,68 @@ impl App {
             // No server: say so once, not on every update.
             None => self.outline = Some((path, version, Vec::new())),
         }
+    }
+
+    /// A key while the Explorer's tree has the focus; `None` lets it through
+    /// (shortcuts with Ctrl/Alt/Cmd still work there).
+    fn explorer_key(&mut self, key: &Key, m: Modifiers) -> Option<Task<Message>> {
+        let shown = self.sidebar && self.view == View::Explorer;
+        let typing_elsewhere = self.find.as_ref().is_some_and(|f| f.focus.is_some())
+            || self.search_focus
+            || self.explorer_prompt.is_some();
+        if !self.explorer_focus || !shown || typing_elsewhere {
+            self.explorer_focus &= shown;
+            return None;
+        }
+        if m.control() || m.alt() || m.logo() {
+            return None;
+        }
+        let target = self.explorer_target.clone();
+        let task = match key {
+            Key::Named(arrow @ (Named::ArrowUp | Named::ArrowDown)) => {
+                let down = *arrow == Named::ArrowDown;
+                if let Some((path, _)) = self.explorer.step(target.as_deref(), down) {
+                    self.explorer_target = Some(path);
+                }
+                Task::none()
+            }
+            // Right opens a folder, Left closes it.
+            Key::Named(arrow @ (Named::ArrowRight | Named::ArrowLeft)) => {
+                if let Some(dir) = target.filter(|p| p.is_dir())
+                    && self.explorer.is_open(&dir) == (*arrow == Named::ArrowLeft)
+                {
+                    self.explorer.toggle(&dir);
+                }
+                Task::none()
+            }
+            Key::Named(Named::Enter) => match target {
+                Some(dir) if dir.is_dir() => {
+                    self.explorer.toggle(&dir);
+                    Task::none()
+                }
+                // A file opens for good, and the editor takes the keys.
+                Some(file) => {
+                    self.explorer_focus = false;
+                    let task = self.open(&file);
+                    if self.preview_tab == self.workspace.active().map(|t| t.id()) {
+                        self.preview_tab = None;
+                    }
+                    task
+                }
+                None => Task::none(),
+            },
+            Key::Named(Named::F2) => self.perform(Action::ExplorerRename),
+            Key::Named(Named::Delete) if m.shift() => {
+                self.perform(Action::ExplorerDeletePermanently)
+            }
+            Key::Named(Named::Delete) => self.perform(Action::ExplorerDelete),
+            // Plain typing doesn't reach the editor behind the tree.
+            Key::Character(_) | Key::Named(Named::Space | Named::Backspace | Named::Tab) => {
+                Task::none()
+            }
+            _ => return None,
+        };
+        Some(task)
     }
 
     /// The preview tab stays one until it is edited (or closed).
@@ -12755,6 +12833,55 @@ mod tests {
         let _ = app.run(Command::InsertText("x".into()));
         assert!(app.outline_request.is_none());
         let _ = app.view();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn explorer_keys_move_open_rename_and_delete() {
+        let (dir, mut app, _) = split_app("explkeys", &[("a.rs", "a")]);
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        std::fs::write(dir.join("sub/x.rs"), "x").unwrap();
+        std::fs::write(dir.join("b.rs"), "b").unwrap();
+        app.explorer = explorer::Explorer::new(dir.clone());
+        assert!(app.sidebar && app.view == View::Explorer);
+        let key = |app: &mut App, k: Named| press(app, Key::Named(k), Modifiers::empty(), None);
+        // A click gives the tree the keys; rows: sub/, a.rs, b.rs.
+        let _ = app.update(Message::PreviewFile(dir.join("a.rs")));
+        assert!(app.explorer_focus);
+        let _ = app.view();
+        key(&mut app, Named::ArrowUp);
+        assert_eq!(app.explorer_target, Some(dir.join("sub")));
+        key(&mut app, Named::ArrowRight);
+        key(&mut app, Named::ArrowDown);
+        assert_eq!(
+            app.explorer_target,
+            Some(dir.join("sub/x.rs")),
+            "sub opened"
+        );
+        // Typing stays out of the editor; F2 asks for a new name.
+        press(
+            &mut app,
+            Key::Character("q".into()),
+            Modifiers::empty(),
+            Some("q"),
+        );
+        assert_eq!(text_of(&app), "a");
+        key(&mut app, Named::F2);
+        assert!(
+            matches!(&app.explorer_prompt, Some((ExplorerOp::Rename(p), _)) if *p == dir.join("sub/x.rs"))
+        );
+        let _ = app.update(Message::Escape);
+        // Enter opens the file for good and the editor takes the keys.
+        key(&mut app, Named::Enter);
+        assert_eq!(app.workspace.active().unwrap().title(), "x.rs");
+        assert!(!app.explorer_focus && app.preview_tab.is_none());
+        press(
+            &mut app,
+            Key::Character("q".into()),
+            Modifiers::empty(),
+            Some("q"),
+        );
+        assert_eq!(text_of(&app), "qx");
         let _ = std::fs::remove_dir_all(dir);
     }
 
