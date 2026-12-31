@@ -63,6 +63,8 @@ pub struct Document {
     version: u64,
     /// Folded regions (code folding), sorted by start; see [`Document::folds`].
     folds: Vec<std::ops::Range<usize>>,
+    /// Foldable regions from a language server; see [`Document::fold_regions`].
+    fold_regions: Option<Vec<(usize, usize)>>,
 }
 
 impl Document {
@@ -77,6 +79,7 @@ impl Document {
             open_group: None,
             version: 0,
             folds: Vec::new(),
+            fold_regions: None,
         }
     }
 
@@ -139,6 +142,25 @@ impl Document {
     /// is what is hidden. Sorted by start; nested folds may overlap.
     pub fn folds(&self) -> &[std::ops::Range<usize>] {
         &self.folds
+    }
+
+    /// The regions that can fold, as (first line, last line), when a language
+    /// server gave them; `None` folds by indentation. Sorted, one per first line.
+    // LIMIT: line numbers stay as given until the next answer (asked for on
+    // every change); mapping them through edits would keep them exact meanwhile.
+    pub fn fold_regions(&self) -> Option<&[(usize, usize)]> {
+        self.fold_regions.as_deref()
+    }
+
+    /// Replace the provided regions; empty ones are dropped, and of those
+    /// sharing a first line the outermost stays, as in VS Code.
+    pub fn set_fold_regions(&mut self, regions: Option<Vec<(usize, usize)>>) {
+        self.fold_regions = regions.map(|mut r| {
+            r.retain(|&(first, last)| first < last);
+            r.sort_by_key(|&(first, last)| (first, std::cmp::Reverse(last)));
+            r.dedup_by_key(|&mut (first, _)| first);
+            r
+        });
     }
 
     /// Replace the folded regions; empty or out-of-bounds ones are dropped.
@@ -295,6 +317,16 @@ impl Document {
 mod tests {
     use super::*;
     use crate::Edit;
+
+    #[test]
+    fn fold_regions_are_sorted_one_per_line() {
+        let mut d = Document::new("a\nb\nc\nd\n");
+        assert_eq!(d.fold_regions(), None);
+        d.set_fold_regions(Some(vec![(2, 3), (0, 1), (0, 3), (1, 1)]));
+        assert_eq!(d.fold_regions(), Some(&[(0, 3), (2, 3)][..]));
+        d.set_fold_regions(None);
+        assert_eq!(d.fold_regions(), None);
+    }
 
     #[test]
     fn folds_follow_edits_undo_and_redo() {

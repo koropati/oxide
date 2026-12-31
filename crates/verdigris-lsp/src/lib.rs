@@ -121,6 +121,7 @@ enum Pending {
     References,
     /// Outline of this document.
     Symbols(PathBuf),
+    FoldingRanges,
     WorkspaceSymbols,
     CodeActions,
     Completion(PathBuf),
@@ -232,6 +233,8 @@ impl LspClient {
                         "definition": {"linkSupport": true},
                         "references": {},
                         "documentSymbol": {"hierarchicalDocumentSymbolSupport": true},
+                        // Whole lines: the last line given is the last one hidden.
+                        "foldingRange": {"lineFoldingOnly": true},
                         // Plain insert texts: no snippet placeholders to walk through yet.
                         "completion": {"completionItem": {"snippetSupport": false}},
                         "hover": {"contentFormat": ["markdown", "plaintext"]},
@@ -385,6 +388,11 @@ impl LanguageClient for LspClient {
         let params = json!({"textDocument": {"uri": path_to_uri(path)}});
         let kind = Pending::Symbols(path.to_path_buf());
         self.send_request("textDocument/documentSymbol", params, kind)
+    }
+
+    fn folding_ranges(&mut self, path: &Path) -> u64 {
+        let params = json!({"textDocument": {"uri": path_to_uri(path)}});
+        self.send_request("textDocument/foldingRange", params, Pending::FoldingRanges)
     }
 
     fn code_actions(
@@ -580,6 +588,7 @@ impl Reader {
                 LanguageEvent::References(id, found)
             }
             Pending::Symbols(path) => LanguageEvent::Symbols(id, self.symbols(&path, result)),
+            Pending::FoldingRanges => LanguageEvent::FoldingRanges(id, folding_ranges(result)),
             Pending::CodeActions => LanguageEvent::CodeActions(id, self.code_action_list(result)),
             Pending::WorkspaceSymbols => {
                 LanguageEvent::WorkspaceSymbols(id, self.workspace_symbols(result))
@@ -1048,6 +1057,17 @@ fn point(lines: &[&str], encoding: Encoding, p: &Value) -> Option<LineCol> {
     })
 }
 
+/// `FoldingRange[]` as (start line, end line); lines need no encoding.
+fn folding_ranges(result: &Value) -> Vec<(usize, usize)> {
+    let line = |v: &Value| v.as_u64().and_then(|l| usize::try_from(l).ok());
+    result
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|r| Some((line(&r["startLine"])?, line(&r["endLine"])?)))
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1189,6 +1209,25 @@ mod tests {
             ]
         );
         assert_eq!(found[1].kind, CompletionKind::Type);
+    }
+
+    #[test]
+    fn folding_ranges_are_lines() {
+        let (mut r, events, _) = reader();
+        r.shared
+            .pending
+            .lock()
+            .unwrap()
+            .insert(4, (Pending::FoldingRanges, Value::Null, 1));
+        r.handle(json!({"jsonrpc": "2.0", "id": 4, "result": [
+            {"startLine": 0, "endLine": 2, "kind": "comment"},
+            {"startLine": 3, "startCharacter": 8, "endLine": 4},
+            {"startLine": 5},
+        ]}));
+        assert_eq!(
+            events.recv().unwrap(),
+            LanguageEvent::FoldingRanges(4, vec![(0, 2), (3, 4)])
+        );
     }
 
     #[test]
@@ -1374,6 +1413,44 @@ mod tests {
         );
         let names: Vec<String> = outline.unwrap().into_iter().map(|s| s.name).collect();
         assert_eq!(names, ["target", "main"]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Folding ranges against a real clangd when VERDIGRIS_TEST_CLANGD names one.
+    #[test]
+    fn clangd_folding_ranges() {
+        let Ok(program) = std::env::var("VERDIGRIS_TEST_CLANGD") else {
+            return;
+        };
+        let dir =
+            std::env::temp_dir().join(format!("verdigris-clangd-fold-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = std::fs::canonicalize(&dir).unwrap().join("a.c");
+        let text = "int main(void) {\n  int a = 1;\n  return a;\n}\n";
+        std::fs::write(&file, text).unwrap();
+        let (tx, rx) = mpsc::channel();
+        let spec = ServerSpec {
+            name: "clangd",
+            program,
+            args: &[],
+        };
+        let mut client = LspClient::start(&spec, &dir, move |e| {
+            let _ = tx.send(e);
+        })
+        .unwrap();
+        client.did_open(&file, 1, text.into());
+        let id = client.folding_ranges(&file);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        let mut ranges = None;
+        while ranges.is_none() && std::time::Instant::now() < deadline {
+            match rx.recv_timeout(std::time::Duration::from_secs(1)) {
+                Ok(LanguageEvent::FoldingRanges(i, r)) if i == id => ranges = Some(r),
+                Ok(LanguageEvent::Exited(why)) => panic!("{why}"),
+                _ => {}
+            }
+        }
+        // The body's lines, the closing brace's line left out (lineFoldingOnly).
+        assert_eq!(ranges.unwrap(), [(0, 2)]);
         let _ = std::fs::remove_dir_all(dir);
     }
 
