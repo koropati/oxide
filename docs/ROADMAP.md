@@ -137,7 +137,8 @@ Legenda: ✅ selesai · ⏳ berikutnya · ☐ belum
 - ✅ Tema warna VS Code ([ADR-0007](adr/0007-vscode-themes-and-vsix.md)): 10 tema bawaan VS Code dibundel, tema dari ekstensi terpasang (`~/.verdigris`, `~/.vscode`, `~/.vscode-oss`), picker dengan preview langsung (File > Color Theme), disimpan di `settings.json`; key yang tidak diset jatuh ke default registry VS Code
 - ✅ `keybindings.json` user seperti VS Code (di samping settings.json, JSON dengan komentar): string key VS Code (`ctrl+shift+k`, chord `ctrl+k ctrl+d`), ±120 command id VS Code dipetakan ke perintah Verdigris, `-command` membebaskan key dari default, binding user menang atas default; berlaku begitu file disimpan; Preferences: Open Keyboard Shortcuts (JSON) (Ctrl+K Ctrl+S)
 - ✅ Chord default VS Code: Ctrl+K Ctrl+O (Open Folder), Ctrl+K Ctrl+0/J (Fold/Unfold All), Ctrl+K Ctrl+[/] , Ctrl+K Ctrl+W, Ctrl+K U, Ctrl+K Ctrl+T, Ctrl+K Ctrl+C/U, Ctrl+K Ctrl+F, Ctrl+K V, Ctrl+K P (Cmd di macOS), dengan pesan "(Ctrl+K) was pressed. Waiting for second key of chord..."
-- ☐ Keymap lanjutan: klausa `when`, key `mac`/`linux`/`win`, UI Keyboard Shortcuts
+- ✅ Editor Keyboard Shortcuts seperti VS Code (Ctrl+K Ctrl+S, Preferences: Open Keyboard Shortcuts): semua perintah dengan keybinding, sumber (Default/User), dan command id VS Code; pencarian; pilih baris lalu tekan kombinasi tombol untuk mengikatnya (Escape batal), ditulis ke `keybindings.json` sebagai teks sehingga komentar pengguna tetap utuh, langsung berlaku
+- ☐ Keymap lanjutan: klausa `when`, key `mac`/`linux`/`win`, hapus/reset binding dari UI, chord direkam dari UI
 
 **Keluar bila**: memenuhi target startup <150 ms dan RAM idle <80 MB (atau target direvisi lewat ADR berdasarkan data ukur).
 

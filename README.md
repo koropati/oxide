@@ -72,8 +72,8 @@ Brand assets and guidelines: [docs/brand](docs/brand/README.md).
 - **Git:** status in the Explorer, gutter markers, Source Control (stage, commit, discard), branches,
   pull/push/sync, stash (stash, pop, apply, drop), side-by-side diffs, Timeline.
 - **Keys:** VS Code's shortcuts and `Ctrl+K` chords (Ctrl+K Ctrl+O, Ctrl+K Ctrl+0, Ctrl+K Ctrl+W...),
-  and your own in `keybindings.json` with VS Code's command ids (Preferences: Open Keyboard
-  Shortcuts (JSON)).
+  and your own: the Keyboard Shortcuts editor (Ctrl+K Ctrl+S) lists every command with its keys and
+  binds new ones, or edit `keybindings.json` with VS Code's command ids.
 - **VS Code themes and icon themes:** the built-in themes, `.vsix` files, and Open VSX.
 - **AI:** a chat side bar (Anthropic or any OpenAI-compatible server) and a Claude Code panel.
 

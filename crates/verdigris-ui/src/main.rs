@@ -17,6 +17,7 @@ mod editor;
 mod explorer;
 mod ext_view;
 mod keymap;
+mod keys_view;
 mod lines;
 mod palette;
 mod prefs;
@@ -488,6 +489,8 @@ enum Action {
     OpenSettings,
     OpenSettingsJson,
     OpenKeybindingsJson,
+    /// Ctrl+K Ctrl+S: the Keyboard Shortcuts editor.
+    OpenKeyboardShortcuts,
 }
 
 /// Commands only in the palette, as VS Code's Git ones are.
@@ -545,7 +548,11 @@ fn adds_cursor(m: Modifiers) -> bool {
     }
 }
 
-const PALETTE_ONLY: [(&str, Action); 42] = [
+const PALETTE_ONLY: [(&str, Action); 43] = [
+    (
+        "Preferences: Open Keyboard Shortcuts",
+        Action::OpenKeyboardShortcuts,
+    ),
     ("Trigger Parameter Hints", Action::TriggerParameterHints),
     (
         "Preferences: Open Keyboard Shortcuts (JSON)",
@@ -1200,6 +1207,8 @@ struct App {
     user_settings: UserSettings,
     /// keybindings.json and VS Code's chords, looked up before the default shortcuts.
     keymap: keymap::Keymap,
+    /// The Keyboard Shortcuts editor's rows, made when it opens or changes.
+    keys_rows: Vec<keys_view::Row>,
     /// The first key of a chord, waiting for the second.
     chord: Option<keymap::Stroke>,
     /// Expand Selection's earlier selections (oldest first), and what the last
@@ -1220,6 +1229,8 @@ struct App {
     prefs: prefs::Prefs,
     /// The Settings editor (Ctrl+,), when open over the editor.
     settings_ui: Option<settings_view::State>,
+    /// The Keyboard Shortcuts editor, when open (in place of the editor).
+    keys_ui: Option<keys_view::State>,
     /// The open Accounts or Manage menu, and the accounts it shows (`None`
     /// while they load).
     corner: Option<Corner>,
@@ -1409,6 +1420,7 @@ enum Message {
     ToggleOutline,
     /// An editor group's text area got its size (word wrap follows the width).
     EditorArea(usize, iced::Size),
+    Keys(keys_view::Msg),
     /// A sticky scroll line was clicked: go to it.
     StickyClick(usize, usize),
     FindInput(String),
@@ -1596,6 +1608,7 @@ impl App {
             session_file: None,
             user_settings: UserSettings::load(Path::new("")),
             keymap: keymap::Keymap::default(),
+            keys_rows: Vec::new(),
             chord: None,
             expand_history: Vec::new(),
             expanded: None,
@@ -1606,6 +1619,7 @@ impl App {
             workspace_settings: None,
             prefs: prefs::Prefs::default(),
             settings_ui: None,
+            keys_ui: None,
             corner: None,
             accounts: None,
             autosave_due: None,
@@ -3082,6 +3096,17 @@ impl App {
                 text,
                 ..
             }) => {
+                // Keyboard Shortcuts is waiting for a row's new keys.
+                if let Some(row) = self.keys_ui.as_ref().and_then(|k| k.recording) {
+                    if key == Key::Named(Named::Escape) {
+                        if let Some(k) = &mut self.keys_ui {
+                            k.recording = None;
+                        }
+                    } else if let Some(stroke) = keymap::Stroke::from_event(&key, modifiers) {
+                        self.bind_keys(row, &stroke);
+                    }
+                    return Task::none();
+                }
                 if let Some(palette) = &mut self.palette {
                     // The quick input owns the keyboard; arrows move its selection.
                     let down = match key {
@@ -3208,6 +3233,21 @@ impl App {
             Message::FilesChanged(paths) => self.on_files_changed(&paths),
             Message::EditorArea(group, size) => {
                 self.editor_widths.insert(group, size.width);
+                Task::none()
+            }
+            Message::Keys(msg) => {
+                let Some(state) = &mut self.keys_ui else {
+                    return Task::none();
+                };
+                match msg {
+                    keys_view::Msg::Query(q) => state.query = q,
+                    keys_view::Msg::Record(i) => state.recording = Some(i),
+                    keys_view::Msg::OpenJson => {
+                        self.keys_ui = None;
+                        return self.perform(Action::OpenKeybindingsJson);
+                    }
+                    keys_view::Msg::Close => self.keys_ui = None,
+                }
                 Task::none()
             }
             Message::ToggleOutline => {
@@ -3656,6 +3696,14 @@ impl App {
             Action::Save => self.save(),
             Action::OpenSettings => self.open_settings(),
             Action::OpenSettingsJson => self.open_settings_json(),
+            Action::OpenKeyboardShortcuts => {
+                self.diff = None;
+                self.settings_ui = None;
+                self.close_palette();
+                self.keys_rows = self.make_keys_rows();
+                self.keys_ui.get_or_insert_with(Default::default);
+                operation::focus(keys_view::SEARCH_ID)
+            }
             Action::OpenKeybindingsJson => {
                 let Some(path) = self.config.keybindings.clone() else {
                     self.log("There is no settings folder on this system".into());
@@ -5835,6 +5883,7 @@ impl App {
     fn open(&mut self, path: &Path) -> Task<Message> {
         self.diff = None;
         self.settings_ui = None;
+        self.keys_ui = None;
         // Images and binaries get a view-only tab (VS Code's image and binary editors).
         if preview::kind(path) == Some(preview::Kind::Image) || preview::is_binary_document(path) {
             self.workspace.open_viewer(path);
@@ -6771,6 +6820,51 @@ impl App {
                 .map(|s| (s.anchor, s.head))
                 .collect()
         })
+    }
+
+    /// Every palette command with its keys and VS Code id, for Keyboard Shortcuts.
+    fn make_keys_rows(&self) -> Vec<keys_view::Row> {
+        palette_commands()
+            .into_iter()
+            .map(|(label, default, action)| {
+                let (keys, user) = self.keymap.keys_for(action).unwrap_or((default, false));
+                keys_view::Row {
+                    label,
+                    keys,
+                    id: keymap::id_of(action),
+                    user,
+                }
+            })
+            .collect()
+    }
+
+    /// Keyboard Shortcuts got the keys for row `row`: add the binding to
+    /// keybindings.json (as text, keeping its comments) and apply it.
+    fn bind_keys(&mut self, row: usize, stroke: &keymap::Stroke) {
+        if let Some(k) = &mut self.keys_ui {
+            k.recording = None;
+        }
+        let Some(r) = self.keys_rows.get(row).cloned() else {
+            return;
+        };
+        let (Some(id), Some(file)) = (r.id, self.config.keybindings.clone()) else {
+            self.log("There is no settings folder on this system".into());
+            return;
+        };
+        let text = std::fs::read_to_string(&file).unwrap_or_default();
+        let new = keymap::append_binding(&text, &stroke.json(), id);
+        let written = file
+            .parent()
+            .map_or(Ok(()), std::fs::create_dir_all)
+            .and_then(|()| LocalFs.write_atomic(&file, new.as_bytes()));
+        match written {
+            Ok(()) => {
+                self.load_keymap();
+                self.keys_rows = self.make_keys_rows();
+                self.message = format!("{} is now {}", r.label, stroke.label());
+            }
+            Err(e) => self.log(format!("{}: {e}", file.display())),
+        }
     }
 
     /// keybindings.json (again): what can't be read goes to the Output log.
@@ -8778,6 +8872,9 @@ impl App {
 
     fn editor_area(&self, group: usize) -> Element<'_, Message> {
         let focused = group == self.focused;
+        if focused && let Some(state) = &self.keys_ui {
+            return keys_view::view(state, &self.keys_rows).map(Message::Keys);
+        }
         if focused && let Some(state) = &self.settings_ui {
             let themes: Vec<String> = self.themes.iter().map(|t| t.label.clone()).collect();
             let icons: Vec<(String, String)> = self
@@ -11999,6 +12096,56 @@ mod tests {
         app.signature_wanted = false;
         let _ = app.completion_key(&space, Modifiers::CTRL);
         assert!(app.completion_wanted && !app.signature_wanted);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn keyboard_shortcuts_editor_binds_keys() {
+        let (dir, mut app, _) = split_app("keysui", &[("a.rs", "one\ntwo\n")]);
+        let file = dir.join("config/keybindings.json");
+        app.config.keybindings = Some(file.clone());
+        let _ = app.update(Message::Action(Action::OpenKeyboardShortcuts));
+        let _ = app.update(Message::Keys(keys_view::Msg::Query("delete line".into())));
+        let _ = app.view();
+        let state = app.keys_ui.as_ref().unwrap();
+        let hits = keys_view::matching(&app.keys_rows, &state.query);
+        let row = hits[0];
+        assert_eq!(app.keys_rows[row].id, Some("editor.action.deleteLines"));
+        assert!(!app.keys_rows[row].user, "a default binding");
+        // Record Alt+D: written to the file and applied at once.
+        let _ = app.update(Message::Keys(keys_view::Msg::Record(row)));
+        press(
+            &mut app,
+            Key::Character("d".into()),
+            Modifiers::ALT,
+            Some("d"),
+        );
+        let saved = std::fs::read_to_string(&file).unwrap();
+        assert!(
+            saved.contains("\"key\": \"alt+d\", \"command\": \"editor.action.deleteLines\""),
+            "{saved}"
+        );
+        let r = &app.keys_rows[row];
+        assert_eq!((r.keys.as_str(), r.user), ("Alt+D", true));
+        let _ = app.update(Message::Keys(keys_view::Msg::Close));
+        press(
+            &mut app,
+            Key::Character("d".into()),
+            Modifiers::ALT,
+            Some("d"),
+        );
+        assert_eq!(text_of(&app), "two\n", "Alt+D deleted the line");
+        // Escape cancels a recording without binding anything.
+        let _ = app.update(Message::Action(Action::OpenKeyboardShortcuts));
+        let _ = app.update(Message::Keys(keys_view::Msg::Record(row)));
+        press(
+            &mut app,
+            Key::Named(Named::Escape),
+            Modifiers::empty(),
+            None,
+        );
+        assert!(app.keys_ui.as_ref().unwrap().recording.is_none());
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), saved);
         let _ = std::fs::remove_dir_all(dir);
     }
 
