@@ -432,6 +432,99 @@ pub fn key_json(label: &str) -> Option<String> {
     )
 }
 
+/// keybindings.json without the user's entries for `id` (bindings and
+/// `-id` removals), cut out as text so the rest stays as written: VS Code's
+/// Reset Keybinding.
+pub fn reset_bindings(text: &str, id: &str) -> String {
+    let removal = format!("-{id}");
+    let mut out = text.to_string();
+    // From the end, so earlier spans stay where they are.
+    for span in entry_spans(text).into_iter().rev() {
+        let Ok(entry) = verdigris_extensions::parse_jsonc(&text[span.clone()]) else {
+            continue;
+        };
+        let command = entry["command"].as_str();
+        if command != Some(id) && command != Some(removal.as_str()) {
+            continue;
+        }
+        let (mut start, mut end) = (span.start, span.end);
+        let after = &out[end..];
+        let gap = after.len() - after.trim_start().len();
+        if after[gap..].starts_with(',') {
+            end += gap + 1;
+        } else {
+            // The last entry: the comma before it goes instead.
+            let before = out[..start].trim_end();
+            if before.ends_with(',') {
+                start = before.len() - 1;
+            }
+        }
+        // Its whole line when nothing else is on it.
+        let line_start = out[..start].rfind('\n').map_or(0, |i| i + 1);
+        let rest = &out[end..];
+        let line_end = rest.find('\n').map_or(out.len(), |i| end + i + 1);
+        if out[line_start..start].trim().is_empty() && out[end..line_end].trim().is_empty() {
+            (start, end) = (line_start, line_end);
+        }
+        out.replace_range(start..end, "");
+    }
+    out
+}
+
+/// Byte ranges of the `{ ... }` entries of the top-level list, skipping
+/// strings and comments.
+fn entry_spans(text: &str) -> Vec<std::ops::Range<usize>> {
+    let mut spans = Vec::new();
+    let (mut depth, mut open) = (0usize, 0usize);
+    let mut chars = text.char_indices().peekable();
+    while let Some((i, c)) = chars.next() {
+        match c {
+            '"' => {
+                while let Some((_, c)) = chars.next() {
+                    match c {
+                        '\\' => {
+                            chars.next();
+                        }
+                        '"' => break,
+                        _ => {}
+                    }
+                }
+            }
+            '/' if chars.peek().is_some_and(|(_, c)| *c == '/') => {
+                for (_, c) in chars.by_ref() {
+                    if c == '\n' {
+                        break;
+                    }
+                }
+            }
+            '/' if chars.peek().is_some_and(|(_, c)| *c == '*') => {
+                chars.next();
+                let mut prev = ' ';
+                for (_, c) in chars.by_ref() {
+                    if prev == '*' && c == '/' {
+                        break;
+                    }
+                    prev = c;
+                }
+            }
+            '[' | '{' => {
+                if c == '{' && depth == 1 {
+                    open = i;
+                }
+                depth += 1;
+            }
+            ']' | '}' => {
+                depth = depth.saturating_sub(1);
+                if c == '}' && depth == 1 {
+                    spans.push(open..i + 1);
+                }
+            }
+            _ => {}
+        }
+    }
+    spans
+}
+
 /// `text` with `//` and `/* */` comments blanked out (strings kept).
 fn strip_comments(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
@@ -712,6 +805,28 @@ mod tests {
         assert_eq!(
             command("editor.action.deleteLines"),
             Some(Action::DeleteLine)
+        );
+    }
+
+    #[test]
+    fn reset_cuts_the_commands_entries_out() {
+        let text = r#"[
+    // Mine.
+    { "key": "alt+d", "command": "editor.action.deleteLines" },
+    { "key": "ctrl+e", "command": "workbench.action.quickOpen" /* "}" */ },
+    { "key": "ctrl+shift+k", "command": "-editor.action.deleteLines" }
+]
+"#;
+        let reset = reset_bindings(text, "editor.action.deleteLines");
+        assert_eq!(
+            reset,
+            "[\n    // Mine.\n    { \"key\": \"ctrl+e\", \"command\": \"workbench.action.quickOpen\" /* \"}\" */ }\n]\n"
+        );
+        assert!(parses(&reset));
+        assert_eq!(reset_bindings(text, "nothing.here"), text);
+        assert_eq!(
+            reset_bindings(r#"[{"key": "a", "command": "x"}]"#, "x"),
+            "[]"
         );
     }
 
