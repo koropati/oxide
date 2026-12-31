@@ -1467,6 +1467,8 @@ enum Message {
     LeaveMenu,
     Resize(Part, f32),
     CloseMenu,
+    /// A right-click in a group's text: (group, point in the text, in the window).
+    EditorRightClick(usize, iced::Point, iced::Point),
     /// A right-click, at a window point.
     ContextMenu(ContextMenu, iced::Point),
     /// A pick in the context menu: done to what was right-clicked.
@@ -3264,6 +3266,36 @@ impl App {
                     Task::none()
                 }
             }
+            Message::EditorRightClick(group, point, at) => {
+                self.focus_group(group);
+                self.focus_pane = None;
+                self.completion = None;
+                self.hover = None;
+                let Some(tab) = self.workspace.active() else {
+                    return Task::none();
+                };
+                let pos = editor::offset_at(
+                    tab.doc(),
+                    &self.rows_for_doc(tab.doc()),
+                    point,
+                    self.editor_options(),
+                );
+                // VS Code moves the cursor to the click unless it is in a selection.
+                let inside = tab
+                    .doc()
+                    .selections()
+                    .iter()
+                    .any(|s| s.start() <= pos && pos <= s.end());
+                let task = if inside {
+                    Task::none()
+                } else {
+                    self.run(Command::SetCursor(pos))
+                };
+                self.menu = None;
+                self.corner = None;
+                self.context_menu = Some((ContextMenu::Editor, at));
+                task
+            }
             Message::ContextMenu(menu, at) => {
                 self.menu = None;
                 self.corner = None;
@@ -3291,6 +3323,7 @@ impl App {
                         self.perform(action)
                     }
                 },
+                Some((ContextMenu::Editor, _)) => self.perform(action),
                 None => Task::none(),
             },
             Message::Maximized(maximized) => {
@@ -7613,6 +7646,25 @@ impl App {
                 Some(("Copy Path", "", Action::CopyPath)),
                 Some(("Copy Relative Path", "", Action::CopyRelativePath)),
             ],
+            ContextMenu::Editor => &[
+                Some(("Go to Definition", "F12", Action::GoToDefinition)),
+                Some(("Go to References", "Shift+F12", Action::FindReferences)),
+                None,
+                Some(("Rename Symbol", "F2", Action::RenameSymbol)),
+                Some((
+                    "Change All Occurrences",
+                    "Ctrl+F2",
+                    Action::SelectAllOccurrences,
+                )),
+                Some(("Format Document", "Shift+Alt+F", Action::FormatDocument)),
+                Some(("Quick Fix...", "Ctrl+.", Action::QuickFix)),
+                None,
+                Some(("Cut", "Ctrl+X", Action::Cut)),
+                Some(("Copy", "Ctrl+C", Action::Copy)),
+                Some(("Paste", "Ctrl+V", Action::Paste)),
+                None,
+                Some(("Command Palette...", "Ctrl+Shift+P", Action::CommandPalette)),
+            ],
             ContextMenu::Explorer(_) => &[
                 Some(("New File...", "", Action::ExplorerNewFile)),
                 Some(("New Folder...", "", Action::ExplorerNewFolder)),
@@ -8853,7 +8905,7 @@ impl App {
                 mouse_area(cell)
                     .on_press(Message::ActivateTab(group, id))
                     .on_middle_press(Message::CloseTab(group, id)),
-                move |at| Message::ContextMenu(ContextMenu::Tab(group, id), at),
+                move |_, at| Message::ContextMenu(ContextMenu::Tab(group, id), at),
             ));
         }
         // VS Code's editor actions at the tab bar's right end.
@@ -9275,6 +9327,7 @@ impl App {
                 double: Box::new(move |p| Message::EditorDoubleClick(group, p)),
                 hover: Box::new(move |p| Message::EditorHover(group, p)),
                 unhover: Message::EditorUnhover,
+                right: Box::new(move |p, at| Message::EditorRightClick(group, p, at)),
             },
         );
         // Its width, for word wrap.
@@ -10041,6 +10094,8 @@ pub enum ContextMenu {
     Tab(usize, u64),
     /// An Explorer entry.
     Explorer(PathBuf),
+    /// The focused group's text.
+    Editor,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -12680,6 +12735,39 @@ mod tests {
             matches!(&app.explorer_prompt, Some((ExplorerOp::Rename(p), name)) if *p == c && name == "c.rs")
         );
         assert_eq!(titles(&app), ["a.rs"], "closed right of a, not of c");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn editor_context_menu_moves_the_cursor_unless_on_the_selection() {
+        let (dir, mut app, _) = split_app("edmenu", &[("a.rs", "one\ntwo")]);
+        let _ = app.run(Command::Select(vec![(0, 3)]));
+        let lh = app.editor_options().line_height;
+        let at = iced::Point::new(40.0, 40.0);
+        let heads = |app: &App| -> Vec<(usize, usize)> {
+            let doc = app.workspace.active().unwrap().doc();
+            doc.selections()
+                .iter()
+                .map(|s| (s.start(), s.end()))
+                .collect()
+        };
+        let _ = app.update(Message::EditorRightClick(
+            0,
+            iced::Point::new(0.0, lh / 2.0),
+            at,
+        ));
+        assert_eq!(heads(&app), [(0, 3)], "on the selection: kept");
+        assert_eq!(app.context_menu, Some((ContextMenu::Editor, at)));
+        let _ = app.view();
+        let _ = app.update(Message::Escape);
+        let _ = app.update(Message::EditorRightClick(
+            0,
+            iced::Point::new(1e4, lh * 1.5),
+            at,
+        ));
+        assert_eq!(heads(&app), [(7, 7)], "elsewhere: the cursor moves there");
+        let _ = app.update(Message::ContextPick(Action::CommandPalette));
+        assert!(app.context_menu.is_none() && app.palette.is_some());
         let _ = std::fs::remove_dir_all(dir);
     }
 
