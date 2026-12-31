@@ -1297,6 +1297,8 @@ struct App {
     file_clipboard: Option<(PathBuf, bool)>,
     /// Pinned tabs: first in their group, with a pin, kept by Close Others/All.
     pinned: std::collections::HashSet<u64>,
+    /// The Explorer entry being dragged.
+    dragging: Option<PathBuf>,
     /// The active file `explorer.autoReveal` last showed.
     revealed: Option<PathBuf>,
     accounts: Option<Accounts>,
@@ -1532,6 +1534,12 @@ enum Message {
     PinTab(u64),
     /// The pin on a pinned tab was clicked.
     Unpin(u64),
+    /// Explorer drag and drop: a row is dragged, the drag ended (cleared
+    /// once the drop it may have made is handled), dropped on a row.
+    DragStart(PathBuf),
+    DragEnd,
+    DragDone,
+    DropOn(PathBuf),
     /// Show a file or folder in the Explorer, its folders opened (a breadcrumb click).
     Reveal(PathBuf),
     /// A paste in the Explorer finished: (what, cut, where it went).
@@ -1728,6 +1736,7 @@ impl App {
             file_clipboard: None,
             pinned: Default::default(),
             revealed: None,
+            dragging: None,
             accounts: None,
             autosave_due: None,
             autosave_timer: false,
@@ -3752,6 +3761,42 @@ impl App {
                     .map(|t| t.id());
                 Task::batch([task, opened])
             }
+            Message::DragStart(path) => {
+                self.dragging = Some(path);
+                Task::none()
+            }
+            // The drop (published in the same pass) comes first; then this clears.
+            Message::DragEnd => Task::done(Message::DragDone),
+            Message::DragDone => {
+                self.dragging = None;
+                Task::none()
+            }
+            Message::DropOn(target) => {
+                let Some(from) = self.dragging.take() else {
+                    return Task::none();
+                };
+                // Onto a folder: into it; onto a file: beside it.
+                let dir = if target.is_dir() {
+                    target
+                } else {
+                    target
+                        .parent()
+                        .map_or_else(|| self.root(), Path::to_path_buf)
+                };
+                if from.parent() == Some(dir.as_path()) || dir.starts_with(&from) {
+                    return Task::none();
+                }
+                // LIMIT: moves without asking; VS Code confirms
+                // (explorer.confirmDragAndDrop), with Undo in its Edit menu.
+                Task::perform(
+                    async move {
+                        let to = verdigris_application::paste(&LocalFs, &from, &dir, true)
+                            .map_err(|e| e.to_string());
+                        (from, to)
+                    },
+                    |(from, to)| Message::Pasted(from, true, to),
+                )
+            }
             Message::Reveal(path) => {
                 let root = self.root();
                 if !path.starts_with(&root) {
@@ -3779,7 +3824,14 @@ impl App {
                     Ok(to) => {
                         if cut {
                             self.workspace.moved(&from, &to);
-                            self.file_clipboard = None;
+                            // A cut pastes once (a drag-move leaves the clipboard be).
+                            if self
+                                .file_clipboard
+                                .as_ref()
+                                .is_some_and(|(p, _)| *p == from)
+                            {
+                                self.file_clipboard = None;
+                            }
                         }
                         if let Some(dir) = to.parent() {
                             self.explorer.open_dir(dir);
@@ -8719,7 +8771,15 @@ impl App {
                                 Message::PreviewFile(path)
                             }
                         },
-                        |path, at| Message::ContextMenu(ContextMenu::Explorer(path), at),
+                        |path, event| match event {
+                            explorer::RowEvent::Menu(at) => {
+                                Message::ContextMenu(ContextMenu::Explorer(path), at)
+                            }
+                            explorer::RowEvent::DragStart => Message::DragStart(path),
+                            // After this event's drop, if any, is handled.
+                            explorer::RowEvent::DragEnd => Message::DragEnd,
+                            explorer::RowEvent::Drop => Message::DropOn(path),
+                        },
                         self.explorer_actions(),
                     ),
                     self.outline_view(),
@@ -13183,6 +13243,39 @@ mod tests {
         // Reveal Active File (also in the tab menu) gives the tree the keys.
         let _ = app.update(Message::Action(Action::RevealActiveFile));
         assert!(app.explorer_focus);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn explorer_drag_and_drop_moves() {
+        let (dir, mut app, _) = split_app("dragdrop", &[("a.rs", "a")]);
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        app.explorer = explorer::Explorer::new(dir.clone());
+        let _ = app.view();
+        let a = dir.join("a.rs");
+        // A plain click's release over a row is no drop.
+        let _ = app.update(Message::DropOn(dir.join("sub")));
+        assert!(app.dragging.is_none());
+        // Onto its own folder (via a file beside it): nothing to do.
+        let _ = app.update(Message::DragStart(a.clone()));
+        let _ = app.update(Message::DropOn(a.clone()));
+        assert!(app.dragging.is_none());
+        // Onto a folder: moved there (the move runs off the UI thread).
+        let _ = app.update(Message::DragStart(a.clone()));
+        let _ = app.update(Message::DropOn(dir.join("sub")));
+        assert!(app.dragging.is_none());
+        let to = dir.join("sub/a.rs");
+        std::fs::rename(&a, &to).unwrap();
+        let _ = app.update(Message::Pasted(a.clone(), true, Ok(to.clone())));
+        assert_eq!(
+            app.workspace.active().and_then(|t| t.path()),
+            Some(to.as_path())
+        );
+        // Released elsewhere: the drag ends.
+        let _ = app.update(Message::DragStart(to));
+        let _ = app.update(Message::DragEnd);
+        let _ = app.update(Message::DragDone);
+        assert!(app.dragging.is_none());
         let _ = std::fs::remove_dir_all(dir);
     }
 

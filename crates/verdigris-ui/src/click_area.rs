@@ -424,3 +424,193 @@ impl<'a, M: 'a, Theme: 'a, R: renderer::Renderer + 'a> From<RightClick<'a, M, Th
         Element::new(area)
     }
 }
+
+/// Drag and drop between rows: `on_start` once a press here moves a few
+/// pixels, `on_end` when that drag's button comes up (anywhere), `on_drop`
+/// when a button comes up over this row. Hovering sends nothing.
+pub struct DragDrop<'a, M, Theme, R> {
+    content: Element<'a, M, Theme, R>,
+    on_start: M,
+    on_end: M,
+    on_drop: M,
+}
+
+#[derive(Default)]
+struct Drag {
+    pressed_at: Option<Point>,
+    dragging: bool,
+}
+
+/// How far a press must move to start a drag.
+const DRAG_SLOP: f32 = 4.0;
+
+pub fn drag_drop<'a, M, Theme, R>(
+    content: impl Into<Element<'a, M, Theme, R>>,
+    on_start: M,
+    on_end: M,
+    on_drop: M,
+) -> DragDrop<'a, M, Theme, R> {
+    DragDrop {
+        content: content.into(),
+        on_start,
+        on_end,
+        on_drop,
+    }
+}
+
+impl<M: Clone, Theme, R: renderer::Renderer> Widget<M, Theme, R> for DragDrop<'_, M, Theme, R> {
+    fn tag(&self) -> tree::Tag {
+        tree::Tag::of::<Drag>()
+    }
+
+    fn state(&self) -> tree::State {
+        tree::State::new(Drag::default())
+    }
+
+    fn children(&self) -> Vec<Tree> {
+        vec![Tree::new(&self.content)]
+    }
+
+    fn diff(&self, tree: &mut Tree) {
+        tree.diff_children(std::slice::from_ref(&self.content));
+    }
+
+    fn size(&self) -> Size<Length> {
+        self.content.as_widget().size()
+    }
+
+    fn layout(&mut self, tree: &mut Tree, renderer: &R, limits: &layout::Limits) -> layout::Node {
+        self.content
+            .as_widget_mut()
+            .layout(&mut tree.children[0], renderer, limits)
+    }
+
+    fn operate(
+        &mut self,
+        tree: &mut Tree,
+        layout: Layout<'_>,
+        renderer: &R,
+        operation: &mut dyn Operation,
+    ) {
+        self.content
+            .as_widget_mut()
+            .operate(&mut tree.children[0], layout, renderer, operation);
+    }
+
+    fn update(
+        &mut self,
+        tree: &mut Tree,
+        event: &Event,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        renderer: &R,
+        clipboard: &mut dyn Clipboard,
+        shell: &mut Shell<'_, M>,
+        viewport: &Rectangle,
+    ) {
+        self.content.as_widget_mut().update(
+            &mut tree.children[0],
+            event,
+            layout,
+            cursor,
+            renderer,
+            clipboard,
+            shell,
+            viewport,
+        );
+        let state: &mut Drag = tree.state.downcast_mut();
+        let over = cursor.is_over(layout.bounds());
+        // Seen whether or not the row's button took the event.
+        match event {
+            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) if over => {
+                state.pressed_at = cursor.position();
+            }
+            // `cursor`, not the event's position: inside a scrollable both are
+            // the content's coordinates.
+            Event::Mouse(mouse::Event::CursorMoved { .. }) if !state.dragging => {
+                if let (Some(from), Some(at)) = (state.pressed_at, cursor.position())
+                    && from.distance(at) > DRAG_SLOP
+                {
+                    state.dragging = true;
+                    shell.publish(self.on_start.clone());
+                }
+            }
+            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => {
+                if over {
+                    shell.publish(self.on_drop.clone());
+                }
+                if std::mem::take(&mut state.dragging) {
+                    shell.publish(self.on_end.clone());
+                }
+                state.pressed_at = None;
+            }
+            _ => {}
+        }
+    }
+
+    fn mouse_interaction(
+        &self,
+        tree: &Tree,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+        renderer: &R,
+    ) -> mouse::Interaction {
+        if tree.state.downcast_ref::<Drag>().dragging {
+            return mouse::Interaction::Grabbing;
+        }
+        self.content.as_widget().mouse_interaction(
+            &tree.children[0],
+            layout,
+            cursor,
+            viewport,
+            renderer,
+        )
+    }
+
+    fn draw(
+        &self,
+        tree: &Tree,
+        renderer: &mut R,
+        theme: &Theme,
+        style: &renderer::Style,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+    ) {
+        self.content.as_widget().draw(
+            &tree.children[0],
+            renderer,
+            theme,
+            style,
+            layout,
+            cursor,
+            viewport,
+        );
+    }
+
+    fn overlay<'b>(
+        &'b mut self,
+        tree: &'b mut Tree,
+        layout: Layout<'b>,
+        renderer: &R,
+        viewport: &Rectangle,
+        translation: Vector,
+    ) -> Option<overlay::Element<'b, M, Theme, R>> {
+        self.content.as_widget_mut().overlay(
+            &mut tree.children[0],
+            layout,
+            renderer,
+            viewport,
+            translation,
+        )
+    }
+}
+
+impl<'a, M: Clone + 'a, Theme: 'a, R: renderer::Renderer + 'a> From<DragDrop<'a, M, Theme, R>>
+    for Element<'a, M, Theme, R>
+{
+    fn from(area: DragDrop<'a, M, Theme, R>) -> Self {
+        Element::new(area)
+    }
+}
