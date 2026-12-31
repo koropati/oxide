@@ -367,6 +367,7 @@ const COMMANDS: &[(&str, Action)] = &[
     ("git.cleanAll", Action::GitDiscardAll),
     ("git.stageSelectedRanges", Action::GitStageSelectedRanges),
     ("workbench.action.pinEditor", Action::PinEditor),
+    ("cursorRedo", Action::CursorRedo),
     (
         "editor.action.toggleColumnSelection",
         Action::ToggleColumnSelection,
