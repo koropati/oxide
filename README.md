@@ -58,7 +58,7 @@ Brand assets and guidelines: [docs/brand](docs/brand/README.md).
 - **Workbench:** New Window (Ctrl+Shift+N), Open File (Ctrl+O), Open Folder, Open Recent (Ctrl+R),
   Explorer (New File, New Folder, Rename, Delete to the trash or permanently, Collapse, Copy Path) with
   OUTLINE and TIMELINE sections, breadcrumbs with the symbols around the cursor, tabs that follow their files on disk (reloaded when changed, marked
-  "(deleted)" when removed; middle-click, Close All/Others/to the Right/Saved, Reopen Closed Editor
+  "(deleted)" when removed; middle-click, a right-click menu, Close All/Others/to the Right/Saved, Reopen Closed Editor
   with Ctrl+Shift+T), split editors, Quick Open (Ctrl+P), Command Palette (Ctrl+Shift+P),
   workspace Search and Replace (with Match Case, Whole Word, regex, files to include/exclude), Markdown and image previews, an integrated terminal (several, split side by side with Ctrl+Shift+5), Settings
   (Ctrl+,, with a folder's `.vscode/settings.json` applied over yours), window zoom (Ctrl+= / Ctrl+-, `window.zoomLevel`) and sessions restored per folder, unsaved
