@@ -112,6 +112,7 @@ Legenda: ✅ selesai · ⏳ berikutnya · ☐ belum
 - ☐ Claude Code lanjutan: streaming per token, diff Edit di editor, server MCP IDE, lampiran gambar
 - ✅ Terminal: seleksi dengan drag dan double-click (kata), copy Ctrl+Shift+C (Cmd+C di macOS), beberapa terminal di panel (New Terminal Ctrl+Shift+`, Kill Terminal, daftar terminal di header panel)
 - ✅ Split Terminal seperti VS Code (Ctrl+Shift+5, Cmd+\\ di terminal macOS, tombol di header panel, View > Split Terminal): dua terminal berdampingan dengan ukuran, fokus, input, dan output masing-masing; Kill Terminal menutup yang difokus, sisanya jadi terminal aktif
+- ✅ Menu klik kanan di terminal: Copy, Paste, Select All (layar), New Terminal, Split Terminal, Kill Terminal; bekerja pada terminal yang diklik (ikut difokus)
 - ☐ Terminal lanjutan: mouse reporting untuk program TUI, seleksi yang bertahan saat scroll, split lebih dari dua, nama terminal dari proses yang berjalan
 - ✅ File watcher (ADR-0012): tab tanpa perubahan yang belum disimpan mengikuti isi disk (satu edit minimal yang bisa di-undo), Explorer, daftar Quick Open, dan status Git ikut diperbarui; hanya folder yang terlihat yang dipantau, tanpa rekursi
 - ✅ Konflik saat save: file yang berubah di disk sejak dibuka atau disimpan tidak ditimpa diam-diam; bar di atas editor menawarkan Compare (disk ↔ perubahan Anda), Overwrite, dan Revert; File: Revert File
