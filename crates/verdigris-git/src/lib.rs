@@ -385,8 +385,16 @@ impl VersionControl for GitCli {
     fn stash(&self, dir: &Path, op: StashOp) -> io::Result<String> {
         let mut cmd = git(dir);
         match op {
-            StashOp::Push { untracked: false } => cmd.args(["stash", "push"]),
-            StashOp::Push { untracked: true } => cmd.args(["stash", "push", "--include-untracked"]),
+            StashOp::Push { untracked, message } => {
+                cmd.args(["stash", "push"]);
+                if untracked {
+                    cmd.arg("--include-untracked");
+                }
+                if let Some(message) = message {
+                    cmd.arg("-m").arg(message);
+                }
+                &mut cmd
+            }
             StashOp::Pop(i) => cmd.args(["stash", "pop", &format!("stash@{{{i}}}")]),
             StashOp::Apply(i) => cmd.args(["stash", "apply", &format!("stash@{{{i}}}")]),
             StashOp::Drop(i) => cmd.args(["stash", "drop", &format!("stash@{{{i}}}")]),
@@ -753,13 +761,18 @@ u UU N... 100644 100644 100644 100644 a b c both.txt\0\
         assert!(vcs.stashes(&dir).unwrap().is_empty());
         std::fs::write(&file, "two\n").unwrap();
         std::fs::write(dir.join("new.txt"), "n").unwrap();
-        vcs.stash(&dir, StashOp::Push { untracked: false }).unwrap();
+        let push = |untracked, message: Option<&str>| StashOp::Push {
+            untracked,
+            message: message.map(Into::into),
+        };
+        vcs.stash(&dir, push(false, None)).unwrap();
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "one\n");
         assert!(dir.join("new.txt").exists(), "untracked stays");
-        vcs.stash(&dir, StashOp::Push { untracked: true }).unwrap();
+        vcs.stash(&dir, push(true, Some("keep me"))).unwrap();
         assert!(!dir.join("new.txt").exists());
         let list = vcs.stashes(&dir).unwrap();
         assert_eq!(list.iter().map(|s| s.index).collect::<Vec<_>>(), [0, 1]);
+        assert!(list[0].message.contains("keep me"), "{list:?}");
         assert!(list[1].message.contains("init"), "{list:?}");
         vcs.stash(&dir, StashOp::Apply(1)).unwrap();
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "two\n");
