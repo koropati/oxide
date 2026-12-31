@@ -83,7 +83,8 @@ Legenda: ✅ selesai · ⏳ berikutnya · ☐ belum
 - ✅ Find in Selection (Alt+L, tombol di find widget): pencocokan hanya di dalam seleksi saat widget dibuka (atau baris kursor); Preserve Case (Alt+P, di baris Replace): replace mengikuti huruf besar/kecil tiap match (`foo`/`Foo`/`FOO`)
 - ✅ Riwayat find seperti VS Code: Up/Down di input find menelusuri pencarian sebelumnya (20 terakhir, tanpa duplikat, tetap ada setelah widget ditutup); query dicatat saat Enter, tombol tutup, atau Escape
 - ✅ Riwayat Search view: Up/Down di input pencarian Search menelusuri query sebelumnya (teks yang sedang diketik ikut disimpan), dicatat saat Enter, saat membuka hasil, atau saat menelusuri; panah di input itu tidak lagi menggerakkan kursor editor
-- ☐ Find lanjutan: scope ikut bergeser saat mengedit, riwayat replace
+- ✅ Riwayat replace di widget find: Up/Down di input replace menelusuri pengganti sebelumnya (dicatat tiap Replace/Replace All dan saat widget ditutup)
+- ☐ Find lanjutan: scope ikut bergeser saat mengedit, riwayat replace di Search view
 - ☐ Split lanjutan: grid campuran (kanan dan bawah sekaligus), drag tab antar group, ukuran group bisa di-drag, kursor terpisah per group
 - ✅ Pulihkan sesi per folder seperti VS Code: file yang terbuka beserta kursornya, scroll file aktif, folder Explorer yang terbuka, layout (side bar, panel, secondary side bar, status bar, ukuran); disimpan saat jendela ditutup di `sessions.json` (30 folder terakhir)
 - ✅ Hot exit seperti VS Code (`files.hotExit`, default `onExit`): perubahan yang belum disimpan dan tab Untitled disimpan sebagai backup saat sesi disimpan/jendela ditutup, lalu kembali sebagai perubahan belum disimpan (satu undo mengembalikan isi disk); file di disk tidak disentuh
