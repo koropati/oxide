@@ -1229,8 +1229,11 @@ struct App {
     expanded: Option<Vec<(usize, usize)>>,
     /// Find history (oldest first, at most 20), and where Up/Down in the find
     /// input are in it.
-    find_history: Vec<String>,
-    find_history_at: Option<usize>,
+    find_history: History,
+    /// The Search view's earlier queries, and whether its query input has
+    /// the keys (so Up/Down walk them instead of moving the cursor).
+    search_history: History,
+    search_focus: bool,
     /// Per tab, the indentation detected in its file or picked in the status
     /// bar, over `editor.insertSpaces` / `editor.tabSize`: (spaces, size).
     indents: HashMap<u64, (bool, usize)>,
@@ -1481,6 +1484,8 @@ enum Message {
     ContextRun(Box<Message>),
     ShowView(View),
     SearchInput(String),
+    /// Enter in the Search view's query input.
+    SearchSubmit,
     SearchToggle(FindToggle),
     SearchInclude(String),
     SearchExclude(String),
@@ -1643,8 +1648,9 @@ impl App {
             expanded: None,
             cursor_history: Vec::new(),
             indents: HashMap::new(),
-            find_history: Vec::new(),
-            find_history_at: None,
+            find_history: History::default(),
+            search_history: History::default(),
+            search_focus: false,
             box_from: None,
             cursor_seen: None,
             workspace_settings: None,
@@ -2217,6 +2223,7 @@ impl App {
                 if let Some(find) = &mut self.find {
                     find.focus = None;
                 }
+                self.search_focus = false;
                 self.focus_group(group);
                 self.focus_pane = None;
                 self.completion = None;
@@ -3199,17 +3206,33 @@ impl App {
                         .find
                         .as_ref()
                         .is_some_and(|f| f.focus == Some(FIND_INPUT_ID))
-                    && !self.find_history.is_empty()
                 {
-                    let last = self.find_history.len() - 1;
-                    let at = match (self.find_history_at, *arrow == Named::ArrowUp) {
-                        (None, _) => last,
-                        (Some(i), true) => i.saturating_sub(1),
-                        (Some(i), false) => (i + 1).min(last),
+                    return match self.find_history.step(*arrow == Named::ArrowUp) {
+                        Some(query) => self.update_inner(Message::FindInput(query)),
+                        None => Task::none(),
                     };
-                    self.find_history_at = Some(at);
-                    let query = self.find_history[at].clone();
-                    return self.update_inner(Message::FindInput(query));
+                }
+                // The same in the Search view's query input; other keys it lets
+                // through (arrows) stay out of the document.
+                let find_has_keys = self.find.as_ref().is_some_and(|f| f.focus.is_some());
+                if self.search_focus && self.sidebar && self.view == View::Search && !find_has_keys
+                {
+                    if let Key::Named(arrow @ (Named::ArrowUp | Named::ArrowDown)) = &key {
+                        // What was typed is kept, and Up goes to the one before it.
+                        let history = &mut self.search_history;
+                        history.remember(&self.search_query);
+                        if history.at.is_none() && history.items.last() == Some(&self.search_query)
+                        {
+                            history.at = Some(history.items.len() - 1);
+                        }
+                        if let Some(query) = self.search_history.step(*arrow == Named::ArrowUp) {
+                            self.search_history.keep_place = true;
+                            return self.start_search(query);
+                        }
+                        return Task::none();
+                    }
+                } else {
+                    self.search_focus = false;
                 }
                 if let Some(find) = self.find.as_mut().filter(|f| f.focus.is_some()) {
                     // Tab moves between the find and replace inputs; other keys the
@@ -3542,6 +3565,10 @@ impl App {
                 self.open(&path)
             }
             Message::OpenAt(path, line, col) => {
+                // A result opened from the Search view: its query is kept.
+                if std::mem::take(&mut self.search_focus) {
+                    self.search_history.remember(&self.search_query);
+                }
                 let opened = self.open(&path);
                 let Some(tab) = self.workspace.active_mut() else {
                     return opened;
@@ -3619,7 +3646,15 @@ impl App {
                 Task::none()
             }
             Message::ShowView(view) => self.show_view(view),
-            Message::SearchInput(query) => self.start_search(query),
+            Message::SearchInput(query) => {
+                self.search_focus = true;
+                self.search_history.keep_place = false;
+                self.start_search(query)
+            }
+            Message::SearchSubmit => {
+                self.search_history.remember(&self.search_query);
+                Task::none()
+            }
             Message::SearchInclude(globs) => {
                 self.search_include = globs;
                 self.start_search(self.search_query.clone())
@@ -5819,7 +5854,10 @@ impl App {
         self.sidebar = true;
         self.menu = None;
         match view {
-            View::Search => operation::focus(SEARCH_INPUT_ID),
+            View::Search => {
+                self.search_focus = true;
+                operation::focus(SEARCH_INPUT_ID)
+            }
             View::Explorer => Task::none(),
             View::SourceControl => self.refresh_git(),
             View::Extensions => {
@@ -6965,19 +7003,11 @@ impl App {
         }
     }
 
-    /// Keep the find widget's query in its history (latest last, no repeats).
+    /// Keep the find widget's query in its history.
     fn remember_find(&mut self) {
-        let Some(query) = self.find.as_ref().map(|f| f.query.clone()) else {
-            return;
-        };
-        self.find_history_at = None;
-        if query.is_empty() {
-            return;
+        if let Some(find) = &self.find {
+            self.find_history.remember(&find.query);
         }
-        self.find_history.retain(|q| *q != query);
-        self.find_history.push(query);
-        let excess = self.find_history.len().saturating_sub(20);
-        self.find_history.drain(..excess);
     }
 
     /// The active tab's selections as (anchor, head) pairs.
@@ -8742,6 +8772,7 @@ impl App {
             text_input("Search", &self.search_query)
                 .id(SEARCH_INPUT_ID)
                 .on_input(Message::SearchInput)
+                .on_submit(Message::SearchSubmit)
                 .padding([4, 6])
                 .size(13)
                 .style(input_style),
@@ -10406,6 +10437,46 @@ fn menu_dropdown(menu: Menu) -> Element<'static, Message> {
 
 /// Gutter markers with the (document version, `git_gen`) they were computed for.
 type QuickDiff = (u64, u64, std::rc::Rc<Vec<LineChange>>);
+
+/// Earlier queries of an input, latest last and without repeats, walked
+/// with Up/Down as in VS Code.
+#[derive(Debug, Default)]
+struct History {
+    items: Vec<String>,
+    /// Where Up/Down are, while walking.
+    at: Option<usize>,
+    /// The query shown came from walking: remembering it keeps the place.
+    keep_place: bool,
+}
+
+impl History {
+    /// Keep `query` (the last 20); walking starts over from the latest.
+    fn remember(&mut self, query: &str) {
+        if self.keep_place {
+            return;
+        }
+        self.at = None;
+        if query.is_empty() {
+            return;
+        }
+        self.items.retain(|q| q != query);
+        self.items.push(query.to_string());
+        let excess = self.items.len().saturating_sub(20);
+        self.items.drain(..excess);
+    }
+
+    /// One step back (Up) or forward (Down), from the latest at first.
+    fn step(&mut self, back: bool) -> Option<String> {
+        let last = self.items.len().checked_sub(1)?;
+        let at = match (self.at, back) {
+            (None, _) => last,
+            (Some(i), true) => i.saturating_sub(1),
+            (Some(i), false) => (i + 1).min(last),
+        };
+        self.at = Some(at);
+        self.items.get(at).cloned()
+    }
+}
 
 /// The suggest widget: items from one request, filtered as the word grows.
 #[derive(Debug, Default)]
@@ -13784,6 +13855,42 @@ mod tests {
     }
 
     #[test]
+    fn search_view_history_with_up_and_down() {
+        let (dir, mut app, _) = split_app("searchhist", &[("a.rs", "alpha beta gamma\n")]);
+        let up = |app: &mut App, up: bool| {
+            let arrow = if up { Named::ArrowUp } else { Named::ArrowDown };
+            press(app, Key::Named(arrow), Modifiers::empty(), None);
+        };
+        let _ = app.update(Message::ShowView(View::Search));
+        for q in ["alpha", "beta"] {
+            let _ = app.update(Message::SearchInput(q.into()));
+            let _ = app.update(Message::SearchSubmit);
+        }
+        let _ = app.update(Message::SearchInput("gam".into()));
+        let before = selection_of(&app);
+        up(&mut app, true);
+        assert_eq!(
+            app.search_query, "beta",
+            "typed text kept, the one before shown"
+        );
+        up(&mut app, true);
+        assert_eq!(app.search_query, "alpha");
+        up(&mut app, false);
+        up(&mut app, false);
+        assert_eq!(app.search_query, "gam");
+        assert_eq!(app.search_history.items, ["alpha", "beta", "gam"]);
+        assert_eq!(selection_of(&app), before, "the cursor stayed");
+        // Once the editor has the keys, Up is the editor's again.
+        let _ = app.update(Message::EditorPress(
+            0,
+            iced::Point::ORIGIN,
+            Modifiers::empty(),
+        ));
+        assert!(!app.search_focus);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn find_history_with_up_and_down() {
         let (dir, mut app, _) = split_app("findhist", &[("a.rs", "alpha beta gamma\n")]);
         let search = |app: &mut App, q: &str| {
@@ -13795,7 +13902,7 @@ mod tests {
         search(&mut app, "alpha");
         search(&mut app, "beta");
         search(&mut app, "alpha"); // again: moves to the end, no repeat
-        assert_eq!(app.find_history, ["beta", "alpha"]);
+        assert_eq!(app.find_history.items, ["beta", "alpha"]);
         let _ = app.update(Message::Action(Action::Find));
         let query = |app: &App| app.find.as_ref().unwrap().query.clone();
         press(

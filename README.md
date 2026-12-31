@@ -60,7 +60,7 @@ Brand assets and guidelines: [docs/brand](docs/brand/README.md).
   OUTLINE and TIMELINE sections, breadcrumbs with the symbols around the cursor, tabs that follow their files on disk (reloaded when changed, marked
   "(deleted)" when removed; middle-click, right-click menus on tabs, Explorer entries and the text, Close All/Others/to the Right/Saved, Reopen Closed Editor
   with Ctrl+Shift+T), split editors, Quick Open (Ctrl+P), Command Palette (Ctrl+Shift+P),
-  workspace Search and Replace (with Match Case, Whole Word, regex, files to include/exclude), Markdown and image previews, an integrated terminal (several, split side by side with Ctrl+Shift+5), Settings
+  workspace Search and Replace (with Match Case, Whole Word, regex, files to include/exclude, history on Up/Down), Markdown and image previews, an integrated terminal (several, split side by side with Ctrl+Shift+5), Settings
   (Ctrl+,, with a folder's `.vscode/settings.json` applied over yours), window zoom (Ctrl+= / Ctrl+-, `window.zoomLevel`) and sessions restored per folder, unsaved
   changes and untitled files included (hot exit).
 - **Languages:** tree-sitter highlighting, word-based suggestions in any file, and through language
