@@ -65,6 +65,23 @@ impl Stroke {
         (!stroke.key.is_empty()).then_some(stroke)
     }
 
+    /// As keybindings.json writes it: `ctrl+shift+k`.
+    pub fn json(&self) -> String {
+        let mut parts = Vec::new();
+        for (on, name) in [
+            (self.ctrl, "ctrl"),
+            (self.shift, "shift"),
+            (self.alt, "alt"),
+            (self.meta, "cmd"),
+        ] {
+            if on {
+                parts.push(name);
+            }
+        }
+        parts.push(&self.key);
+        parts.join("+")
+    }
+
     /// As VS Code shows it: `Ctrl+K`.
     pub fn label(&self) -> String {
         let mut parts = Vec::new();
@@ -230,7 +247,7 @@ const COMMANDS: &[(&str, Action)] = &[
     ),
     (
         "workbench.action.openGlobalKeybindings",
-        Action::OpenKeybindingsJson,
+        Action::OpenKeyboardShortcuts,
     ),
     ("workbench.action.splitEditor", Action::SplitRight),
     ("workbench.action.splitEditorDown", Action::SplitDown),
@@ -378,6 +395,68 @@ pub fn command(id: &str) -> Option<Action> {
     COMMANDS.iter().find(|(c, _)| *c == id).map(|(_, a)| *a)
 }
 
+/// The VS Code command id of `action`, if it has one.
+pub fn id_of(action: Action) -> Option<&'static str> {
+    COMMANDS.iter().find(|(_, a)| *a == action).map(|(c, _)| *c)
+}
+
+/// `keybindings.json` with one more binding, added as text before its final
+/// `]` so the user's comments and layout stay as they are.
+pub fn append_binding(text: &str, key: &str, id: &str) -> String {
+    let entry = format!("  {{ \"key\": \"{key}\", \"command\": \"{id}\" }}");
+    let Some(end) = text.rfind(']') else {
+        return format!("[\n{entry}\n]\n");
+    };
+    // A comma unless the list is empty so far (ignoring comments).
+    let before = &text[..end];
+    let last = strip_comments(before).trim_end().chars().last();
+    let comma = if matches!(last, Some('[') | Some(',')) {
+        ""
+    } else {
+        ","
+    };
+    format!("{}{comma}\n{entry}\n{}", before.trim_end(), &text[end..])
+}
+
+/// `text` with `//` and `/* */` comments blanked out (strings kept).
+fn strip_comments(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    let mut in_string = false;
+    while let Some(c) = chars.next() {
+        match (c, in_string, chars.peek()) {
+            ('"', _, _) => {
+                in_string = !in_string;
+                out.push(c);
+            }
+            ('\\', true, Some(_)) => {
+                out.push(c);
+                out.extend(chars.next());
+            }
+            ('/', false, Some('/')) => {
+                for c in chars.by_ref() {
+                    if c == '\n' {
+                        out.push('\n');
+                        break;
+                    }
+                }
+            }
+            ('/', false, Some('*')) => {
+                chars.next();
+                let mut prev = ' ';
+                for c in chars.by_ref() {
+                    if prev == '*' && c == '/' {
+                        break;
+                    }
+                    prev = c;
+                }
+            }
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
 /// VS Code's default chords (`Ctrl+K` then a key; `Cmd+K` on macOS).
 const CHORDS: &[(&str, &str, Action)] = &[
     ("ctrl+k", "ctrl+o", Action::OpenFolder),
@@ -388,7 +467,7 @@ const CHORDS: &[(&str, &str, Action)] = &[
     ("ctrl+k", "ctrl+w", Action::CloseAllEditors),
     ("ctrl+k", "u", Action::CloseSavedEditors),
     ("ctrl+k", "ctrl+t", Action::ColorTheme),
-    ("ctrl+k", "ctrl+s", Action::OpenKeybindingsJson),
+    ("ctrl+k", "ctrl+s", Action::OpenKeyboardShortcuts),
     ("ctrl+k", "ctrl+c", Action::ToggleComment),
     ("ctrl+k", "ctrl+u", Action::ToggleComment),
     ("ctrl+k", "ctrl+f", Action::FormatDocument),
@@ -402,6 +481,8 @@ const CHORDS: &[(&str, &str, Action)] = &[
 #[derive(Debug, Default)]
 pub struct Keymap {
     bindings: Vec<(Vec<Stroke>, Option<Action>)>,
+    /// Where the user's bindings start in `bindings` (VS Code's chords come first).
+    user_from: usize,
 }
 
 /// What a key press did.
@@ -441,6 +522,7 @@ impl Keymap {
             .iter()
             .filter_map(|&(a, b, action)| Some((strokes(&format!("{a} {b}"), mac)?, Some(action))))
             .collect();
+        let user_from = bindings.len();
         let mut problems = Vec::new();
         let text = file.and_then(|f| std::fs::read_to_string(f).ok());
         let entries = match text.as_deref().map(verdigris_extensions::parse_jsonc) {
@@ -473,7 +555,26 @@ impl Keymap {
                 },
             }
         }
-        (Self { bindings }, problems)
+        (
+            Self {
+                bindings,
+                user_from,
+            },
+            problems,
+        )
+    }
+
+    /// The key(s) bound to `action`: the user's latest binding, else VS Code's
+    /// chord; `(label, from the user)`.
+    pub fn keys_for(&self, action: Action) -> Option<(String, bool)> {
+        let (i, (keys, _)) = self
+            .bindings
+            .iter()
+            .enumerate()
+            .rev()
+            .find(|(_, (_, a))| *a == Some(action))?;
+        let label = keys.iter().map(Stroke::label).collect::<Vec<_>>().join(" ");
+        Some((label, i >= self.user_from))
     }
 
     /// A key press, given the first key of a chord if one is pending.
@@ -520,6 +621,34 @@ mod tests {
     fn press(map: &Keymap, pending: &mut Option<Stroke>, key: &str) -> Press {
         let stroke = Stroke::parse(key).unwrap();
         map.press(pending, stroke)
+    }
+
+    #[test]
+    fn bindings_are_appended_as_text() {
+        assert_eq!(
+            append_binding("", "ctrl+k", "undo"),
+            "[\n  { \"key\": \"ctrl+k\", \"command\": \"undo\" }\n]\n"
+        );
+        let kept = "// mine\n[\n  // nothing yet\n]\n";
+        let added = append_binding(kept, "f9", "redo");
+        assert!(
+            added.starts_with("// mine\n[\n  // nothing yet\n  {"),
+            "{added}"
+        );
+        assert!(crate::keymap::tests::parses(&added));
+        let one = "[ { \"key\": \"a\", \"command\": \"undo\" } /* ] */ ]";
+        let two = append_binding(one, "b", "redo");
+        assert!(two.contains("} /* ] */,\n  {"), "{two}");
+        assert!(crate::keymap::tests::parses(&two));
+        assert_eq!(id_of(Action::DeleteLine), Some("editor.action.deleteLines"));
+        assert_eq!(
+            Stroke::parse("Ctrl+Shift+K").unwrap().json(),
+            "ctrl+shift+k"
+        );
+    }
+
+    pub(crate) fn parses(text: &str) -> bool {
+        matches!(verdigris_extensions::parse_jsonc(text), Ok(Value::Array(_)))
     }
 
     #[test]
