@@ -149,6 +149,14 @@ pub const DEFS: &[Def] = &[
         default: Fallback::Text("selection"),
     },
     Def {
+        key: "editor.detectIndentation",
+        category: "Text Editor",
+        title: "Detect Indentation",
+        description: "Use the indentation an opened file already has (spaces or tabs, and how many) instead of Tab Size and Insert Spaces.",
+        kind: Kind::Bool,
+        default: Fallback::Bool(true),
+    },
+    Def {
         key: "editor.autoClosingBrackets",
         category: "Text Editor",
         title: "Auto Closing Brackets",
@@ -352,6 +360,7 @@ pub struct Prefs {
     pub format_on_save: bool,
     pub sticky_scroll: bool,
     pub word_suggestions: bool,
+    pub detect_indentation: bool,
 }
 
 impl std::default::Default for Prefs {
@@ -397,6 +406,7 @@ impl Prefs {
             format_on_save: flag("editor.formatOnSave"),
             sticky_scroll: flag("editor.stickyScroll.enabled"),
             word_suggestions: text("editor.wordBasedSuggestions") != "off",
+            detect_indentation: flag("editor.detectIndentation"),
             cursor_style: match text("editor.cursorStyle").as_str() {
                 "block" => CursorStyle::Block,
                 "underline" => CursorStyle::Underline,
@@ -425,15 +435,6 @@ impl Prefs {
     pub fn zoom_factor(&self) -> f32 {
         1.2f32.powi(self.zoom_level as i32)
     }
-
-    /// What Tab inserts: spaces, or a tab character.
-    pub fn indent_unit(&self) -> String {
-        if self.insert_spaces {
-            " ".repeat(self.tab_size)
-        } else {
-            "\t".into()
-        }
-    }
 }
 
 #[cfg(test)]
@@ -459,7 +460,6 @@ mod tests {
         assert_eq!(p.auto_save_delay_ms, 1000);
         assert!(!p.trim_trailing_whitespace && !p.insert_final_newline);
         assert!(!p.sidebar_right && p.status_bar && p.restore_windows);
-        assert_eq!(p.indent_unit(), "    ");
         // Every default is a valid value of its own kind.
         for d in DEFS {
             if !matches!(d.kind, Kind::Text | Kind::ColorTheme | Kind::IconTheme) {
@@ -477,7 +477,7 @@ mod tests {
                 "editor.autoClosingBrackets": "sometimes", "unknown.key": 1}"#,
         );
         let p = Prefs::read(&[&s]);
-        assert_eq!((p.tab_size, p.indent_unit()), (2, "\t".to_string()));
+        assert_eq!((p.tab_size, p.insert_spaces), (2, false));
         assert_eq!(p.auto_save, AutoSave::AfterDelay);
         assert!(p.sidebar_right);
         assert_eq!(p.auto_save_delay_ms, 1000, "below the minimum: the default");

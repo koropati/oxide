@@ -228,6 +228,96 @@ pub(crate) fn tab(doc: &mut Document, unit: &str) -> Result<()> {
     doc.apply_grouped(Transaction::new(edits)?, UndoGroup::Typing)
 }
 
+/// Change End of Line Sequence: every line break becomes `ending`, as one undo
+/// step, and new ones use it too.
+// LIMIT: undoing brings the old breaks back but keeps the new sequence for
+// lines typed afterwards; VS Code undoes both.
+pub(crate) fn set_line_ending(
+    doc: &mut Document,
+    ending: verdigris_domain::LineEnding,
+) -> Result<()> {
+    let b = doc.buffer();
+    let edits = (0..b.len_lines().saturating_sub(1))
+        .filter_map(|line| {
+            let br = content_end(b, line)..line_start(b, line + 1);
+            let text = b.slice(br.clone()).ok()?;
+            (text != ending.as_str()).then(|| Edit::replace(br, ending.as_str()))
+        })
+        .collect();
+    doc.apply(Transaction::new(edits)?)?;
+    doc.set_line_ending(ending);
+    Ok(())
+}
+
+/// The indentation a file uses, as VS Code's `editor.detectIndentation`
+/// guesses it from its first 10k lines: `(spaces, size)`; `None` when the
+/// file has no indented lines.
+pub fn detect_indentation(b: &Buffer) -> Option<(bool, usize)> {
+    let (mut tabs, mut spaces) = (0usize, 0usize);
+    let mut steps = [0usize; 9]; // how often the indent grows by 1..=8 spaces
+    let mut prev = 0usize;
+    for line in 0..b.len_lines().min(10_000) {
+        let text = b.line_text(line);
+        if text.trim().is_empty() {
+            continue;
+        }
+        let lead: String = text
+            .chars()
+            .take_while(|c| *c == ' ' || *c == '\t')
+            .collect();
+        if lead.starts_with('\t') {
+            tabs += 1;
+        } else if !lead.is_empty() {
+            spaces += 1;
+        }
+        let width = lead.chars().filter(|c| *c == ' ').count();
+        if !lead.contains('\t') && width > prev && width - prev <= 8 {
+            steps[width - prev] += 1;
+        }
+        if !lead.contains('\t') {
+            prev = width;
+        }
+    }
+    if tabs == 0 && spaces == 0 {
+        return None;
+    }
+    if tabs > spaces {
+        return Some((false, 4));
+    }
+    // The most common step; ties go to the smaller one (2 over 4 over 8).
+    let size = (1..=8)
+        .rev()
+        .max_by_key(|&n| (steps[n], usize::MAX - n))
+        .unwrap_or(4);
+    Some((true, if steps[size] == 0 { 4 } else { size }))
+}
+
+/// Convert Indentation to Spaces / Tabs: every line's leading whitespace
+/// re-written with the same width (`tab` cells per tab).
+pub(crate) fn convert_indentation(doc: &mut Document, spaces: bool, tab: usize) -> Result<()> {
+    let b = doc.buffer();
+    let tab = tab.max(1);
+    let edits = (0..b.len_lines())
+        .filter_map(|line| {
+            let text = b.line_text(line);
+            let lead: Vec<char> = text
+                .chars()
+                .take_while(|c| *c == ' ' || *c == '\t')
+                .collect();
+            let width: usize = lead.iter().map(|&c| if c == '\t' { tab } else { 1 }).sum();
+            let new = if spaces {
+                " ".repeat(width)
+            } else {
+                format!("{}{}", "\t".repeat(width / tab), " ".repeat(width % tab))
+            };
+            let old: String = lead.iter().collect();
+            let start = line_start(b, line);
+            (new != old).then(|| Edit::replace(start..start + lead.len(), new))
+        })
+        .collect();
+    doc.apply(Transaction::new(edits)?)
+}
+
 /// After typing a closing bracket that is the first thing on its line: the
 /// line takes its opener's indentation, as VS Code's decrease-indent rule.
 pub(crate) fn outdent_closer(doc: &mut Document, typed: &str) -> Result<()> {
@@ -913,6 +1003,48 @@ mod tests {
 
     fn heads(d: &Document) -> Vec<usize> {
         d.selections().iter().map(|s| s.head).collect()
+    }
+
+    #[test]
+    fn line_endings_and_indentation_conversions() {
+        use verdigris_domain::LineEnding;
+        let mut d = doc("a\r\nb\nc", &[(0, 0)]);
+        execute(&mut d, Command::SetLineEnding(LineEnding::Lf)).unwrap();
+        assert_eq!(text(&d), "a\nb\nc");
+        assert_eq!(d.line_ending(), LineEnding::Lf);
+        execute(&mut d, Command::SetLineEnding(LineEnding::CrLf)).unwrap();
+        assert_eq!(text(&d), "a\r\nb\r\nc");
+        d.undo().unwrap();
+        assert_eq!(text(&d), "a\nb\nc", "one undo step");
+
+        let mut d = doc("\tx\n  \ty\nz", &[(0, 0)]);
+        execute(
+            &mut d,
+            Command::ConvertIndentation {
+                spaces: true,
+                tab: 4,
+            },
+        )
+        .unwrap();
+        assert_eq!(text(&d), "    x\n      y\nz");
+        execute(
+            &mut d,
+            Command::ConvertIndentation {
+                spaces: false,
+                tab: 4,
+            },
+        )
+        .unwrap();
+        assert_eq!(text(&d), "\tx\n\t  y\nz");
+    }
+
+    #[test]
+    fn indentation_is_detected_like_vs_code() {
+        let detect = |t: &str| detect_indentation(&Buffer::from_text(t));
+        assert_eq!(detect("a\n  b\n    c\n  d\n"), Some((true, 2)));
+        assert_eq!(detect("a {\n    b\n        c\n}\n"), Some((true, 4)));
+        assert_eq!(detect("a\n\tb\n\t\tc\n  d\n"), Some((false, 4)));
+        assert_eq!(detect("a\nb\n"), None);
     }
 
     #[test]

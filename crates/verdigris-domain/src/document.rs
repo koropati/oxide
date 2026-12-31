@@ -119,6 +119,12 @@ impl Document {
         self.line_ending
     }
 
+    /// What Enter inserts and saves use from now on (the text's own line
+    /// breaks are changed by the edit that goes with it).
+    pub fn set_line_ending(&mut self, ending: LineEnding) {
+        self.line_ending = ending;
+    }
+
     pub fn buffer(&self) -> &Buffer {
         &self.buffer
     }

@@ -19,7 +19,7 @@ pub use assistant::{
     ChatMessage, CodeContext, Finish, LlmError, LlmProvider, MAX_FILE_CONTEXT,
     MAX_SELECTION_CONTEXT, Role, excerpt, system_prompt,
 };
-pub use editing::Case;
+pub use editing::{Case, detect_indentation};
 pub use files::{
     DirEntry, FileError, FileSystem, child_path, list_dir, open, save, workspace_files,
 };
@@ -148,6 +148,13 @@ pub enum Command {
     CursorsAtLineEnds,
     /// Ctrl+]: indent the selected lines by this unit, selection or not.
     IndentLines(String),
+    /// Change End of Line Sequence for the whole document.
+    SetLineEnding(LineEnding),
+    /// Convert Indentation to Spaces (or Tabs), a tab being `tab` cells.
+    ConvertIndentation {
+        spaces: bool,
+        tab: usize,
+    },
     /// Shift+Alt+Right: grow each selection to the enclosing unit.
     ExpandSelection,
     /// Select these (anchor, head) ranges, e.g. what Shrink Selection returns to.
@@ -267,6 +274,10 @@ fn run_command(doc: &mut Document, cmd: Command) -> Result<()> {
         Command::CursorsAtLineEnds => editing::cursors_at_line_ends(doc),
         Command::IndentLines(unit) => editing::indent_lines(doc, &unit),
         Command::Enter(unit) => editing::enter(doc, &unit),
+        Command::SetLineEnding(ending) => editing::set_line_ending(doc, ending),
+        Command::ConvertIndentation { spaces, tab } => {
+            editing::convert_indentation(doc, spaces, tab)
+        }
         Command::ExpandSelection => editing::expand_selection(doc),
         Command::Select(ranges) => {
             let sels = ranges

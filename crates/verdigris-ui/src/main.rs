@@ -48,8 +48,8 @@ use verdigris_application::FileSystem as _;
 use verdigris_application::VersionControl as _;
 use verdigris_application::{
     Case, Close, Command, FindOptions, Highlighted, LineChange, LineCol, LineEnding, MAX_FILES,
-    PathFilter, Reload, SearchHit, Workspace, child_path, copy_text, cut, execute,
-    expand_replacement, find_in_document, highlight_window, quick_diff, region_at,
+    PathFilter, Reload, SearchHit, Workspace, child_path, copy_text, cut, detect_indentation,
+    execute, expand_replacement, find_in_document, highlight_window, quick_diff, region_at,
     replace_in_document, replace_in_file, search, workspace_files,
 };
 use verdigris_application::{ChatMessage, Role, StashOp, SyncOp};
@@ -420,6 +420,10 @@ enum Action {
     OutdentLines,
     ExpandSelection,
     ShrinkSelection,
+    /// The status bar's "Spaces: 4": indent using spaces or tabs, convert.
+    IndentationPicker,
+    /// The status bar's "LF" / "CRLF".
+    LineEndingPicker,
     CursorUndo,
     TriggerParameterHints,
     InsertLineBelow,
@@ -1153,6 +1157,9 @@ struct App {
     /// expand or shrink selected: Shrink goes back while that is still selected.
     expand_history: Vec<Vec<(usize, usize)>>,
     expanded: Option<Vec<(usize, usize)>>,
+    /// Per tab, the indentation detected in its file or picked in the status
+    /// bar, over `editor.insertSpaces` / `editor.tabSize`: (spaces, size).
+    indents: HashMap<u64, (bool, usize)>,
     /// Cursor Undo: earlier cursors of the active tab (oldest first) while its
     /// text stays the same, and the cursors seen last: (tab, version, ranges).
     cursor_history: Vec<Ranges>,
@@ -1537,6 +1544,7 @@ impl App {
             expand_history: Vec::new(),
             expanded: None,
             cursor_history: Vec::new(),
+            indents: HashMap::new(),
             box_from: None,
             cursor_seen: None,
             workspace_settings: None,
@@ -1676,7 +1684,9 @@ impl App {
                 | QuickPick::Branches(_)
                 | QuickPick::CodeActions(_)
                 | QuickPick::Recent(_)
-                | QuickPick::Stashes(..),
+                | QuickPick::Stashes(..)
+                | QuickPick::Indentation
+                | QuickPick::LineEnding,
             )
             | None => Task::none(),
         }
@@ -1925,7 +1935,9 @@ impl App {
                 | QuickPick::Branches(_)
                 | QuickPick::CodeActions(_)
                 | QuickPick::Recent(_)
-                | QuickPick::Stashes(..),
+                | QuickPick::Stashes(..)
+                | QuickPick::Indentation
+                | QuickPick::LineEnding,
             )
             | None => {}
         }
@@ -3046,11 +3058,9 @@ impl App {
                         task
                     }
                     // Indentation from the settings (editor.tabSize, insertSpaces).
-                    Some(Command::Tab(_)) => self.run(Command::Tab(self.prefs.indent_unit())),
-                    Some(Command::InsertNewline) => {
-                        self.run(Command::Enter(self.prefs.indent_unit()))
-                    }
-                    Some(Command::Outdent(_)) => self.run(Command::Outdent(self.prefs.tab_size)),
+                    Some(Command::Tab(_)) => self.run(Command::Tab(self.indent_unit())),
+                    Some(Command::InsertNewline) => self.run(Command::Enter(self.indent_unit())),
+                    Some(Command::Outdent(_)) => self.run(Command::Outdent(self.indent().1)),
                     Some(cmd) => self.run(cmd),
                     None => Task::none(),
                 }
@@ -3589,7 +3599,7 @@ impl App {
             Action::AddCursorAbove => self.select(Command::AddCursorVertical { down: false }),
             Action::AddCursorBelow => self.select(Command::AddCursorVertical { down: true }),
             Action::CursorsAtLineEnds => self.select(Command::CursorsAtLineEnds),
-            Action::IndentLines => self.run(Command::IndentLines(self.prefs.indent_unit())),
+            Action::IndentLines => self.run(Command::IndentLines(self.indent_unit())),
             Action::ExpandSelection => {
                 let now = self.selection_ranges();
                 if self.expanded.as_ref() != Some(&now) {
@@ -3599,6 +3609,31 @@ impl App {
                 let task = self.select(Command::ExpandSelection);
                 self.expanded = Some(self.selection_ranges());
                 task
+            }
+            Action::IndentationPicker => {
+                let choices = INDENT_CHOICES
+                    .iter()
+                    .map(|(label, _)| (label.to_string(), String::new()))
+                    .collect();
+                self.close_palette();
+                self.quick_pick = Some(QuickPick::Indentation);
+                self.palette = Some(Palette::pick("Select Action", choices, 0));
+                operation::focus(palette::INPUT_ID)
+            }
+            Action::LineEndingPicker => {
+                let choices = vec![("LF".into(), String::new()), ("CRLF".into(), String::new())];
+                let current = match self.workspace.active().map(|t| t.doc().line_ending()) {
+                    Some(LineEnding::CrLf) => 1,
+                    _ => 0,
+                };
+                self.close_palette();
+                self.quick_pick = Some(QuickPick::LineEnding);
+                self.palette = Some(Palette::pick(
+                    "Select End of Line Sequence",
+                    choices,
+                    current,
+                ));
+                operation::focus(palette::INPUT_ID)
             }
             Action::CursorUndo => {
                 let Some(before) = self.cursor_history.pop() else {
@@ -3623,7 +3658,7 @@ impl App {
                 self.expanded = Some(before.clone());
                 self.select(Command::Select(before))
             }
-            Action::OutdentLines => self.run(Command::Outdent(self.prefs.tab_size)),
+            Action::OutdentLines => self.run(Command::Outdent(self.indent().1)),
             Action::TriggerParameterHints => {
                 self.signature_wanted = true;
                 Task::none()
@@ -5043,7 +5078,7 @@ impl App {
         let Some(version) = self.workspace.active().map(|t| t.doc().version()) else {
             return;
         };
-        let (tab_size, spaces) = (self.prefs.tab_size, self.prefs.insert_spaces);
+        let (spaces, tab_size) = self.indent();
         match self.active_client() {
             Some((client, path, _)) => {
                 let request = client.format(&path, tab_size, spaces);
@@ -5465,6 +5500,36 @@ impl App {
                     Some(branch) => self.git_task(move |root| GitCli.checkout(&root, &branch)),
                 }
             }
+            Target::Choice(i) if matches!(self.quick_pick, Some(QuickPick::Indentation)) => {
+                self.quick_pick = None;
+                let Some(id) = self.workspace.active().map(|t| t.id()) else {
+                    return Task::none();
+                };
+                let (spaces, size) = self.indent();
+                match INDENT_CHOICES.get(i).map(|c| c.1) {
+                    Some(IndentChoice::Use { spaces }) => {
+                        self.indents.insert(id, (spaces, size));
+                    }
+                    Some(IndentChoice::Size(size)) => {
+                        self.indents.insert(id, (spaces, size));
+                    }
+                    Some(IndentChoice::Convert { spaces }) => {
+                        self.indents.insert(id, (spaces, size));
+                        return self.run(Command::ConvertIndentation { spaces, tab: size });
+                    }
+                    None => {}
+                }
+                Task::none()
+            }
+            Target::Choice(i) if matches!(self.quick_pick, Some(QuickPick::LineEnding)) => {
+                self.quick_pick = None;
+                let ending = if i == 1 {
+                    LineEnding::CrLf
+                } else {
+                    LineEnding::Lf
+                };
+                self.run(Command::SetLineEnding(ending))
+            }
             Target::Choice(i) if matches!(self.quick_pick, Some(QuickPick::Stashes(..))) => {
                 let Some(QuickPick::Stashes(pick, stashes)) = self.quick_pick.take() else {
                     return Task::none();
@@ -5571,7 +5636,16 @@ impl App {
             return Task::none();
         }
         match self.workspace.open(&LocalFs, path) {
-            Ok(()) => {}
+            Ok(()) => {
+                // editor.detectIndentation: the file's own indentation, as VS Code.
+                if self.prefs.detect_indentation
+                    && let Some(tab) = self.workspace.active()
+                    && !self.indents.contains_key(&tab.id())
+                    && let Some(found) = detect_indentation(tab.doc().buffer())
+                {
+                    self.indents.insert(tab.id(), found);
+                }
+            }
             Err(verdigris_application::FileError::Decode { .. }) => {
                 self.workspace.open_viewer(path)
             }
@@ -6431,7 +6505,7 @@ impl App {
             char_width: self.editor_char_width,
             font_size,
             line_height: editor::line_height_for(font_size),
-            tab_size: self.prefs.tab_size,
+            tab_size: self.indent().1,
             guide: self.guide_glyph.filter(|_| self.prefs.indent_guides),
             cursor: self.prefs.cursor_style,
             line_numbers: self.prefs.line_numbers,
@@ -6461,6 +6535,22 @@ impl App {
             _ => self.cursor_history.clear(),
         }
         self.cursor_seen = Some(now);
+    }
+
+    /// The active tab's indentation: (spaces, size), its own or the settings'.
+    fn indent(&self) -> (bool, usize) {
+        self.workspace
+            .active()
+            .and_then(|t| self.indents.get(&t.id()).copied())
+            .unwrap_or((self.prefs.insert_spaces, self.prefs.tab_size))
+    }
+
+    /// What Tab inserts in the active tab.
+    fn indent_unit(&self) -> String {
+        match self.indent() {
+            (true, size) => " ".repeat(size),
+            (false, _) => "\t".into(),
+        }
     }
 
     /// The active tab's selections as (anchor, head) pairs.
@@ -8953,6 +9043,13 @@ impl App {
 
     fn status_bar(&self) -> Element<'_, Message> {
         let item = |s: String| text(s).size(12).color(theme::colors().status_fg);
+        // A status bar entry that opens a picker, as VS Code's do.
+        let status_button = |label: String, action: Action| {
+            button(text(label).size(12).color(theme::colors().status_fg))
+                .padding([0, 4])
+                .on_press(Message::Action(action))
+                .style(|_, status| theme::flat(false, status, theme::colors().status_fg))
+        };
         // Branch, like VS Code's status bar; clicking opens Source Control.
         let branch: Element<'_, Message> = match &self.repo {
             Some(repo) => button(
@@ -9036,13 +9133,15 @@ impl App {
             };
             right = right
                 .push(item(position))
-                .push(item(if self.prefs.insert_spaces {
-                    format!("Spaces: {}", self.prefs.tab_size)
-                } else {
-                    format!("Tab Size: {}", self.prefs.tab_size)
-                }))
+                .push(status_button(
+                    match self.indent() {
+                        (true, size) => format!("Spaces: {size}"),
+                        (false, size) => format!("Tab Size: {size}"),
+                    },
+                    Action::IndentationPicker,
+                ))
                 .push(item("UTF-8".into()))
-                .push(item(eol.into()))
+                .push(status_button(eol.into(), Action::LineEndingPicker))
                 .push(item(language(tab.path()).into()));
         }
         container(
@@ -9233,7 +9332,33 @@ enum QuickPick {
     /// Open Recent: the folders, in the order shown.
     Recent(Vec<PathBuf>),
     Stashes(StashPick, Vec<verdigris_application::Stash>),
+    Indentation,
+    LineEnding,
 }
+
+/// The status bar indentation picker's choices.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum IndentChoice {
+    Use { spaces: bool },
+    Size(usize),
+    Convert { spaces: bool },
+}
+
+const INDENT_CHOICES: [(&str, IndentChoice); 7] = [
+    ("Indent Using Spaces", IndentChoice::Use { spaces: true }),
+    ("Indent Using Tabs", IndentChoice::Use { spaces: false }),
+    ("Tab Size: 2", IndentChoice::Size(2)),
+    ("Tab Size: 4", IndentChoice::Size(4)),
+    ("Tab Size: 8", IndentChoice::Size(8)),
+    (
+        "Convert Indentation to Spaces",
+        IndentChoice::Convert { spaces: true },
+    ),
+    (
+        "Convert Indentation to Tabs",
+        IndentChoice::Convert { spaces: false },
+    ),
+];
 
 /// Selections as (anchor, head) pairs.
 type Ranges = Vec<(usize, usize)>;
@@ -11218,6 +11343,31 @@ mod tests {
         LocalFs.write_atomic(&path, b"saved").unwrap();
         let batch = rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
         assert!(batch.contains(&path), "{batch:?}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn indentation_and_line_endings_from_the_status_bar() {
+        let (dir, mut app, _) = split_app("indentpick", &[("a.go", "func a() {\n\tb()\n}\n")]);
+        let tab = Key::Named(Named::Tab);
+        // The file indents with tabs: Tab inserts one, whatever the settings say.
+        assert_eq!(app.indent(), (false, 4));
+        let _ = app.run(Command::SetCursor(0));
+        press(&mut app, tab.clone(), Modifiers::empty(), None);
+        assert!(text_of(&app).starts_with("\tfunc"));
+        // Indent Using Spaces (the picker's first choice), then Convert.
+        let _ = app.update(Message::Action(Action::IndentationPicker));
+        let _ = app.view();
+        let _ = app.update(Message::PalettePick(Target::Choice(0)));
+        assert_eq!(app.indent(), (true, 4));
+        let _ = app.update(Message::Action(Action::IndentationPicker));
+        let _ = app.update(Message::PalettePick(Target::Choice(5)));
+        assert_eq!(text_of(&app), "    func a() {\n    b()\n}\n");
+        // End of line: CRLF, back to LF.
+        let _ = app.update(Message::Action(Action::LineEndingPicker));
+        let _ = app.update(Message::PalettePick(Target::Choice(1)));
+        assert_eq!(text_of(&app), "    func a() {\r\n    b()\r\n}\r\n");
+        let _ = app.view();
         let _ = std::fs::remove_dir_all(dir);
     }
 
