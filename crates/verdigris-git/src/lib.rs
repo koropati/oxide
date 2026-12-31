@@ -31,6 +31,26 @@ fn git(dir: &Path) -> Command {
     cmd
 }
 
+/// `run`, with `input` written to the command's stdin.
+fn run_with_input(mut cmd: Command, input: &str) -> io::Result<Vec<u8>> {
+    cmd.stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = cmd.spawn()?;
+    child
+        .stdin
+        .take()
+        .ok_or_else(|| io::Error::other("no stdin"))?
+        .write_all(input.as_bytes())?;
+    let out = child.wait_with_output()?;
+    if !out.status.success() {
+        return Err(io::Error::other(
+            String::from_utf8_lossy(&out.stderr).trim().to_string(),
+        ));
+    }
+    Ok(out.stdout)
+}
+
 /// Run and return stdout; a failed command becomes an error carrying git's message.
 fn run(mut cmd: Command) -> io::Result<Vec<u8>> {
     let out = cmd.output()?;
@@ -225,27 +245,44 @@ impl VersionControl for GitCli {
     fn commit(&self, dir: &Path, message: &str) -> io::Result<String> {
         // The message goes through stdin, never through the command line.
         let mut cmd = git(dir);
-        cmd.args(["commit", "-F", "-"])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        let mut child = cmd.spawn()?;
-        child
-            .stdin
-            .take()
-            .ok_or_else(|| io::Error::other("no stdin"))?
-            .write_all(message.as_bytes())?;
-        let out = child.wait_with_output()?;
-        if !out.status.success() {
-            return Err(io::Error::other(
-                String::from_utf8_lossy(&out.stderr).trim().to_string(),
-            ));
-        }
-        Ok(String::from_utf8_lossy(&out.stdout)
+        cmd.args(["commit", "-F", "-"]);
+        let out = run_with_input(cmd, message)?;
+        Ok(String::from_utf8_lossy(&out)
             .lines()
             .next()
             .unwrap_or_default()
             .to_string())
+    }
+
+    fn stage_text(&self, file: &Path, text: &str) -> io::Result<()> {
+        let (Some(dir), Some(name)) = (file.parent(), file.file_name()) else {
+            return Err(io::Error::other(format!(
+                "{} is not a file",
+                file.display()
+            )));
+        };
+        // `<mode> <object> <stage>\t<path from the top>`, NUL-ended and unquoted.
+        let mut cmd = git(dir);
+        cmd.args(["ls-files", "-s", "-z", "--full-name", "--"])
+            .arg(name);
+        let listed = run(cmd)?;
+        let listed = String::from_utf8_lossy(&listed);
+        let (meta, path) = listed
+            .split('\0')
+            .next()
+            .and_then(|entry| entry.split_once('\t'))
+            .ok_or_else(|| io::Error::other(format!("{} is not tracked", name.display())))?;
+        let mode = meta.split(' ').next().unwrap_or("100644");
+        // `--path` applies the file's clean filters (line endings), as `git add` would.
+        let mut cmd = git(dir);
+        cmd.args(["hash-object", "-w", "--stdin"])
+            .arg(format!("--path={}", name.to_string_lossy()));
+        let object = run_with_input(cmd, text)?;
+        let object = String::from_utf8_lossy(&object);
+        let mut cmd = git(dir);
+        cmd.args(["update-index", "--cacheinfo"])
+            .arg(format!("{mode},{},{path}", object.trim()));
+        run(cmd).map(drop)
     }
 
     // LIMIT: the raw blob, without clean/smudge filters (an LFS file shows its pointer).
@@ -444,6 +481,10 @@ pub fn parse_gh_status(text: &str) -> Vec<(String, bool)> {
 mod tests {
     use super::*;
 
+    fn one(r: std::ops::Range<usize>) -> Vec<std::ops::Range<usize>> {
+        vec![r]
+    }
+
     #[test]
     fn parses_porcelain_v2() {
         // Real output (see ADR-0005) with an added unmerged entry.
@@ -538,6 +579,52 @@ u UU N... 100644 100644 100644 100644 a b c both.txt\0\
             (s.upstream.as_deref(), s.ahead, s.behind),
             (Some("origin/main"), 2, 1)
         );
+    }
+
+    /// Stage Selected Ranges against the real `git`: one change of two staged.
+    #[test]
+    fn stages_part_of_a_file() {
+        if Command::new("git").arg("--version").output().is_err() {
+            return;
+        }
+        let base =
+            std::env::temp_dir().join(format!("verdigris-git-ranges-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let dir = base.join("sub");
+        std::fs::create_dir_all(&dir).unwrap();
+        let sh = |args: &[&str]| {
+            let out = git(&base).args(args).output().unwrap();
+            assert!(out.status.success(), "{args:?}");
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        };
+        sh(&["init", "-q"]);
+        let file = dir.join("f.txt");
+        std::fs::write(&file, "a\nb\nc\n").unwrap();
+        sh(&["add", "."]);
+        let current = "A\nb\nC\n";
+        std::fs::write(&file, current).unwrap();
+        let vcs = GitCli;
+        verdigris_application::stage_ranges(&vcs, &dir, &file, current, &one(2..3)).unwrap();
+        let staged = vcs.original(&file, Revision::Index).unwrap();
+        assert_eq!(staged.as_deref(), Some("a\nb\nC\n"));
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            current,
+            "file untouched"
+        );
+        assert!(
+            sh(&["diff", "--name-only"]).contains("sub/f.txt"),
+            "A still unstaged"
+        );
+        // Not tracked yet: staged whole.
+        let new = dir.join("new.txt");
+        std::fs::write(&new, "x\n").unwrap();
+        verdigris_application::stage_ranges(&vcs, &dir, &new, "x\n", &one(0..1)).unwrap();
+        assert_eq!(
+            vcs.original(&new, Revision::Index).unwrap().as_deref(),
+            Some("x\n")
+        );
+        let _ = std::fs::remove_dir_all(base);
     }
 
     /// Branches, publish, push, fetch, pull and discard against a real bare remote.
