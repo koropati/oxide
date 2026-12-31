@@ -47,8 +47,8 @@ Brand assets and guidelines: [docs/brand](docs/brand/README.md).
     a closing bracket typed first on a line goes back to its opener's indentation;
   - brackets: auto-closing, pair colorization, matching, Go to Bracket (Ctrl+Shift+\\);
   - highlighted occurrences of the word or selection under the cursor;
-  - Find/Replace with regular expressions (Alt+C / Alt+W / Alt+R, `$1` in replacements), Go to
-    Line, grouped undo;
+  - Find/Replace with regular expressions (Alt+C / Alt+W / Alt+R, `$1` in replacements), Find in
+    Selection (Alt+L), Preserve Case (Alt+P), Go to Line, grouped undo;
   - code folding (Ctrl+Shift+[ / ], gutter clicks, Fold All; remembered per folder), sticky scroll,
     indent guides, `editor.cursorStyle`, `editor.fontSize`, `editor.lineNumbers` (on, off,
     relative, interval) and `editor.renderWhitespace`.

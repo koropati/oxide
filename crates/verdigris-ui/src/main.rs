@@ -49,8 +49,8 @@ use verdigris_application::VersionControl as _;
 use verdigris_application::{
     Case, Close, Command, FindOptions, Highlighted, LineChange, LineCol, LineEnding, MAX_FILES,
     PathFilter, Reload, SearchHit, Workspace, child_path, copy_text, cut, detect_indentation,
-    execute, expand_replacement, find_in_document, highlight_window, quick_diff, region_at,
-    replace_in_document, replace_in_file, search, workspace_files,
+    execute, expand_replacement, find_in_document, highlight_window, preserve_case, quick_diff,
+    region_at, replace_in_document, replace_in_file, search, workspace_files,
 };
 use verdigris_application::{ChatMessage, Role, StashOp, SyncOp};
 use verdigris_application::{
@@ -189,8 +189,15 @@ struct FindWidget {
     /// Matches in the active document (char ranges) and the current one.
     found: Vec<std::ops::Range<usize>>,
     current: Option<usize>,
-    /// What `found` was computed for: tab, document version, query and options.
-    key: Option<(u64, u64, String, FindOptions)>,
+    /// Find in Selection (Alt+L): matches only inside this char range.
+    scope: Option<std::ops::Range<usize>>,
+    /// The selection when the widget opened (typing a query then moves the
+    /// selection to the matches): what Find in Selection looks in.
+    selection_at_open: Option<std::ops::Range<usize>>,
+    /// Replace keeps each match's casing (Alt+P).
+    preserve_case: bool,
+    /// What `found` was computed for: tab, document version, query, options, scope.
+    key: Option<FindKey>,
     /// The input with keyboard focus, until a click in the editor. Text inputs
     /// let Tab and the arrows through, which mustn't edit the text behind.
     focus: Option<&'static str>,
@@ -219,6 +226,8 @@ enum FindToggle {
     MatchCase,
     WholeWord,
     Regex,
+    InSelection,
+    PreserveCase,
     Replace,
 }
 
@@ -228,6 +237,8 @@ fn find_toggle_key(c: &str) -> Option<FindToggle> {
         "c" => Some(FindToggle::MatchCase),
         "w" => Some(FindToggle::WholeWord),
         "r" => Some(FindToggle::Regex),
+        "l" => Some(FindToggle::InSelection),
+        "p" => Some(FindToggle::PreserveCase),
         _ => None,
     }
 }
@@ -3155,6 +3166,27 @@ impl App {
                     FindToggle::MatchCase => find.opts.match_case ^= true,
                     FindToggle::WholeWord => find.opts.whole_word ^= true,
                     FindToggle::Regex => find.opts.regex ^= true,
+                    FindToggle::PreserveCase => find.preserve_case ^= true,
+                    FindToggle::InSelection => {
+                        find.scope = match find.scope {
+                            Some(_) => None,
+                            // The selection the widget opened on, else the current
+                            // one, else the cursor's line.
+                            None if find.selection_at_open.is_some() => {
+                                find.selection_at_open.clone()
+                            }
+                            None => self.workspace.active().and_then(|t| {
+                                let doc = t.doc();
+                                let s = doc.selections().as_slice().last()?;
+                                Some(if s.is_empty() {
+                                    let b = doc.buffer();
+                                    b.line_start(s.head)..b.line_end(s.head)
+                                } else {
+                                    s.range()
+                                })
+                            }),
+                        };
+                    }
                     FindToggle::Replace => {
                         find.replace = match find.replace {
                             Some(_) => None,
@@ -3193,6 +3225,11 @@ impl App {
                     .map(|r| {
                         let matched = buffer.slice(r.clone()).unwrap_or_default();
                         let with = expand_replacement(&matched, &find.query, find.opts, &text);
+                        let with = if find.preserve_case {
+                            preserve_case(&matched, &with)
+                        } else {
+                            with
+                        };
                         (r.clone(), with)
                     })
                     .collect();
@@ -3318,7 +3355,7 @@ impl App {
                     FindToggle::MatchCase => o.match_case ^= true,
                     FindToggle::WholeWord => o.whole_word ^= true,
                     FindToggle::Regex => o.regex ^= true,
-                    FindToggle::Replace => {}
+                    FindToggle::Replace | FindToggle::InSelection | FindToggle::PreserveCase => {}
                 }
                 self.start_search(self.search_query.clone())
             }
@@ -6829,7 +6866,12 @@ impl App {
             let text = doc.buffer().slice(s.range()).ok()?;
             (!text.is_empty() && !text.contains(['\n', '\r'])).then_some(text)
         });
+        let selected = self.workspace.active().and_then(|tab| {
+            let s = tab.doc().selections().as_slice().last()?;
+            (!s.is_empty()).then(|| s.range())
+        });
         let find = self.find.get_or_insert_with(FindWidget::default);
+        find.selection_at_open = selected;
         if let Some(seed) = seed {
             find.query = seed;
         }
@@ -6859,11 +6901,23 @@ impl App {
             return;
         };
         let doc = tab.doc();
-        let key = (tab.id(), doc.version(), find.query.clone(), find.opts);
+        let key = (
+            tab.id(),
+            doc.version(),
+            find.query.clone(),
+            find.opts,
+            find.scope.clone(),
+        );
         if find.key.as_ref() == Some(&key) {
             return;
         }
         find.found = find_in_document(doc, &find.query, find.opts);
+        // LIMIT: the scope stays at its char offsets while editing; VS Code
+        // moves it with the text.
+        if let Some(scope) = &find.scope {
+            find.found
+                .retain(|r| scope.start <= r.start && r.end <= scope.end);
+        }
         let at = doc.selections().as_slice().last().map_or(0, |s| s.start());
         let n = find.found.len();
         find.current = (n > 0).then(|| find.found.partition_point(|r| r.start < at) % n);
@@ -6930,6 +6984,11 @@ impl App {
             .unwrap_or_default();
         let replacement = find.replace.as_deref().unwrap_or_default();
         let text = expand_replacement(&matched, &find.query, find.opts, replacement);
+        let text = if find.preserve_case {
+            preserve_case(&matched, &text)
+        } else {
+            text
+        };
         let edit = self.run(Command::InsertText(text));
         Task::batch([edit, self.find_step(true)])
     }
@@ -9360,6 +9419,15 @@ const INDENT_CHOICES: [(&str, IndentChoice); 7] = [
     ),
 ];
 
+/// What the find widget's matches were computed for.
+type FindKey = (
+    u64,
+    u64,
+    String,
+    FindOptions,
+    Option<std::ops::Range<usize>>,
+);
+
 /// Selections as (anchor, head) pairs.
 type Ranges = Vec<(usize, usize)>;
 
@@ -9681,6 +9749,12 @@ fn find_view(find: &FindWidget) -> Element<'_, Message> {
             Message::FindStep(true),
             "Next Match (Enter)",
         ),
+        toggle(
+            glyph::IN_SELECTION,
+            find.scope.is_some(),
+            Message::FindToggle(FindToggle::InSelection),
+            "Find in Selection (Alt+L)",
+        ),
         toggle(glyph::CLOSE, false, Message::FindClose, "Close (Escape)"),
     ]
     .spacing(2)
@@ -9692,6 +9766,12 @@ fn find_view(find: &FindWidget) -> Element<'_, Message> {
                 input(REPLACE_INPUT_ID, "Replace", replace)
                     .on_input(Message::FindReplaceInput)
                     .on_submit(Message::FindReplaceOne),
+                toggle(
+                    glyph::PRESERVE_CASE,
+                    find.preserve_case,
+                    Message::FindToggle(FindToggle::PreserveCase),
+                    "Preserve Case (Alt+P)"
+                ),
                 toggle(
                     glyph::REPLACE,
                     false,
@@ -12691,6 +12771,30 @@ mod tests {
         let _ = app.update(Message::ReplaceAll);
         assert_eq!(text_of(&app), "1a 2b\n");
         assert_eq!(std::fs::read_to_string(dir.join("b.rs")).unwrap(), "3c\n");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn find_in_selection_and_preserve_case() {
+        let (dir, mut app, _) = split_app("findsel", &[("a.rs", "foo Foo FOO\nfoo\n")]);
+        let _ = app.run(Command::Select(vec![(0, 11)])); // the first line
+        let _ = app.update(Message::Action(Action::Replace));
+        let _ = app.update(Message::FindInput("foo".into()));
+        assert_eq!(app.find.as_ref().unwrap().found.len(), 4);
+        // Alt+L, typed into the input: only the first line's three.
+        app.modifiers = Modifiers::ALT;
+        let _ = app.update(Message::FindInput("fool".into()));
+        app.modifiers = Modifiers::empty();
+        assert_eq!(app.find.as_ref().unwrap().found.len(), 3);
+        let _ = app.update(Message::FindToggle(FindToggle::PreserveCase));
+        let _ = app.view();
+        let _ = app.update(Message::FindReplaceInput("bar".into()));
+        let _ = app.update(Message::FindReplaceAll);
+        assert_eq!(
+            text_of(&app),
+            "bar Bar BAR\nfoo\n",
+            "the second line is outside"
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 
