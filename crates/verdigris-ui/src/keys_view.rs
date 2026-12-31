@@ -14,6 +14,8 @@ pub enum Msg {
     Query(String),
     /// Row `i` was chosen: the next key press becomes its binding.
     Record(usize),
+    /// Row `i` loses its keys (a `-command` entry in keybindings.json).
+    Remove(usize),
     OpenJson,
     Close,
 }
@@ -123,11 +125,17 @@ pub fn view<'a>(state: &'a State, rows: &'a [Row]) -> Element<'a, Msg> {
             .width(Length::Fill)
             .padding([3, 6])
             .style(move |_, status| theme::flat(recording, status, theme::colors().fg));
+        let mut remove = button(text("Remove").size(12))
+            .padding([3, 6])
+            .style(|_, status| theme::flat(false, status, theme::colors().fg));
         // Only commands with a VS Code id can go into keybindings.json.
         if r.id.is_some() {
             row_button = row_button.on_press(Msg::Record(i));
+            if !r.keys.is_empty() {
+                remove = remove.on_press(Msg::Remove(i));
+            }
         }
-        list = list.push(row_button);
+        list = list.push(row![row_button, remove].align_y(Alignment::Center));
     }
     container(
         column![
