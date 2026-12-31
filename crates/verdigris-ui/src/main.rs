@@ -1124,6 +1124,8 @@ struct App {
     /// Word wrap layouts per tab: (version, width, folds, rows), rebuilt when
     /// any of those changes.
     wrap_layouts: std::cell::RefCell<HashMap<u64, WrapLayout>>,
+    /// The sticky lines' colors, for the (tab, version, lines) they were made for.
+    sticky_highlights: std::cell::RefCell<Option<StickyColors>>,
     /// Each editor group's text area width, for word wrap.
     editor_widths: HashMap<usize, f32>,
     /// View: Toggle Word Wrap (Alt+Z) flips `editor.wordWrap` for this window.
@@ -1566,6 +1568,7 @@ impl App {
             diffs: Default::default(),
             bracket_depths: Default::default(),
             wrap_layouts: Default::default(),
+            sticky_highlights: Default::default(),
             editor_widths: HashMap::new(),
             wrap_toggled: false,
             replace_text: String::new(),
@@ -8993,10 +8996,39 @@ impl App {
         if sticky.is_empty() {
             return editor;
         }
-        let pinned = editor::sticky_view(tab.doc(), &sticky, opts, move |line| {
+        let tokens = self.sticky_tokens(tab, &sticky);
+        let pinned = editor::sticky_view(tab.doc(), &sticky, &tokens, opts, move |line| {
             Message::StickyClick(group, line)
         });
         stack![editor, pinned].into()
+    }
+
+    /// Syntax colors for the sticky lines, highlighted on their own (they are
+    /// above the highlighted window) and kept while the text and lines stay.
+    fn sticky_tokens(
+        &self,
+        tab: &verdigris_application::Tab,
+        lines: &[usize],
+    ) -> Vec<Vec<(std::ops::Range<usize>, verdigris_application::TokenKind)>> {
+        let Some(path) = tab.path() else {
+            return Vec::new();
+        };
+        let key = (tab.id(), tab.doc().version(), lines.to_vec());
+        let mut cache = self.sticky_highlights.borrow_mut();
+        if let Some((k, tokens)) = cache.as_ref()
+            && *k == key
+        {
+            return tokens.clone();
+        }
+        let tokens: Vec<_> = lines
+            .iter()
+            .map(|&line| {
+                highlight_window(&self.highlighter, path, tab.doc(), line..line + 1)
+                    .map_or_else(Vec::new, |h| h.line(line).to_vec())
+            })
+            .collect();
+        *cache = Some((key, tokens.clone()));
+        tokens
     }
 
     /// The sticky lines over the editor scrolled to `top`: the blocks around
@@ -9694,6 +9726,12 @@ type FindKey = (
     String,
     FindOptions,
     Option<std::ops::Range<usize>>,
+);
+
+/// The sticky lines' syntax colors and what they were made for.
+type StickyColors = (
+    (u64, u64, Vec<usize>),
+    Vec<Vec<(std::ops::Range<usize>, verdigris_application::TokenKind)>>,
 );
 
 /// A tab's word wrap layout and what it was built for.
