@@ -56,10 +56,10 @@ use verdigris_application::{
 use verdigris_application::{ChatMessage, Role, StashOp, SyncOp};
 use verdigris_application::{
     Commit, CompletionItem, Diagnostic, DiffLine, DiffLineKind, LanguageClient as _, LanguageEvent,
-    RepoStatus, Revision, Severity, SignatureHelp, TextEdit, apply_text_edits, commit_staged,
-    next_problem, opens_region, problem_counts, problems, rank_completions, stage_ranges,
-    symbol_path, triggers_completion, unified_diff, with_changes_reverted, word_before_cursor,
-    word_completions,
+    RepoStatus, Revision, Severity, SignatureHelp, SyntaxHighlighter as _, TextEdit,
+    apply_text_edits, commit_staged, next_problem, opens_region, problem_counts, problems,
+    rank_completions, stage_ranges, symbol_path, syntax_units, triggers_completion, unified_diff,
+    with_changes_reverted, word_before_cursor, word_completions,
 };
 use verdigris_extensions::{
     IconTheme, IconThemeEntry, Settings as UserSettings, ThemeEntry, ThemeKind, ThemeSource,
@@ -4402,7 +4402,16 @@ impl App {
                     self.expand_history.clear();
                 }
                 self.expand_history.push(now);
-                let task = self.select(Command::ExpandSelection);
+                // The syntax tree's nodes join the word/string/bracket units.
+                let nodes = self
+                    .workspace
+                    .active()
+                    .and_then(|t| {
+                        let language = self.highlighter.language_for(t.path()?)?;
+                        Some(syntax_units(&self.highlighter, language, t.doc()))
+                    })
+                    .unwrap_or_default();
+                let task = self.select(Command::ExpandSelection(nodes));
                 self.expanded = Some(self.selection_ranges());
                 task
             }
@@ -13798,6 +13807,22 @@ mod tests {
         let at = selection_of(&app);
         press(&mut app, ch("u"), Modifiers::COMMAND, None);
         assert_eq!(selection_of(&app), at);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn expand_selection_follows_the_syntax_tree() {
+        let text = "fn f() {\n    let x = a + b;\n}\n";
+        let (dir, mut app, _) = split_app("smartts", &[("a.rs", text)]);
+        let at = text.find("a + b").unwrap();
+        let _ = app.run(Command::SetCursor(at));
+        let mut seen = Vec::new();
+        for _ in 0..4 {
+            let _ = app.update(Message::Action(Action::ExpandSelection));
+            let r = selection_of(&app);
+            seen.push(text[r].to_string());
+        }
+        assert_eq!(seen[..3], ["a", "a + b", "let x = a + b;"]);
         let _ = std::fs::remove_dir_all(dir);
     }
 

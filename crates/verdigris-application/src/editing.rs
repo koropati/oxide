@@ -420,16 +420,16 @@ pub(crate) fn indent_lines(doc: &mut Document, unit: &str) -> Result<()> {
 
 /// Expand Selection (Shift+Alt+Right): each selection grows to the smallest
 /// enclosing unit: the word, a string's contents then the string, a bracket
-/// pair's contents then the pair, the line's text then the line, the document.
-// LIMIT: by text, as VS Code's word-based fallback; syntax trees (tree-sitter,
-// LSP selectionRange) would add statements and blocks.
-pub(crate) fn expand_selection(doc: &mut Document) -> Result<()> {
+/// pair's contents then the pair, a syntax node from `nodes` (expression,
+/// statement, item...), the line's text then the line, the document.
+// LIMIT: no LSP selectionRange; tree-sitter nodes cover the supported languages.
+pub(crate) fn expand_selection(doc: &mut Document, nodes: &[Range<usize>]) -> Result<()> {
     let b = doc.buffer();
     let sels: Vec<Selection> = doc
         .selections()
         .iter()
         .map(|s| {
-            let r = grow(b, s.range());
+            let r = grow(b, s.range(), nodes);
             Selection::new(r.start, r.end)
         })
         .collect();
@@ -437,8 +437,8 @@ pub(crate) fn expand_selection(doc: &mut Document) -> Result<()> {
 }
 
 /// The smallest unit strictly around `r` (see `expand_selection`).
-fn grow(b: &Buffer, r: Range<usize>) -> Range<usize> {
-    let mut found: Vec<Range<usize>> = Vec::new();
+fn grow(b: &Buffer, r: Range<usize>, nodes: &[Range<usize>]) -> Range<usize> {
+    let mut found: Vec<Range<usize>> = nodes.to_vec();
     let word = b
         .word_at(r.start)
         .or_else(|| r.start.checked_sub(1).and_then(|p| b.word_at(p)));
@@ -1133,12 +1133,29 @@ mod tests {
     }
 
     #[test]
+    fn expand_selection_takes_syntax_nodes_too() {
+        // `let x = a + b;` with the nodes `a + b` and the whole statement.
+        let mut d = Document::new("fn f() {\n    let x = a + b;\n}\n");
+        let at = |s: &str| d.buffer().to_string().find(s).unwrap();
+        let (sum, stmt) = (at("a + b"), at("let"));
+        let nodes = vec![sum..sum + 5, stmt..stmt + 14];
+        execute(&mut d, Command::SetCursor(sum)).unwrap();
+        let grow = |d: &mut Document| {
+            execute(d, Command::ExpandSelection(nodes.clone())).unwrap();
+            d.selections().as_slice()[0].range()
+        };
+        assert_eq!(grow(&mut d), sum..sum + 1, "the word a");
+        assert_eq!(grow(&mut d), sum..sum + 5, "the expression");
+        assert_eq!(grow(&mut d), stmt..stmt + 14, "the statement");
+    }
+
+    #[test]
     fn expand_selection_grows_by_units() {
         let text = "    let s = f(\"hello world\", [a, b]);\nnext";
         let mut d = doc(text, &[(22, 22)]); // in "world"
         let mut steps = Vec::new();
         for _ in 0..8 {
-            execute(&mut d, Command::ExpandSelection).unwrap();
+            execute(&mut d, Command::ExpandSelection(Vec::new())).unwrap();
             let r = d.selections().as_slice()[0].range();
             steps.push(d.buffer().slice(r).unwrap());
         }
@@ -1157,7 +1174,7 @@ mod tests {
         );
         // From inside brackets with no word at the cursor.
         let mut d = doc("[ a ]", &[(1, 1)]);
-        execute(&mut d, Command::ExpandSelection).unwrap();
+        execute(&mut d, Command::ExpandSelection(Vec::new())).unwrap();
         assert_eq!(d.selections().as_slice()[0].range(), 1..4);
     }
 

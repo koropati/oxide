@@ -54,6 +54,21 @@ pub struct TreeSitter {
     highlighter: RefCell<Option<Highlighter>>,
 }
 
+/// The tree-sitter grammar of a language id.
+fn grammar(language: &str) -> Option<tree_sitter::Language> {
+    Some(match language {
+        "rust" => tree_sitter_rust::LANGUAGE.into(),
+        "toml" => tree_sitter_toml_ng::LANGUAGE.into(),
+        "json" => tree_sitter_json::LANGUAGE.into(),
+        "python" => tree_sitter_python::LANGUAGE.into(),
+        "javascript" => tree_sitter_javascript::LANGUAGE.into(),
+        "typescript" => tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
+        "tsx" => tree_sitter_typescript::LANGUAGE_TSX.into(),
+        "bash" => tree_sitter_bash::LANGUAGE.into(),
+        _ => return None,
+    })
+}
+
 fn config(language: &str) -> Option<HighlightConfiguration> {
     let js = tree_sitter_javascript::HIGHLIGHT_QUERY;
     let ts = tree_sitter_typescript::HIGHLIGHTS_QUERY;
@@ -103,6 +118,33 @@ fn config(language: &str) -> Option<HighlightConfiguration> {
 }
 
 impl SyntaxHighlighter for TreeSitter {
+    // A fresh parse per call: Expand Selection is a key press, not a frame.
+    fn enclosing(
+        &self,
+        language: &str,
+        text: &str,
+        around: std::ops::Range<usize>,
+    ) -> Vec<std::ops::Range<usize>> {
+        let mut parser = tree_sitter::Parser::new();
+        let Some(tree) = grammar(language)
+            .filter(|g| parser.set_language(g).is_ok())
+            .and_then(|_| parser.parse(text, None))
+        else {
+            return Vec::new();
+        };
+        let mut node = tree
+            .root_node()
+            .named_descendant_for_byte_range(around.start, around.end);
+        let mut out: Vec<std::ops::Range<usize>> = Vec::new();
+        while let Some(n) = node {
+            if out.last() != Some(&n.byte_range()) {
+                out.push(n.byte_range());
+            }
+            node = n.parent();
+        }
+        out
+    }
+
     fn language_for(&self, path: &Path) -> Option<&'static str> {
         let ext = path.extension()?.to_str()?.to_ascii_lowercase();
         LANGUAGES
@@ -178,6 +220,21 @@ mod tests {
                 "{id} query failed to compile against its grammar"
             );
         }
+    }
+
+    #[test]
+    fn enclosing_nodes_innermost_first() {
+        let text = "fn f() { let x = a + b; }";
+        let at = text.find("a + b").unwrap();
+        let found = TreeSitter::default().enclosing("rust", text, at..at);
+        let texts: Vec<&str> = found.iter().map(|r| &text[r.clone()]).collect();
+        assert_eq!(texts[..3], ["a", "a + b", "let x = a + b;"]);
+        assert_eq!(texts.last(), Some(&text), "up to the file");
+        assert!(
+            TreeSitter::default()
+                .enclosing("cobol", text, 0..0)
+                .is_empty()
+        );
     }
 
     #[test]

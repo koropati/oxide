@@ -69,7 +69,7 @@ Legenda: ✅ selesai · ⏳ berikutnya · ☐ belum
 - ✅ Sticky scroll berwarna sintaks: baris yang dipin di-highlight sendiri (jendela kecil per baris) dan di-cache per versi dan set baris
 - ✅ Sticky scroll dari simbol language server (model `outlineModel` bawaan VS Code): baris nama simbol yang badannya melewati baris teratas; tanpa server tetap dari indentasi
 - ✅ Indent Line / Outdent Line (Ctrl+] / Ctrl+[, menu Edit) untuk baris terpilih dengan atau tanpa seleksi; Trigger Parameter Hints (Ctrl+Shift+Space) meminta signature help; Ctrl+Space hanya tanpa Shift
-- ✅ Expand/Shrink Selection (Shift+Alt+→/←, Ctrl+Shift+Cmd di macOS, menu Selection): kata → isi string → string → isi bracket → bracket → teks baris → baris → dokumen; Shrink kembali lewat riwayat selama seleksi tidak berubah
+- ✅ Expand/Shrink Selection (Shift+Alt+→/←, Ctrl+Shift+Cmd di macOS, menu Selection): kata → isi string → string → isi bracket → bracket → teks baris → baris → dokumen; Shrink kembali lewat riwayat selama seleksi tidak berubah; node sintaks tree-sitter (ekspresi, statement, item) ikut jadi langkah untuk bahasa yang didukung
 - ✅ Cursor Undo (Ctrl+U, menu Selection, `cursorUndo`): kembali ke posisi kursor sebelumnya selama teks tidak berubah (50 langkah); Cursor Redo (Ctrl+Shift+U, `cursorRedo`) maju lagi sampai kursor dipindah sendiri
 - ✅ Seleksi kolom (Shift+Alt+drag) seperti VS Code: satu seleksi per baris pada kolom visual yang sama (tab 4 sel), baris yang lebih pendek mendapat kursor di ujungnya
 - ✅ Column Selection Mode (menu Selection, palette, item status bar "Column Selection"): Shift+panah menumbuhkan seleksi kotak per baris/kolom, drag biasa memilih kotak
