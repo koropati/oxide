@@ -43,7 +43,7 @@ Brand assets and guidelines: [docs/brand](docs/brand/README.md).
     below/above (Ctrl+Enter / Ctrl+Shift+Enter), sort, join, upper/lower/title case;
   - indentation detected per file (tabs or spaces, and how many), changeable from the status bar
     with Convert Indentation; line endings switchable there (LF/CRLF);
-  - Enter keeps the indentation, indents after `{`, `(`, `[` and `:`, and opens `{}` onto its own lines;
+  - Enter keeps the indentation, indents after `{`, `(`, `[` and `:`, opens `{}` onto its own lines, and continues `///`, `//!` and `/** */` comments;
     a closing bracket typed first on a line goes back to its opener's indentation;
   - brackets: auto-closing, pair colorization, matching, Go to Bracket (Ctrl+Shift+\\);
   - highlighted occurrences of the word or selection under the cursor;
