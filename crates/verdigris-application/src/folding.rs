@@ -37,6 +37,26 @@ pub fn region_at(doc: &Document, line: usize) -> Option<(usize, usize)> {
     }
 }
 
+/// Whether `line` opens a region, without finding where it ends: cheap
+/// enough to ask for every visible line (the gutter's chevrons).
+pub fn opens_region(doc: &Document, line: usize) -> bool {
+    let b = doc.buffer();
+    match doc.fold_regions() {
+        Some(given) => given
+            .binary_search_by_key(&line, |&(first, _)| first)
+            .is_ok_and(|i| given[i].1 < b.len_lines()),
+        None => {
+            let Some(indent) = b.indent(line, TAB) else {
+                return false;
+            };
+            // The next line with text, within reach (a long blank run ends it).
+            (line + 1..b.len_lines().min(line + 1000))
+                .find_map(|l| b.indent(l, TAB))
+                .is_some_and(|next| next > indent)
+        }
+    }
+}
+
 /// Every indentation region in one pass over the lines.
 fn indent_regions(b: &Buffer) -> Vec<(usize, usize)> {
     let mut out = Vec::new();
@@ -243,6 +263,9 @@ mod tests {
             "its closing brace stays out"
         );
         assert_eq!(indent_region_at(&b, 2), None);
+        let d = Document::new(CODE);
+        let opening: Vec<usize> = (0..9).filter(|&l| opens_region(&d, l)).collect();
+        assert_eq!(opening, [0, 1], "as indent_regions has them");
         assert_eq!(indent_region_at(&b, 8), None);
         assert!(indent_regions(&Buffer::from_text("")).is_empty());
         // Tabs and a region running to the end of the text.
@@ -314,6 +337,7 @@ mod tests {
         assert_eq!(hidden(&d), vec![(1..3)]);
         execute(&mut d, Command::FoldAll).unwrap();
         assert_eq!(hidden(&d), [1..3, 4..5]);
+        assert!(opens_region(&d, 0) && !opens_region(&d, 1) && opens_region(&d, 3));
         // Without them, indentation decides again.
         execute(&mut d, Command::SetFoldRegions(None)).unwrap();
         assert_eq!(regions(&d), [(3, 4)]);

@@ -249,6 +249,9 @@ pub struct Marks<'m> {
     /// Bracket pair colorization: the nesting depth at the start of each line
     /// from the first (see `Buffer::line_bracket_depths`); `None` when off.
     pub bracket_depths: Option<(usize, &'m [u32])>,
+    /// `editor.showFoldingControls`: the lines that open a foldable region
+    /// (sorted) get a chevron; empty shows only folded ones, `None` none.
+    pub foldable: Option<&'m [usize]>,
 }
 
 /// Colors of the brackets on a line (by char index), from the depth at its
@@ -894,6 +897,7 @@ pub fn view<'a, M: Clone + 'a>(
         found,
         current: current_match,
         bracket_depths,
+        foldable,
     } = marks;
     let Events {
         id: scroll_id,
@@ -960,13 +964,20 @@ pub fn view<'a, M: Clone + 'a>(
                 };
                 let folded = rows.folded(line);
                 let change = change_at(changes, line, lines).filter(|_| first_row);
-                let number: Element<'a, M> = match (change, folded && first_row) {
-                    (None, false) => code(format!("{label:>gutter$}    "), opts)
+                let chevron = match foldable {
+                    Some(_) if folded && first_row => Some(theme::glyph::CHEVRON_RIGHT),
+                    Some(open) if first_row && open.binary_search(&line).is_ok() => {
+                        Some(theme::glyph::CHEVRON_DOWN)
+                    }
+                    _ => None,
+                };
+                let number: Element<'a, M> = match (change, chevron) {
+                    (None, None) => code(format!("{label:>gutter$}    "), opts)
                         .color(color)
                         .into(),
                     // The bar and the fold chevron sit in the padding, so the gutter
                     // keeps its width.
-                    (kind, folded) => {
+                    (kind, chevron) => {
                         let bar: Element<'a, M> = match kind {
                             Some(kind) => {
                                 let deleted = kind == LineChangeKind::Deleted;
@@ -980,12 +991,11 @@ pub fn view<'a, M: Clone + 'a>(
                             }
                             None => Space::new().width(3).into(),
                         };
-                        let chevron: Element<'a, M> = if folded {
-                            theme::icon(theme::glyph::CHEVRON_RIGHT, opts.font_size)
+                        let chevron: Element<'a, M> = match chevron {
+                            Some(glyph) => theme::icon(glyph, opts.font_size)
                                 .color(colors.line_number)
-                                .into()
-                        } else {
-                            Space::new().width(0).into()
+                                .into(),
+                            None => Space::new().width(0).into(),
                         };
                         // Fixed width, not a `stack` over spaces: stack layers lose
                         // their content inside the scrolled view on the CPU renderer.

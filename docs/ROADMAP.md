@@ -64,7 +64,8 @@ Legenda: ✅ selesai · ⏳ berikutnya · ☐ belum
 - ✅ Code folding seperti VS Code (berbasis indentasi, fallback VS Code tanpa folding provider): Fold (Ctrl+Shift+[) dan Unfold (Ctrl+Shift+]) di kursor, klik gutter untuk fold/unfold, Fold All/Unfold All; chevron di gutter dan placeholder `⋯` di baris yang dilipat; lipatan disimpan di `Document` dan ikut setiap edit, undo, redo; kursor yang masuk ke lipatan membukanya; klik, caret, scroll, sticky scroll, highlight memakai pemetaan baris↔row
 - ✅ Folding: panah atas/bawah melompati lipatan (tidak membukanya) seperti VS Code; lipatan file terbuka disimpan di sesi folder dan kembali saat dibuka lagi
 - ✅ Folding range dari language server (`textDocument/foldingRange`, `lineFoldingOnly`): diminta tiap file aktif atau teksnya berubah (satu request sekaligus), menggantikan indentasi untuk Fold, klik gutter, Fold All (mis. blok komentar, `#region`); tanpa server atau tanpa jawaban kembali ke indentasi; diuji dengan clangd sungguhan
-- ☐ Folding lanjutan: chevron saat hover, rentang LSP dipetakan lewat edit sebelum jawaban berikutnya
+- ✅ `editor.showFoldingControls`: "always" memberi chevron di setiap baris yang bisa dilipat (dicek per baris terlihat, O(1): baris teks berikutnya lebih menjorok, atau rentang server), "mouseover" (default) hanya baris terlipat, "never" tanpa chevron; biaya ketik sama dengan tanpa chevron
+- ☐ Folding lanjutan: chevron saat hover (butuh redraw saat pointer bergerak di gutter), rentang LSP dipetakan lewat edit sebelum jawaban berikutnya
 - ✅ Sticky scroll berwarna sintaks: baris yang dipin di-highlight sendiri (jendela kecil per baris) dan di-cache per versi dan set baris
 - ☐ Sticky scroll lanjutan: folding range dari language server
 - ✅ Indent Line / Outdent Line (Ctrl+] / Ctrl+[, menu Edit) untuk baris terpilih dengan atau tanpa seleksi; Trigger Parameter Hints (Ctrl+Shift+Space) meminta signature help; Ctrl+Space hanya tanpa Shift

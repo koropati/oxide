@@ -109,6 +109,14 @@ pub const DEFS: &[Def] = &[
         default: Fallback::Bool(false),
     },
     Def {
+        key: "editor.showFoldingControls",
+        category: "Text Editor",
+        title: "Show Folding Controls",
+        description: "When the chevrons in the gutter show: on every line that can fold, or only on folded ones (mouseover), or never.",
+        kind: Kind::Choice(&["always", "never", "mouseover"]),
+        default: Fallback::Text("mouseover"),
+    },
+    Def {
         key: "editor.stickyScroll.enabled",
         category: "Text Editor",
         title: "Sticky Scroll",
@@ -387,10 +395,21 @@ pub struct Prefs {
     pub hot_exit: bool,
     pub format_on_save: bool,
     pub sticky_scroll: bool,
+    pub folding_controls: FoldingControls,
     pub word_suggestions: bool,
     pub detect_indentation: bool,
     pub word_wrap: WordWrap,
     pub word_wrap_column: usize,
+}
+
+/// `editor.showFoldingControls`.
+// LIMIT: "mouseover" shows the folded lines' chevrons only: showing the rest
+// on hover would redraw the editor as the pointer moves over the gutter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FoldingControls {
+    Always,
+    MouseOver,
+    Never,
 }
 
 impl std::default::Default for Prefs {
@@ -435,6 +454,11 @@ impl Prefs {
             hot_exit: text("files.hotExit") != "off",
             format_on_save: flag("editor.formatOnSave"),
             sticky_scroll: flag("editor.stickyScroll.enabled"),
+            folding_controls: match text("editor.showFoldingControls").as_str() {
+                "always" => FoldingControls::Always,
+                "never" => FoldingControls::Never,
+                _ => FoldingControls::MouseOver,
+            },
             word_suggestions: text("editor.wordBasedSuggestions") != "off",
             detect_indentation: flag("editor.detectIndentation"),
             word_wrap: match text("editor.wordWrap").as_str() {
