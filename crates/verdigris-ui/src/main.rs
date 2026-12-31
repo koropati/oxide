@@ -1544,6 +1544,8 @@ enum Message {
     DropOn(PathBuf),
     /// The answer to "move this there?" after a drop.
     ConfirmMove(bool),
+    /// The answer to "discard these changes?".
+    ConfirmDiscard(bool),
     /// Show a file or folder in the Explorer, its folders opened (a breadcrumb click).
     Reveal(PathBuf),
     /// A paste in the Explorer finished: (what, cut, where it went).
@@ -2413,6 +2415,7 @@ impl App {
                     && self.corner.take().is_none()
                     && self.context_menu.take().is_none()
                     && self.pending_move.take().is_none()
+                    && self.confirm_discard.take().is_none()
                     && self.find.take().is_none()
                 {
                     self.diff = None;
@@ -2988,21 +2991,15 @@ impl App {
                 }
                 Task::none()
             }
+            // Asked first, as VS Code's dialog does; the answer comes as ConfirmDiscard.
             Message::Discard(paths) => {
-                if self.confirm_discard.as_ref() != Some(&paths) {
-                    let what = match paths.as_slice() {
-                        [one] => one
-                            .file_name()
-                            .map_or_else(String::new, |n| n.to_string_lossy().into_owned()),
-                        many => format!("{} files", many.len()),
-                    };
-                    self.log(format!(
-                        "Discard changes in {what}? Click Discard again to confirm; this can't be undone."
-                    ));
-                    self.confirm_discard = Some(paths);
+                self.confirm_discard = Some(paths);
+                Task::none()
+            }
+            Message::ConfirmDiscard(yes) => {
+                let Some(paths) = self.confirm_discard.take().filter(|_| yes) else {
                     return Task::none();
-                }
-                self.confirm_discard = None;
+                };
                 let status = self.repo.clone().unwrap_or_default();
                 self.git_task(move |root| {
                     verdigris_application::discard_changes(&GitCli, &root, &status, &paths)
@@ -3262,6 +3259,10 @@ impl App {
                 text,
                 ..
             }) => {
+                // Discarding takes a click on Discard: no key confirms it.
+                if self.confirm_discard.is_some() {
+                    return Task::none();
+                }
                 // A drop waits for its confirmation: Enter moves.
                 if self.pending_move.is_some() {
                     if key == Key::Named(Named::Enter) {
@@ -8052,6 +8053,20 @@ impl App {
                 .on_input(Message::OpenPathInput)
                 .on_submit(Message::OpenPathSubmit);
             return prompt_overlay(base, title, input);
+        }
+        if let Some(paths) = &self.confirm_discard {
+            let question = match paths.as_slice() {
+                [one] => format!(
+                    "Are you sure you want to discard changes in '{}'? This is IRREVERSIBLE!",
+                    one.file_name()
+                        .map_or_else(String::new, |n| n.to_string_lossy().into_owned())
+                ),
+                many => format!(
+                    "Are you sure you want to discard ALL changes in {} files? This is IRREVERSIBLE!",
+                    many.len()
+                ),
+            };
+            return confirm_overlay(base, question, "Discard", Message::ConfirmDiscard);
         }
         if let Some((from, dir)) = &self.pending_move {
             let name = |p: &Path| {
@@ -14583,16 +14598,16 @@ mod tests {
         let _ = app.update(Message::GitRemoteDone("push", Err("rejected".into())));
         assert!(app.message.contains("push failed: rejected"));
 
-        // Discard asks first; the same click again goes ahead.
+        // Discard asks first: Escape (or Cancel) keeps the changes, Discard goes ahead.
         let _ = app.update(Message::Action(Action::GitDiscardAll));
         assert_eq!(app.confirm_discard, Some(vec![root.join("a.rs")]));
-        assert!(
-            app.message.contains("Click Discard again"),
-            "{}",
-            app.message
-        );
         let _ = app.view();
-        let _ = app.update(Message::Discard(vec![root.join("a.rs")]));
+        press(&mut app, Key::Named(Named::Enter), Modifiers::empty(), None);
+        assert!(app.confirm_discard.is_some(), "no key discards");
+        let _ = app.update(Message::Escape);
+        assert_eq!(app.confirm_discard, None);
+        let _ = app.update(Message::Action(Action::GitDiscardAll));
+        let _ = app.update(Message::ConfirmDiscard(true));
         assert_eq!(app.confirm_discard, None);
 
         // Changes view: side by side by default, inline on request.
