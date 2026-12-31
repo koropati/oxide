@@ -51,7 +51,7 @@ Brand assets and guidelines: [docs/brand](docs/brand/README.md).
     Selection (Alt+L), Preserve Case (Alt+P), history for the query and the replacement (Up/Down), Go to Line, grouped undo;
   - word wrap (Alt+Z, `editor.wordWrap`: on, wordWrapColumn, bounded), with Up/Down moving by the
     rows on screen;
-  - code folding (Ctrl+Shift+[ / ], gutter clicks, Fold All; by the language server's folding ranges, else by indentation; remembered per folder), sticky scroll
+  - code folding (Ctrl+Shift+[ / ], gutter clicks, Fold All; by the language server's folding ranges, else by indentation; chevrons with `editor.showFoldingControls`; remembered per folder), sticky scroll
     (in syntax colors),
     indent guides, `editor.cursorStyle`, `editor.fontSize`, `editor.lineNumbers` (on, off,
     relative, interval) and `editor.renderWhitespace`.

@@ -57,8 +57,9 @@ use verdigris_application::{ChatMessage, Role, StashOp, SyncOp};
 use verdigris_application::{
     Commit, CompletionItem, Diagnostic, DiffLine, DiffLineKind, LanguageClient as _, LanguageEvent,
     RepoStatus, Revision, Severity, SignatureHelp, TextEdit, apply_text_edits, commit_staged,
-    next_problem, problem_counts, problems, rank_completions, stage_ranges, symbol_path,
-    triggers_completion, unified_diff, with_changes_reverted, word_before_cursor, word_completions,
+    next_problem, opens_region, problem_counts, problems, rank_completions, stage_ranges,
+    symbol_path, triggers_completion, unified_diff, with_changes_reverted, word_before_cursor,
+    word_completions,
 };
 use verdigris_extensions::{
     IconTheme, IconThemeEntry, Settings as UserSettings, ThemeEntry, ThemeKind, ThemeSource,
@@ -9439,6 +9440,18 @@ impl App {
     /// counted from the top once per version and extended as it scrolls down.
     // LIMIT: off past 5M chars, and an edit rescans from the top to the view;
     // restart from the edited line to make that proportional to the edit.
+    /// The visible lines that open a foldable region, when every one shows a
+    /// chevron (`editor.showFoldingControls: always`).
+    fn foldable_for(&self, tab: &verdigris_application::Tab, top: f32, height: f32) -> Vec<usize> {
+        if self.prefs.folding_controls != prefs::FoldingControls::Always {
+            return Vec::new();
+        }
+        let doc = tab.doc();
+        self.visible_lines(tab, top, height)
+            .filter(|&line| opens_region(doc, line))
+            .collect()
+    }
+
     fn depths_for(
         &self,
         tab: &verdigris_application::Tab,
@@ -9670,6 +9683,7 @@ impl App {
                 .map_or((0.0, self.height), |g| (g.top, g.height.max(self.height)))
         };
         let depths = self.depths_for(tab, top, height);
+        let foldable = self.foldable_for(tab, top, height);
         let opts = self.editor_options();
         let rows = self.rows_in(tab, group);
         let editor = editor::view(
@@ -9689,6 +9703,10 @@ impl App {
                     .map_or(&[], |f| f.found.as_slice()),
                 current: self.find.as_ref().and_then(|f| f.current),
                 bracket_depths: depths.as_ref().map(|(first, d)| (*first, d.as_slice())),
+                foldable: match self.prefs.folding_controls {
+                    prefs::FoldingControls::Never => None,
+                    _ => Some(&foldable),
+                },
             },
             self.editor_options(),
             top,
@@ -12647,6 +12665,24 @@ mod tests {
         let _ = app.run(Command::InsertText("x".into()));
         assert!(app.outline_request.is_none());
         let _ = app.view();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn folding_controls_always_marks_every_foldable_line() {
+        let text = "fn a() {\n    if x {\n        y;\n    }\n}\n";
+        let (dir, mut app, _) = split_app("foldctl", &[("a.rs", text)]);
+        let lines = |app: &App| {
+            let t = app.workspace.active().unwrap();
+            app.foldable_for(t, 0.0, 400.0)
+        };
+        assert!(lines(&app).is_empty(), "mouseover: folded ones only");
+        app.prefs.folding_controls = prefs::FoldingControls::Always;
+        assert_eq!(lines(&app), [0, 1]);
+        let _ = app.view();
+        let _ = app.run(Command::SetCursor(0));
+        let _ = app.run(Command::InsertText("\n".into()));
+        assert_eq!(lines(&app), [1, 2], "follows the text");
         let _ = std::fs::remove_dir_all(dir);
     }
 
