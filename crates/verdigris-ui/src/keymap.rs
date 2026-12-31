@@ -202,6 +202,7 @@ const COMMANDS: &[(&str, Action)] = &[
     ),
     ("workbench.action.terminal.new", Action::NewTerminal),
     ("workbench.action.terminal.kill", Action::KillTerminal),
+    ("workbench.action.terminal.split", Action::SplitTerminal),
     ("workbench.view.explorer", Action::ShowExplorer),
     ("workbench.view.search", Action::ShowSearch),
     ("workbench.action.findInFiles", Action::ShowSearch),

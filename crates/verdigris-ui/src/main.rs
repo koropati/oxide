@@ -331,7 +331,10 @@ enum Secondary {
 /// secondary side bar.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Pane {
+    /// The panel's active terminal.
     Panel,
+    /// The terminal split beside it (Split Terminal).
+    PanelSplit,
     Claude,
 }
 
@@ -463,6 +466,7 @@ enum Action {
     QuickFix,
     FindReferences,
     NewTerminal,
+    SplitTerminal,
     KillTerminal,
     GitCheckout,
     GitCreateBranch,
@@ -509,6 +513,12 @@ const CURSOR_BELOW: &str = if cfg!(target_os = "windows") {
     "Cmd+Alt+Down"
 } else {
     "Shift+Alt+Down"
+};
+
+const SPLIT_TERMINAL_KEYS: &str = if cfg!(target_os = "macos") {
+    "Cmd+\\"
+} else {
+    "Ctrl+Shift+5"
 };
 
 const EXPAND_KEYS: &str = if cfg!(target_os = "macos") {
@@ -717,6 +727,7 @@ fn menu_items(menu: Menu) -> &'static [(&'static str, &'static str, Action)] {
             ("Open with System App", "", Action::OpenExternally),
             ("Terminal", "Ctrl+`", Action::ToggleTerminal),
             ("New Terminal", "Ctrl+Shift+`", Action::NewTerminal),
+            ("Split Terminal", SPLIT_TERMINAL_KEYS, Action::SplitTerminal),
             ("Kill Terminal", "", Action::KillTerminal),
         ],
         Menu::Go => &[
@@ -890,6 +901,8 @@ fn shortcut_action(key: &Key, m: Modifiers) -> Option<Action> {
             match (c.to_lowercase().as_str(), m.shift()) {
                 ("n", false) => Some(Action::NewFile),
                 ("n", true) => Some(Action::NewWindow),
+                // Split Terminal: Ctrl+Shift+5 (Shift may turn 5 into %).
+                ("5" | "%", true) if !cfg!(target_os = "macos") => Some(Action::SplitTerminal),
                 ("t", true) => Some(Action::ReopenClosedEditor),
                 ("o", false) => Some(Action::OpenFile),
                 ("r", false) => Some(Action::OpenRecent),
@@ -1056,6 +1069,10 @@ struct App {
     /// The panel's terminals (never empty; an unstarted one has no `term`).
     panel_terms: Vec<TermPane>,
     panel_active: usize,
+    /// Split Terminal: the terminal shown beside the active one (an index into
+    /// `panel_terms`).
+    // LIMIT: two terminals side by side at most; VS Code splits further.
+    panel_split: Option<usize>,
     /// Terminals started so far: the next spawn's id.
     term_spawns: u64,
     claude_term: TermPane,
@@ -1500,6 +1517,7 @@ impl App {
                 ..TermPane::default()
             }],
             panel_active: 0,
+            panel_split: None,
             term_spawns: 0,
             claude_term: TermPane {
                 grid: (40, 60),
@@ -2388,8 +2406,20 @@ impl App {
             Message::TerminalArea(pane, size) => {
                 let grid = term_view::grid(size.width, size.height, self.char_width);
                 // Panel terminals share the panel: hidden ones follow its size too.
+                let split = self.panel_split;
                 let panes: Vec<&mut TermPane> = match pane {
-                    Pane::Panel => self.panel_terms.iter_mut().collect(),
+                    // All but the split one, which has its own half.
+                    Pane::Panel => self
+                        .panel_terms
+                        .iter_mut()
+                        .enumerate()
+                        .filter(|(i, _)| Some(*i) != split)
+                        .map(|(_, t)| t)
+                        .collect(),
+                    Pane::PanelSplit => split
+                        .and_then(|i| self.panel_terms.get_mut(i))
+                        .into_iter()
+                        .collect(),
                     Pane::Claude => vec![&mut self.claude_term],
                 };
                 let mut failed = None;
@@ -2440,6 +2470,10 @@ impl App {
             }
             Message::SelectTerminal(n) => {
                 if n < self.panel_terms.len() {
+                    // Picking the split one swaps the two halves.
+                    if self.panel_split == Some(n) {
+                        self.panel_split = Some(self.panel_active);
+                    }
                     self.panel_active = n;
                 }
                 self.show_panel(PanelTab::Terminal);
@@ -3816,11 +3850,41 @@ impl App {
                 self.focus_pane = Some(Pane::Panel);
                 self.ensure_terminal(Pane::Panel)
             }
+            Action::SplitTerminal => {
+                if self.panel_split.is_none() {
+                    let grid = self.pane(Pane::Panel).map_or((24, 80), |t| t.grid);
+                    self.panel_terms.push(TermPane {
+                        grid: (grid.0, (grid.1 / 2).max(10)),
+                        ..TermPane::default()
+                    });
+                    self.panel_split = Some(self.panel_terms.len() - 1);
+                }
+                self.show_panel(PanelTab::Terminal);
+                self.focus_pane = Some(Pane::PanelSplit);
+                Task::batch([
+                    self.ensure_terminal(Pane::Panel),
+                    self.ensure_terminal(Pane::PanelSplit),
+                ])
+            }
             Action::KillTerminal => {
-                // Dropping a terminal kills its shell.
-                let i = self
-                    .panel_active
-                    .min(self.panel_terms.len().saturating_sub(1));
+                // Dropping a terminal kills its shell: the focused one of a split.
+                let killing_split = self.focus_pane == Some(Pane::PanelSplit);
+                let i = match (killing_split, self.panel_split) {
+                    (true, Some(split)) => split,
+                    _ => self
+                        .panel_active
+                        .min(self.panel_terms.len().saturating_sub(1)),
+                };
+                // Whichever half goes, the other stays as the active terminal.
+                if let Some(split) = self.panel_split.take() {
+                    let other = if i == split { self.panel_active } else { split };
+                    self.panel_active = if other > i { other - 1 } else { other };
+                    self.focus_pane = Some(Pane::Panel);
+                    if i < self.panel_terms.len() {
+                        self.panel_terms.remove(i);
+                    }
+                    return Task::none();
+                }
                 if i < self.panel_terms.len() {
                     let gone = self.panel_terms.remove(i);
                     if self.panel_terms.is_empty() {
@@ -4334,7 +4398,11 @@ impl App {
     /// The pane's terminal: for the panel, the one shown.
     fn pane_mut(&mut self, pane: Pane) -> &mut TermPane {
         match pane {
-            Pane::Panel => {
+            Pane::PanelSplit if self.panel_split.is_some_and(|i| i < self.panel_terms.len()) => {
+                let i = self.panel_split.unwrap_or_default();
+                &mut self.panel_terms[i]
+            }
+            Pane::Panel | Pane::PanelSplit => {
                 if self.panel_terms.is_empty() {
                     self.panel_terms.push(TermPane::default());
                 }
@@ -4347,6 +4415,7 @@ impl App {
 
     fn pane(&self, pane: Pane) -> Option<&TermPane> {
         match pane {
+            Pane::PanelSplit => self.panel_terms.get(self.panel_split?),
             Pane::Panel => self
                 .panel_terms
                 .get(self.panel_active)
@@ -4362,7 +4431,7 @@ impl App {
     /// The terminal that spawn `id` started, wherever it is.
     fn pane_by_id(&mut self, pane: Pane, id: u64) -> Option<&mut TermPane> {
         match pane {
-            Pane::Panel => self.panel_terms.iter_mut().find(|t| t.id == id),
+            Pane::Panel | Pane::PanelSplit => self.panel_terms.iter_mut().find(|t| t.id == id),
             Pane::Claude => Some(&mut self.claude_term).filter(|t| t.id == id),
         }
     }
@@ -4385,6 +4454,13 @@ impl App {
         }
         match self.focus_pane? {
             Pane::Panel if self.panel && self.panel_tab == PanelTab::Terminal => Some(Pane::Panel),
+            Pane::PanelSplit
+                if self.panel
+                    && self.panel_tab == PanelTab::Terminal
+                    && self.panel_split.is_some() =>
+            {
+                Some(Pane::PanelSplit)
+            }
             Pane::Claude
                 if self.secondary
                     && self.secondary_view == Secondary::Claude
@@ -4412,7 +4488,7 @@ impl App {
             return Task::none();
         }
         let program = match pane {
-            Pane::Panel => self.config.shell.clone(),
+            Pane::Panel | Pane::PanelSplit => self.config.shell.clone(),
             Pane::Claude => match self.claude_program() {
                 Some(claude) => {
                     self.claude_missing = false;
@@ -4455,7 +4531,12 @@ impl App {
         m: Modifiers,
         text: Option<&str>,
     ) -> Task<Message> {
-        if let Some(action) = shortcut_action(key, m)
+        // macOS: Cmd+\ splits the terminal it is pressed in, as in VS Code.
+        let action = shortcut_action(key, m).map(|a| match a {
+            Action::SplitRight if cfg!(target_os = "macos") => Action::SplitTerminal,
+            a => a,
+        });
+        if let Some(action) = action
             && matches!(
                 action,
                 Action::QuickOpen
@@ -4472,6 +4553,8 @@ impl App {
                     | Action::NextTab
                     | Action::PrevTab
                     | Action::NewTerminal
+                    | Action::SplitTerminal
+                    | Action::KillTerminal
             )
         {
             return self.perform(action);
@@ -8853,6 +8936,14 @@ impl App {
                 .height(Length::Fill)
                 .width(Length::Fill)
                 .into(),
+            PanelTab::Terminal if self.panel_split.is_some() => row![
+                self.terminal_view(Pane::Panel),
+                container(Space::new().width(1).height(Length::Fill))
+                    .style(|_| theme::filled(theme::colors().border)),
+                self.terminal_view(Pane::PanelSplit),
+            ]
+            .spacing(6)
+            .into(),
             PanelTab::Terminal => self.terminal_view(Pane::Panel),
         };
         let part = container(column![header, body].spacing(6))
@@ -8890,6 +8981,10 @@ impl App {
                 format!("New Terminal ({})", shortcut_label("Ctrl+Shift+`")),
             ))
             .push(tip_button(
+                icon_button(glyph::SPLIT, false, Message::Action(Action::SplitTerminal)),
+                format!("Split Terminal ({SPLIT_TERMINAL_KEYS})"),
+            ))
+            .push(tip_button(
                 icon_button(glyph::TRASH, false, Message::Action(Action::KillTerminal)),
                 "Kill Terminal".into(),
             ))
@@ -8899,7 +8994,9 @@ impl App {
     fn terminal_view(&self, pane: Pane) -> Element<'_, Message> {
         let focused = self.focus_pane == Some(pane);
         let ended = match pane {
-            Pane::Panel => "The terminal process exited. Press any key to start a new one.",
+            Pane::Panel | Pane::PanelSplit => {
+                "The terminal process exited. Press any key to start a new one."
+            }
             Pane::Claude => "Claude Code exited. Press any key to start it again.",
         };
         let body: Element<'_, Message> = match self.pane_term(pane) {
@@ -13194,6 +13291,66 @@ mod tests {
         app.sidebar = true;
         app.market.query = "claude".into();
         let _ = app.view();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn split_terminal_side_by_side() {
+        let mut app = app();
+        let _ = app.update(Message::Action(Action::NewTerminal));
+        press(
+            &mut app,
+            Key::Character("%".into()),
+            Modifiers::CTRL | Modifiers::SHIFT,
+            None,
+        );
+        if cfg!(target_os = "macos") {
+            let _ = app.update(Message::Action(Action::SplitTerminal));
+        }
+        assert_eq!((app.panel_terms.len(), app.panel_split), (2, Some(1)));
+        assert_eq!(app.focus_pane, Some(Pane::PanelSplit));
+        assert!(app.pane_term(Pane::Panel).is_some() && app.pane_term(Pane::PanelSplit).is_some());
+        let _ = app.view();
+        // Each half has its own size and output.
+        let _ = app.update(Message::TerminalArea(
+            Pane::PanelSplit,
+            iced::Size::new(300.0, 200.0),
+        ));
+        let _ = app.update(Message::TerminalArea(
+            Pane::Panel,
+            iced::Size::new(600.0, 200.0),
+        ));
+        let (left, right) = (
+            app.pane(Pane::Panel).unwrap(),
+            app.pane(Pane::PanelSplit).unwrap(),
+        );
+        assert!(
+            left.grid.1 > right.grid.1,
+            "{:?} {:?}",
+            left.grid,
+            right.grid
+        );
+        let right_id = right.id;
+        let out = verdigris_terminal::Event::Output(b"right-half".to_vec());
+        let _ = app.update(Message::TerminalEvent(Pane::PanelSplit, right_id, out));
+        let text: String = app.pane_term(Pane::PanelSplit).unwrap().lines(false)[0]
+            .iter()
+            .map(|r| r.text.as_str())
+            .collect();
+        assert!(text.starts_with("right-half"), "{text}");
+        // Killing the focused half leaves the other one, unsplit.
+        let _ = app.update(Message::Action(Action::KillTerminal));
+        assert_eq!(
+            (app.panel_terms.len(), app.panel_split, app.panel_active),
+            (1, None, 0)
+        );
+        // Split again and kill the left: the right one stays, active.
+        let _ = app.update(Message::Action(Action::SplitTerminal));
+        let right_id = app.pane(Pane::PanelSplit).unwrap().id;
+        app.focus_pane = Some(Pane::Panel);
+        let _ = app.update(Message::Action(Action::KillTerminal));
+        assert_eq!(app.panel_split, None);
+        assert_eq!(app.pane(Pane::Panel).unwrap().id, right_id);
     }
 
     #[cfg(unix)]
