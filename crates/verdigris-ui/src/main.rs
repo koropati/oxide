@@ -1242,6 +1242,7 @@ struct App {
     /// Find history (oldest first, at most 20), and where Up/Down in the find
     /// input are in it.
     find_history: History,
+    replace_history: History,
     /// The Search view's earlier queries, and whether its query input has
     /// the keys (so Up/Down walk them instead of moving the cursor).
     search_history: History,
@@ -1668,6 +1669,7 @@ impl App {
             cursor_history: Vec::new(),
             indents: HashMap::new(),
             find_history: History::default(),
+            replace_history: History::default(),
             search_history: History::default(),
             search_focus: false,
             box_from: None,
@@ -3262,6 +3264,18 @@ impl App {
                         None => Task::none(),
                     };
                 }
+                // And in the replace input, its own history.
+                if let Key::Named(arrow @ (Named::ArrowUp | Named::ArrowDown)) = &key
+                    && self
+                        .find
+                        .as_ref()
+                        .is_some_and(|f| f.focus == Some(REPLACE_INPUT_ID))
+                {
+                    return match self.replace_history.step(*arrow == Named::ArrowUp) {
+                        Some(text) => self.update_inner(Message::FindReplaceInput(text)),
+                        None => Task::none(),
+                    };
+                }
                 // The same in the Search view's query input; other keys it lets
                 // through (arrows) stay out of the document.
                 let find_has_keys = self.find.as_ref().is_some_and(|f| f.focus.is_some());
@@ -3565,8 +3579,12 @@ impl App {
                 self.find_step(!self.modifiers.shift())
             }
             Message::FindStep(down) => self.find_step(down),
-            Message::FindReplaceOne => self.replace_one(),
+            Message::FindReplaceOne => {
+                self.remember_find();
+                self.replace_one()
+            }
             Message::FindReplaceAll => {
+                self.remember_find();
                 let Some(find) = &self.find else {
                     return Task::none();
                 };
@@ -7110,10 +7128,13 @@ impl App {
         }
     }
 
-    /// Keep the find widget's query in its history.
+    /// Keep the find widget's query, and replacement if shown, in their histories.
     fn remember_find(&mut self) {
         if let Some(find) = &self.find {
             self.find_history.remember(&find.query);
+            if let Some(with) = &find.replace {
+                self.replace_history.remember(with);
+            }
         }
     }
 
@@ -14158,6 +14179,25 @@ mod tests {
         );
         assert_eq!(query(&app), "alpha");
         assert_eq!(app.find.as_ref().unwrap().found.len(), 1, "and it searches");
+        // Replacements have a history of their own, kept on each replace.
+        let _ = app.update(Message::Action(Action::Replace));
+        for with in ["one", "two"] {
+            let _ = app.update(Message::FindReplaceInput(with.into()));
+            let _ = app.update(Message::FindReplaceOne);
+        }
+        assert_eq!(app.replace_history.items, ["one", "two"]);
+        let _ = app.update(Message::FindReplaceInput(String::new())); // focus there
+        for _ in 0..2 {
+            press(
+                &mut app,
+                Key::Named(Named::ArrowUp),
+                Modifiers::empty(),
+                None,
+            );
+        }
+        let find = app.find.as_ref().unwrap();
+        assert_eq!(find.replace.as_deref(), Some("one"));
+        assert_eq!(find.query, "alpha", "the query stays");
         let _ = std::fs::remove_dir_all(dir);
     }
 

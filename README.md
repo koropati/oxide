@@ -48,7 +48,7 @@ Brand assets and guidelines: [docs/brand](docs/brand/README.md).
   - brackets: auto-closing, pair colorization, matching, Go to Bracket (Ctrl+Shift+\\);
   - highlighted occurrences of the word or selection under the cursor;
   - Find/Replace with regular expressions (Alt+C / Alt+W / Alt+R, `$1` in replacements), Find in
-    Selection (Alt+L), Preserve Case (Alt+P), history (Up/Down), Go to Line, grouped undo;
+    Selection (Alt+L), Preserve Case (Alt+P), history for the query and the replacement (Up/Down), Go to Line, grouped undo;
   - word wrap (Alt+Z, `editor.wordWrap`: on, wordWrapColumn, bounded), with Up/Down moving by the
     rows on screen;
   - code folding (Ctrl+Shift+[ / ], gutter clicks, Fold All; by the language server's folding ranges, else by indentation; remembered per folder), sticky scroll
