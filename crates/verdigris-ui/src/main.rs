@@ -1299,6 +1299,8 @@ struct App {
     pinned: std::collections::HashSet<u64>,
     /// The Explorer entry being dragged.
     dragging: Option<PathBuf>,
+    /// A drop waiting for its confirmation: (what, into which folder).
+    pending_move: Option<(PathBuf, PathBuf)>,
     /// The active file `explorer.autoReveal` last showed.
     revealed: Option<PathBuf>,
     accounts: Option<Accounts>,
@@ -1540,6 +1542,8 @@ enum Message {
     DragEnd,
     DragDone,
     DropOn(PathBuf),
+    /// The answer to "move this there?" after a drop.
+    ConfirmMove(bool),
     /// Show a file or folder in the Explorer, its folders opened (a breadcrumb click).
     Reveal(PathBuf),
     /// A paste in the Explorer finished: (what, cut, where it went).
@@ -1737,6 +1741,7 @@ impl App {
             pinned: Default::default(),
             revealed: None,
             dragging: None,
+            pending_move: None,
             accounts: None,
             autosave_due: None,
             autosave_timer: false,
@@ -2407,6 +2412,7 @@ impl App {
                     && self.menu.take().is_none()
                     && self.corner.take().is_none()
                     && self.context_menu.take().is_none()
+                    && self.pending_move.take().is_none()
                     && self.find.take().is_none()
                 {
                     self.diff = None;
@@ -3256,6 +3262,13 @@ impl App {
                 text,
                 ..
             }) => {
+                // A drop waits for its confirmation: Enter moves.
+                if self.pending_move.is_some() {
+                    if key == Key::Named(Named::Enter) {
+                        return self.update_inner(Message::ConfirmMove(true));
+                    }
+                    return Task::none();
+                }
                 // Keyboard Shortcuts is waiting for a row's new keys.
                 if let Some(k) = self.keys_ui.as_mut().filter(|k| k.recording.is_some()) {
                     let plain = modifiers.is_empty();
@@ -3786,17 +3799,17 @@ impl App {
                 if from.parent() == Some(dir.as_path()) || dir.starts_with(&from) {
                     return Task::none();
                 }
-                // LIMIT: moves without asking; VS Code confirms
-                // (explorer.confirmDragAndDrop), with Undo in its Edit menu.
-                Task::perform(
-                    async move {
-                        let to = verdigris_application::paste(&LocalFs, &from, &dir, true)
-                            .map_err(|e| e.to_string());
-                        (from, to)
-                    },
-                    |(from, to)| Message::Pasted(from, true, to),
-                )
+                // explorer.confirmDragAndDrop: asked first, as VS Code does.
+                if self.prefs.confirm_drag_and_drop {
+                    self.pending_move = Some((from, dir));
+                    return Task::none();
+                }
+                move_entry(from, dir)
             }
+            Message::ConfirmMove(yes) => match self.pending_move.take() {
+                Some((from, dir)) if yes => move_entry(from, dir),
+                _ => Task::none(),
+            },
             Message::Reveal(path) => {
                 let root = self.root();
                 if !path.starts_with(&root) {
@@ -8040,6 +8053,20 @@ impl App {
                 .on_submit(Message::OpenPathSubmit);
             return prompt_overlay(base, title, input);
         }
+        if let Some((from, dir)) = &self.pending_move {
+            let name = |p: &Path| {
+                p.file_name().map_or_else(
+                    || p.display().to_string(),
+                    |n| n.to_string_lossy().into_owned(),
+                )
+            };
+            let question = format!(
+                "Are you sure you want to move '{}' into '{}'? (Enter to move, Esc to cancel)",
+                name(from),
+                name(dir)
+            );
+            return confirm_overlay(base, question, "Move", Message::ConfirmMove);
+        }
         if let Some((_, message)) = &self.stash_input {
             let input = text_input("Message (optional)", message)
                 .id(STASH_INPUT_ID)
@@ -10758,26 +10785,78 @@ fn prompt_overlay<'a>(
     title: &'a str,
     input: iced::widget::TextInput<'a, Message>,
 ) -> Element<'a, Message> {
-    let backdrop =
-        mouse_area(Space::new().width(Length::Fill).height(Length::Fill)).on_press(Message::Escape);
-    let card = container(
+    card_overlay(
+        base,
         column![
             text(title).size(12).color(theme::colors().description_fg),
             input.padding([4, 8]).size(13).style(input_style)
         ]
-        .spacing(6),
+        .spacing(6)
+        .into(),
     )
-    .padding(8)
-    .width(600)
-    .style(|_| container::Style {
-        background: Some(Background::Color(theme::colors().quick_input_bg)),
-        border: Border {
-            color: theme::colors().widget_border,
-            width: 1.0,
-            radius: 6.0.into(),
+}
+
+/// Move a dropped Explorer entry into `dir`, off the UI thread.
+fn move_entry(from: PathBuf, dir: PathBuf) -> Task<Message> {
+    Task::perform(
+        async move {
+            let to = verdigris_application::paste(&LocalFs, &from, &dir, true)
+                .map_err(|e| e.to_string());
+            (from, to)
         },
-        ..Default::default()
-    });
+        |(from, to)| Message::Pasted(from, true, to),
+    )
+}
+
+/// A question under the title bar with its buttons (Escape or a click
+/// outside cancels).
+fn confirm_overlay<'a>(
+    base: impl Into<Element<'a, Message>>,
+    question: String,
+    yes: &'a str,
+    on_answer: fn(bool) -> Message,
+) -> Element<'a, Message> {
+    let answer = |label: &'a str, yes: bool| {
+        button(text(label).size(13))
+            .padding([4, 12])
+            .on_press(on_answer(yes))
+            .style(move |_, status| theme::flat(yes, status, theme::colors().fg))
+    };
+    card_overlay(
+        base,
+        column![
+            text(question).size(13).color(theme::colors().fg),
+            row![
+                Space::new().width(Length::Fill),
+                answer(yes, true),
+                answer("Cancel", false)
+            ]
+            .spacing(8)
+        ]
+        .spacing(10)
+        .into(),
+    )
+}
+
+/// A card under the title bar over everything, as VS Code's quick input.
+fn card_overlay<'a>(
+    base: impl Into<Element<'a, Message>>,
+    content: Element<'a, Message>,
+) -> Element<'a, Message> {
+    let backdrop =
+        mouse_area(Space::new().width(Length::Fill).height(Length::Fill)).on_press(Message::Escape);
+    let card = container(content)
+        .padding(8)
+        .width(600)
+        .style(|_| container::Style {
+            background: Some(Background::Color(theme::colors().quick_input_bg)),
+            border: Border {
+                color: theme::colors().widget_border,
+                width: 1.0,
+                radius: 6.0.into(),
+            },
+            ..Default::default()
+        });
     let overlay = column![
         Space::new().height(TITLE_HEIGHT + 4.0),
         container(card).width(Length::Fill).center_x(Length::Fill)
@@ -13260,10 +13339,24 @@ mod tests {
         let _ = app.update(Message::DragStart(a.clone()));
         let _ = app.update(Message::DropOn(a.clone()));
         assert!(app.dragging.is_none());
-        // Onto a folder: moved there (the move runs off the UI thread).
+        // Onto a folder: asked first; Escape cancels, Enter moves (off the UI thread).
+        for confirm in [false, true] {
+            let _ = app.update(Message::DragStart(a.clone()));
+            let _ = app.update(Message::DropOn(dir.join("sub")));
+            assert_eq!(app.pending_move, Some((a.clone(), dir.join("sub"))));
+            let _ = app.view();
+            if confirm {
+                press(&mut app, Key::Named(Named::Enter), Modifiers::empty(), None);
+            } else {
+                let _ = app.update(Message::Escape);
+            }
+            assert!(app.pending_move.is_none() && app.dragging.is_none());
+        }
+        // explorer.confirmDragAndDrop off: no question.
+        app.prefs.confirm_drag_and_drop = false;
         let _ = app.update(Message::DragStart(a.clone()));
         let _ = app.update(Message::DropOn(dir.join("sub")));
-        assert!(app.dragging.is_none());
+        assert!(app.pending_move.is_none());
         let to = dir.join("sub/a.rs");
         std::fs::rename(&a, &to).unwrap();
         let _ = app.update(Message::Pasted(a.clone(), true, Ok(to.clone())));

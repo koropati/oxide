@@ -132,7 +132,8 @@ Legenda: ✅ selesai · ⏳ berikutnya · ☐ belum
 - ✅ Cut/Copy/Paste file dan folder di Explorer (Ctrl+X/C/V di pohon, menu klik kanan): nama bebas seperti VS Code (`a copy.rs`, `a copy 2.rs`), tidak pernah menimpa, folder tidak bisa ke dalam dirinya sendiri, Cut memindah dan tab yang terbuka ikut; disalin di luar thread UI
 - ✅ `explorer.autoReveal` (default on): saat file aktif berganti, folder di jalurnya dibuka di Explorer dan file itu terpilih (fokus tetap di editor); File: Reveal Active File in Explorer View (palette, menu klik kanan tab) menampilkan dan memfokuskannya
 - ✅ Drag & drop di Explorer: seret file/folder ke folder (atau ke file, berarti foldernya) untuk memindahkan; nama bebas bila bentrok, tidak ke dalam dirinya sendiri, tab ikut; tanpa pesan saat hover (hanya press/drag/release)
-- ☐ Explorer lanjutan: konfirmasi drag & drop, drop file dari luar aplikasi, filter dengan mengetik, Paste banyak file sekaligus
+- ✅ Konfirmasi drag & drop (`explorer.confirmDragAndDrop`, default on): "Are you sure you want to move ... into ...?" dengan Move/Cancel, Enter/Escape
+- ☐ Explorer lanjutan: drop file dari luar aplikasi, filter dengan mengetik, Paste banyak file sekaligus
 - ✅ Preview tab seperti VS Code (`workbench.editor.enablePreview`): klik tunggal di Explorer membuka file di tab preview (judul italic) yang diganti klik berikutnya; tetap terbuka setelah diedit atau tabnya di-double-click; file yang sudah terbuka cukup diaktifkan
 - ✅ Pin tab seperti VS Code (View: Pin Editor / Unpin Editor, Ctrl+K Shift+Enter, menu klik kanan tab): tab yang dipin pindah ke depan dengan ikon pin (klik untuk unpin), tidak ikut ditutup Close Others/to the Right/Saved/All
 - ✅ Tab yang dipin disimpan di sesi folder dan kembali dipin di depan saat folder dibuka lagi
