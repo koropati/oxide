@@ -368,6 +368,10 @@ const COMMANDS: &[(&str, Action)] = &[
     ("git.stageSelectedRanges", Action::GitStageSelectedRanges),
     ("workbench.action.pinEditor", Action::PinEditor),
     (
+        "editor.action.toggleColumnSelection",
+        Action::ToggleColumnSelection,
+    ),
+    (
         "workbench.files.action.showActiveFileInExplorer",
         Action::RevealActiveFile,
     ),

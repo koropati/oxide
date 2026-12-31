@@ -72,7 +72,8 @@ Legenda: ✅ selesai · ⏳ berikutnya · ☐ belum
 - ✅ Expand/Shrink Selection (Shift+Alt+→/←, Ctrl+Shift+Cmd di macOS, menu Selection): kata → isi string → string → isi bracket → bracket → teks baris → baris → dokumen; Shrink kembali lewat riwayat selama seleksi tidak berubah
 - ✅ Cursor Undo (Ctrl+U, menu Selection, `cursorUndo`): kembali ke posisi kursor sebelumnya selama teks tidak berubah (50 langkah)
 - ✅ Seleksi kolom (Shift+Alt+drag) seperti VS Code: satu seleksi per baris pada kolom visual yang sama (tab 4 sel), baris yang lebih pendek mendapat kursor di ujungnya
-- ☐ Seleksi kolom dengan keyboard (Ctrl+Shift+Alt+panah), Cursor Redo, smart select dari tree-sitter/LSP
+- ✅ Column Selection Mode (menu Selection, palette, item status bar "Column Selection"): Shift+panah menumbuhkan seleksi kotak per baris/kolom, drag biasa memilih kotak
+- ☐ Seleksi kolom dengan Ctrl+Shift+Alt+panah (di Linux bentrok dengan Copy Line), Cursor Redo, smart select dari tree-sitter/LSP
 - ✅ Enter dengan auto-indent seperti VS Code: baris baru mempertahankan indentasi, satu level lebih dalam setelah `{` `[` `(` atau `:` di akhir, dan di antara pasangan (`{|}`) penutup pindah ke barisnya sendiri dengan kursor di baris terindentasi di tengah; mengikuti `editor.tabSize`/`insertSpaces`, multi-cursor, satu langkah undo
 - ✅ Bracket penutup yang diketik sebagai karakter pertama di barisnya kembali ke indentasi pembukanya (aturan decrease-indent VS Code), satu langkah undo dengan ketikannya
 - ✅ Indentasi dan line ending seperti VS Code: `editor.detectIndentation` (default aktif) menebak indentasi tiap file yang dibuka (tab atau spasi, 2/4/8); item status bar "Spaces: 4" membuka Indent Using Spaces/Tabs, Tab Size 2/4/8, Convert Indentation to Spaces/Tabs (per file); "LF"/"CRLF" membuka Select End of Line Sequence yang mengubah semua line break (satu langkah undo)

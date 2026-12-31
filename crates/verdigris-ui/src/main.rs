@@ -373,6 +373,8 @@ enum Action {
     /// The Explorer's Copy / Cut / Paste of files and folders.
     /// Show the active file in the Explorer, focused.
     RevealActiveFile,
+    /// Column Selection Mode: Shift+Arrows and plain drags select boxes.
+    ToggleColumnSelection,
     /// Pin the active tab (Unpin when it is pinned already), or unpin it.
     PinEditor,
     UnpinEditor,
@@ -733,6 +735,7 @@ fn menu_items(menu: Menu) -> &'static [(&'static str, &'static str, Action)] {
                 "Shift+Alt+I",
                 Action::CursorsAtLineEnds,
             ),
+            ("Column Selection Mode", "", Action::ToggleColumnSelection),
         ],
         Menu::View => &[
             ("Command Palette...", "Shift+P", Action::CommandPalette),
@@ -1274,6 +1277,10 @@ struct App {
     cursor_history: Vec<Ranges>,
     /// Shift+Alt+drag: where the column selection started (line, visual column).
     box_from: Option<(usize, usize)>,
+    /// Column Selection Mode, and the box Shift+Arrows grow in it: (anchor,
+    /// head) as (line, visual column), and the selections that box made.
+    column_mode: bool,
+    box_keys: Option<BoxKeys>,
     cursor_seen: Option<(u64, u64, Ranges)>,
     /// The folder's `.vscode/settings.json`, over the user's; `None` for a single file.
     workspace_settings: Option<UserSettings>,
@@ -1732,6 +1739,8 @@ impl App {
             search_in_replace: false,
             search_replace_history: History::default(),
             box_from: None,
+            column_mode: false,
+            box_keys: None,
             cursor_seen: None,
             workspace_settings: None,
             prefs: prefs::Prefs::default(),
@@ -2340,7 +2349,10 @@ impl App {
                     self.editor_options(),
                 );
                 // Shift+Alt+drag selects a column (box), as in VS Code.
-                self.box_from = (modifiers.alt() && modifiers.shift()).then(|| {
+                // In Column Selection Mode a plain drag selects a box too.
+                let boxed = modifiers.alt() && modifiers.shift()
+                    || self.column_mode && !modifiers.alt() && !modifiers.shift();
+                self.box_from = boxed.then(|| {
                     editor::grid_at(
                         tab.doc(),
                         &self.rows_for_doc(tab.doc()),
@@ -3317,6 +3329,24 @@ impl App {
                 if let Some(task) = self.explorer_key(&key, modifiers) {
                     return task;
                 }
+                if self.column_mode
+                    && modifiers.shift()
+                    && !modifiers.control()
+                    && !modifiers.alt()
+                    && !modifiers.logo()
+                    && self.find.as_ref().is_none_or(|f| f.focus.is_none())
+                    && !self.search_focus
+                    && let Key::Named(arrow) = &key
+                    && let Some(step) = match arrow {
+                        Named::ArrowUp => Some((-1, 0)),
+                        Named::ArrowDown => Some((1, 0)),
+                        Named::ArrowLeft => Some((0, -1)),
+                        Named::ArrowRight => Some((0, 1)),
+                        _ => None,
+                    }
+                {
+                    return self.box_step(step);
+                }
                 self.hover = None;
                 if let Some(task) = self.completion_key(&key, modifiers) {
                     return task;
@@ -4143,6 +4173,11 @@ impl App {
             }
             Action::ExplorerDelete => {
                 self.delete_selection(false);
+                Task::none()
+            }
+            Action::ToggleColumnSelection => {
+                self.column_mode ^= true;
+                self.box_keys = None;
                 Task::none()
             }
             Action::RevealActiveFile => match self.group_tab(self.focused).and_then(|t| t.path()) {
@@ -9174,6 +9209,48 @@ impl App {
         self.revealed = Some(path);
     }
 
+    /// Shift+Arrow in Column Selection Mode: the box grows a line or a column
+    /// from where the last one left it, or starts at the primary selection.
+    fn box_step(&mut self, (lines, cols): (isize, isize)) -> Task<Message> {
+        let Some(tab) = self.workspace.active() else {
+            return Task::none();
+        };
+        let doc = tab.doc();
+        let b = doc.buffer();
+        let mut now: Vec<(usize, usize)> = doc
+            .selections()
+            .iter()
+            .map(|s| (s.anchor, s.head))
+            .collect();
+        now.sort_unstable();
+        let grid = |offset: usize| {
+            let at = b.line_col(offset);
+            (
+                at.line,
+                editor::visual_for_col(&b.line_text(at.line), at.col),
+            )
+        };
+        let (anchor, head) = match &self.box_keys {
+            Some((anchor, head, made)) if *made == now => (*anchor, *head),
+            _ => {
+                let Some(primary) = doc.selections().as_slice().last() else {
+                    return Task::none();
+                };
+                (grid(primary.anchor), grid(primary.head))
+            }
+        };
+        let last_line = b.len_lines().saturating_sub(1);
+        let head = (
+            head.0.saturating_add_signed(lines).min(last_line),
+            head.1.saturating_add_signed(cols),
+        );
+        let ranges = editor::box_selection(doc, anchor, head);
+        let mut made = ranges.clone();
+        made.sort_unstable();
+        self.box_keys = Some((anchor, head, made));
+        self.run(Command::Select(ranges))
+    }
+
     /// The preview tab stays one until it is edited (or closed).
     fn sync_preview_tab(&mut self) {
         if let Some(id) = self.preview_tab
@@ -10744,6 +10821,12 @@ impl App {
                 LineEnding::Lf => "LF",
                 LineEnding::CrLf => "CRLF",
             };
+            if self.column_mode {
+                right = right.push(status_button(
+                    "Column Selection".into(),
+                    Action::ToggleColumnSelection,
+                ));
+            }
             right = right
                 .push(item(position))
                 .push(status_button(
@@ -11330,6 +11413,9 @@ impl History {
         self.items.get(at).cloned()
     }
 }
+
+/// See `App::box_keys`: (anchor, head, the selections made).
+type BoxKeys = ((usize, usize), (usize, usize), Vec<(usize, usize)>);
 
 /// The suggest widget: items from one request, filtered as the word grows.
 #[derive(Debug, Default)]
@@ -13425,6 +13511,40 @@ mod tests {
         let _ = app.update(Message::FileDropped(std::env::temp_dir()));
         assert!(app.message.contains("Can't start"), "{}", app.message);
         let _ = std::fs::remove_file(outside);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn column_selection_mode_boxes_with_shift_arrows() {
+        let (dir, mut app, _) = split_app("colmode", &[("a.rs", "abcd\nab\nabcd\n")]);
+        let _ = app.run(Command::SetCursor(1));
+        let shift = |app: &mut App, k: Named| press(app, Key::Named(k), Modifiers::SHIFT, None);
+        let _ = app.update(Message::Action(Action::ToggleColumnSelection));
+        assert!(app.column_mode);
+        let _ = app.view();
+        shift(&mut app, Named::ArrowDown);
+        shift(&mut app, Named::ArrowDown);
+        shift(&mut app, Named::ArrowRight);
+        shift(&mut app, Named::ArrowRight);
+        let sels = |app: &App| -> Vec<(usize, usize)> {
+            let doc = app.workspace.active().unwrap().doc();
+            let mut v: Vec<_> = doc
+                .selections()
+                .iter()
+                .map(|s| (s.start(), s.end()))
+                .collect();
+            v.sort_unstable();
+            v
+        };
+        // Columns 1..3 on each line; "ab" is cut short at its end.
+        assert_eq!(sels(&app), [(1, 3), (6, 7), (9, 11)]);
+        shift(&mut app, Named::ArrowUp);
+        assert_eq!(sels(&app), [(1, 3), (6, 7)]);
+        // Off again: Shift+Arrow extends the usual way.
+        let _ = app.update(Message::Action(Action::ToggleColumnSelection));
+        let _ = app.run(Command::SetCursor(1));
+        shift(&mut app, Named::ArrowDown);
+        assert_eq!(sels(&app), [(1, 6)]);
         let _ = std::fs::remove_dir_all(dir);
     }
 
