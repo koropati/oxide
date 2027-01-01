@@ -7319,6 +7319,7 @@ impl App {
                 active: g.active.and_then(|i| tab_of.get(&i).copied()),
                 top: 0.0,
                 height: self.height,
+                size: g.size,
                 ..Group::default()
             })
             .filter(|g| !g.tabs.is_empty())
@@ -7390,6 +7391,7 @@ impl App {
         self.workspace.active().map(|t| t.id()).hash(&mut h);
         for g in &self.groups {
             g.tabs.hash(&mut h);
+            g.size.map(f32::to_bits).hash(&mut h);
         }
         (self.split == SplitAxis::Down, self.focused).hash(&mut h);
         let mut dirs: Vec<&Path> = self.explorer.expanded_dirs().collect();
@@ -7953,6 +7955,7 @@ impl App {
                         .filter_map(|id| file_of.get(id).copied())
                         .collect(),
                     active: g.active.and_then(|id| file_of.get(&id).copied()),
+                    size: g.size,
                 })
                 .collect()
         } else {
@@ -15088,10 +15091,12 @@ mod tests {
             .find(|t| t.title() == "a.rs")
             .map(|t| t.id());
         let _ = split.update(Message::ActivateTab(1, a.unwrap()));
+        let _ = split.update(Message::GroupSize(1, 250.0));
         let _ = split.update(Message::WindowClose);
         let again = boot(dir.clone());
         assert_eq!(again.groups.len(), 2);
         assert_eq!((again.split, again.focused), (SplitAxis::Down, 1));
+        assert_eq!(again.groups[1].size, Some(250.0), "its dragged height");
         let title = |id: Option<u64>| {
             id.and_then(|id| again.workspace.index_of(id))
                 .map(|i| again.workspace.tabs()[i].title())
