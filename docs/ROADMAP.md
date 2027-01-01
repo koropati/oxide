@@ -137,7 +137,8 @@ Legenda: ✅ selesai · ⏳ berikutnya · ☐ belum
 - ✅ Klik breadcrumb: folder/file menampilkannya di Explorer (folder di jalurnya dibuka, Explorer dapat fokus), simbol membuka daftar simbol sejajarnya
 - ✅ Filter di OUTLINE: kotak Filter di bawah judul, simbol yang namanya cocok (tanpa beda huruf besar) tampil bersama simbol induknya
 - ✅ Klik simbol di breadcrumb membuka daftar simbol sejajarnya (induk yang sama), yang sedang dibuka terpilih; memilih pindah ke sana
-- ☐ Outline lanjutan: urutkan menurut nama/jenis
+- ✅ Urutan OUTLINE (Sort By seperti VS Code): Position, Name, Category lewat tombol di judul; anak simbol diurutkan di bawah induknya
+- ☐ Outline lanjutan: Follow Cursor bisa dimatikan, Collapse All
 - ✅ Keyboard di Explorer seperti VS Code: setelah klik di pohon, Atas/Bawah memindah seleksi (disorot), Kanan/Kiri membuka/menutup folder, Enter membuka file (bukan preview, fokus pindah ke editor) atau folder, F2 rename, Delete ke tempat sampah, Shift+Delete permanen; ketikan biasa tidak masuk ke editor
 - ✅ Cut/Copy/Paste file dan folder di Explorer (Ctrl+X/C/V di pohon, menu klik kanan): nama bebas seperti VS Code (`a copy.rs`, `a copy 2.rs`), tidak pernah menimpa, folder tidak bisa ke dalam dirinya sendiri, Cut memindah dan tab yang terbuka ikut; disalin di luar thread UI
 - ✅ `explorer.autoReveal` (default on): saat file aktif berganti, folder di jalurnya dibuka di Explorer dan file itu terpilih (fokus tetap di editor); File: Reveal Active File in Explorer View (palette, menu klik kanan tab) menampilkan dan memfokuskannya
