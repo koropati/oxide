@@ -74,6 +74,7 @@ Legenda: ✅ selesai · ⏳ berikutnya · ☐ belum
 - ✅ Seleksi kolom (Shift+Alt+drag) seperti VS Code: satu seleksi per baris pada kolom visual yang sama (tab 4 sel), baris yang lebih pendek mendapat kursor di ujungnya
 - ✅ Column Selection Mode (menu Selection, palette, item status bar "Column Selection"): Shift+panah menumbuhkan seleksi kotak per baris/kolom, drag biasa memilih kotak
 - ✅ Expand Selection memakai `textDocument/selectionRange` language server bila ada (mis. clangd untuk C/C++), digabung dengan node tree-sitter dan unit teks; jawaban basi diabaikan, tekan lagi saat menunggu langsung jalan tanpa server; diuji dengan clangd sungguhan
+- ✅ PageUp/PageDown (Shift: dengan seleksi): setiap kursor pindah satu layar kurang satu baris dan view ikut bergulir sejauh itu; mengikuti baris word wrap dan lipatan; sebelumnya tombol ini tidak berbuat apa-apa
 - ☐ Seleksi kolom dengan Ctrl+Shift+Alt+panah (di Linux bentrok dengan Copy Line)
 - ✅ Enter dengan auto-indent seperti VS Code: baris baru mempertahankan indentasi, satu level lebih dalam setelah `{` `[` `(` atau `:` di akhir, dan di antara pasangan (`{|}`) penutup pindah ke barisnya sendiri dengan kursor di baris terindentasi di tengah; mengikuti `editor.tabSize`/`insertSpaces`, multi-cursor, satu langkah undo
 - ✅ Bracket penutup yang diketik sebagai karakter pertama di barisnya kembali ke indentasi pembukanya (aturan decrease-indent VS Code), satu langkah undo dengan ketikannya

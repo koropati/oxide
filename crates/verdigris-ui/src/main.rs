@@ -3524,6 +3524,13 @@ impl App {
                     }
                     return Task::none();
                 }
+                // PageUp/PageDown: the cursors and the view a screen at a time.
+                if let Key::Named(page @ (Named::PageUp | Named::PageDown)) = &key
+                    && !modifiers.alt()
+                    && !modifiers.command()
+                {
+                    return self.page(*page == Named::PageDown, modifiers.shift());
+                }
                 // With word wrap, Up/Down move by the rows on screen, as VS Code.
                 if let Key::Named(arrow @ (Named::ArrowUp | Named::ArrowDown)) = &key
                     && !modifiers.alt()
@@ -9911,6 +9918,46 @@ impl App {
 
     /// Up/Down by visual rows when lines wrap; `None` without wrap (the
     /// editing commands move by lines then).
+    /// PageDown / PageUp (Shift: selecting), as VS Code: every cursor moves
+    /// a screen's rows less one, and the view scrolls as far, so the cursor
+    /// stays where it was on screen.
+    fn page(&mut self, down: bool, extend: bool) -> Task<Message> {
+        let lh = self.line_height();
+        let page = ((self.height / lh).floor() as isize - 1).max(1);
+        let step = if down { page } else { -page };
+        let Some(tab) = self.workspace.active() else {
+            return Task::none();
+        };
+        let rows = self.rows_for(tab);
+        let doc = tab.doc();
+        let ranges: Vec<(usize, usize)> = doc
+            .selections()
+            .iter()
+            .map(|s| {
+                let head = rows.vertical_by(doc, s.head, step);
+                (if extend { s.anchor } else { head }, head)
+            })
+            .collect();
+        let max_top = (rows.count() as f32 * lh - self.height).max(0.0);
+        let top = (self.top + step as f32 * lh).clamp(0.0, max_top);
+        if let Some(tab) = self.workspace.active_mut()
+            && let Err(e) = execute(tab.doc_mut(), Command::Select(ranges))
+        {
+            self.log(e.to_string());
+        }
+        self.top = top;
+        Task::batch([
+            redraw_after(operation::scroll_to(
+                editor::scroll_id(self.focused),
+                AbsoluteOffset {
+                    x: None,
+                    y: Some(top),
+                },
+            )),
+            self.scroll_to_cursor(),
+        ])
+    }
+
     fn move_by_rows(&mut self, down: bool, extend: bool) -> Option<Task<Message>> {
         let tab = self.workspace.active()?;
         let rows = self.rows_for(tab);
@@ -14444,6 +14491,40 @@ mod tests {
             ["Beta", "x", "y", "alpha", "zeta"]
         );
         assert_eq!(OutlineSort::Category.next(), OutlineSort::Position);
+    }
+
+    #[test]
+    fn page_down_and_up_move_a_screen() {
+        let text: String = (0..100).map(|i| format!("line {i}\n")).collect();
+        let (dir, mut app, _) = split_app("paging", &[("a.rs", text.as_str())]);
+        let lh = app.line_height();
+        app.height = 10.0 * lh;
+        let _ = app.run(Command::SetCursor(2)); // line 0, col 2
+        let line = |app: &App| {
+            let doc = app.workspace.active().unwrap().doc();
+            doc.buffer().line_col(selection_of(app).end)
+        };
+        let key = |app: &mut App, k: Named, m: Modifiers| press(app, Key::Named(k), m, None);
+        key(&mut app, Named::PageDown, Modifiers::empty());
+        assert_eq!(
+            line(&app),
+            LineCol { line: 9, col: 2 },
+            "a screen less one, same column"
+        );
+        assert_eq!(app.top, 9.0 * lh, "the view scrolled as far");
+        key(&mut app, Named::PageDown, Modifiers::SHIFT);
+        assert_eq!(line(&app).line, 18);
+        assert_eq!(
+            selection_of(&app).start,
+            text.find("line 9").unwrap() + 2,
+            "selecting"
+        );
+        key(&mut app, Named::PageUp, Modifiers::empty());
+        key(&mut app, Named::PageUp, Modifiers::empty());
+        key(&mut app, Named::PageUp, Modifiers::empty());
+        assert_eq!(selection_of(&app), 0..0, "past the top: the start");
+        assert_eq!(app.top, 0.0);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
