@@ -130,7 +130,8 @@ Legenda: ✅ selesai · ⏳ berikutnya · ☐ belum
 - ✅ Bagian OUTLINE di Explorer seperti VS Code: simbol file aktif dari language server (bertingkat, ikon simbol VS Code), klik untuk melompat; diperbarui saat file atau teksnya berubah (satu permintaan sekaligus, hanya saat terlihat), bisa dilipat dan diubah tingginya
 - ✅ Breadcrumbs simbol seperti VS Code: setelah nama file tampil rantai simbol di sekitar kursor (`impl S › go`, dengan ikon), dan OUTLINE menyorot simbol di kursor; `DocumentSymbol` kini membawa range penuh dari LSP, simbol diminta setiap file aktif atau teksnya berubah (satu permintaan sekaligus)
 - ✅ Klik breadcrumb: folder/file menampilkannya di Explorer (folder di jalurnya dibuka, Explorer dapat fokus), simbol membuka Go to Symbol in Editor
-- ☐ Outline lanjutan: filter, daftar saudara simbol langsung di breadcrumb
+- ✅ Filter di OUTLINE: kotak Filter di bawah judul, simbol yang namanya cocok (tanpa beda huruf besar) tampil bersama simbol induknya
+- ☐ Outline lanjutan: daftar saudara simbol langsung di breadcrumb, urutkan menurut nama/jenis
 - ✅ Keyboard di Explorer seperti VS Code: setelah klik di pohon, Atas/Bawah memindah seleksi (disorot), Kanan/Kiri membuka/menutup folder, Enter membuka file (bukan preview, fokus pindah ke editor) atau folder, F2 rename, Delete ke tempat sampah, Shift+Delete permanen; ketikan biasa tidak masuk ke editor
 - ✅ Cut/Copy/Paste file dan folder di Explorer (Ctrl+X/C/V di pohon, menu klik kanan): nama bebas seperti VS Code (`a copy.rs`, `a copy 2.rs`), tidak pernah menimpa, folder tidak bisa ke dalam dirinya sendiri, Cut memindah dan tab yang terbuka ikut; disalin di luar thread UI
 - ✅ `explorer.autoReveal` (default on): saat file aktif berganti, folder di jalurnya dibuka di Explorer dan file itu terpilih (fokus tetap di editor); File: Reveal Active File in Explorer View (palette, menu klik kanan tab) menampilkan dan memfokuskannya

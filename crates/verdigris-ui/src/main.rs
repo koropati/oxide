@@ -1067,6 +1067,8 @@ struct App {
     outline_height: f32,
     outline: Option<(PathBuf, u64, Vec<verdigris_application::DocumentSymbol>)>,
     outline_request: Option<(u64, PathBuf, u64)>,
+    /// The OUTLINE's filter text.
+    outline_filter: String,
     /// The file and version whose folding ranges the document holds, and
     /// the request in flight for the active file.
     folding: Option<(PathBuf, u64)>,
@@ -1558,6 +1560,7 @@ enum Message {
     ConfirmMove(bool),
     /// The answer to "discard these changes?".
     ConfirmDiscard(bool),
+    OutlineFilter(String),
     /// A file or folder dropped on the window from outside.
     FileDropped(PathBuf),
     /// Show a file or folder in the Explorer, its folders opened (a breadcrumb click).
@@ -1622,6 +1625,7 @@ impl App {
             outline_height: TIMELINE_HEIGHT,
             outline: None,
             outline_request: None,
+            outline_filter: String::new(),
             folding: None,
             folding_request: None,
             menu: None,
@@ -3864,6 +3868,10 @@ impl App {
                     self.preview_tab = None;
                 }
                 task
+            }
+            Message::OutlineFilter(text) => {
+                self.outline_filter = text;
+                Task::none()
             }
             Message::Reveal(path) => {
                 let root = self.root();
@@ -9354,6 +9362,11 @@ impl App {
             container(text(s).size(12).color(theme::colors().description_fg)).padding([2, 20])
         };
         let current = self.symbol_path().last().copied();
+        let filter = text_input("Filter", &self.outline_filter)
+            .on_input(Message::OutlineFilter)
+            .padding([2, 6])
+            .size(12)
+            .style(input_style);
         let mut list = column![];
         match symbols {
             None if active.is_none() => list = list.push(note("No file selected")),
@@ -9364,7 +9377,8 @@ impl App {
                 ))
             }
             Some(symbols) => {
-                for (i, s) in symbols.iter().enumerate() {
+                let keep = outline_keep(symbols, &self.outline_filter);
+                for (i, s) in symbols.iter().enumerate().filter(|(i, _)| keep[*i]) {
                     let at_cursor = current == Some(i);
                     let (glyph, color) = theme::completion_icon(s.kind);
                     let line = row![
@@ -9394,10 +9408,14 @@ impl App {
                 }
             }
         }
-        let part = container(column![header, scrollable(list).height(Length::Fill)])
-            .width(Length::Fill)
-            .height(self.outline_height)
-            .style(|_| top_bordered(theme::colors().sidebar_bg));
+        let part = container(column![
+            header,
+            container(filter).padding([2, 8]),
+            scrollable(list).height(Length::Fill)
+        ])
+        .width(Length::Fill)
+        .height(self.outline_height)
+        .style(|_| top_bordered(theme::colors().sidebar_bg));
         Sash::new(part, Edge::Top, self.outline_height, |h| {
             Message::Resize(Part::Outline, h)
         })
@@ -11370,6 +11388,30 @@ fn menu_dropdown(menu: Menu) -> Element<'static, Message> {
 
 /// Gutter markers with the (document version, `git_gen`) they were computed for.
 type QuickDiff = (u64, u64, std::rc::Rc<Vec<LineChange>>);
+
+/// Which OUTLINE rows show for `filter` (any case): the symbols whose name
+/// has it, and the symbols around them, so each match keeps its place.
+fn outline_keep(symbols: &[verdigris_application::DocumentSymbol], filter: &str) -> Vec<bool> {
+    let filter = filter.trim().to_lowercase();
+    if filter.is_empty() {
+        return vec![true; symbols.len()];
+    }
+    let mut keep = vec![false; symbols.len()];
+    // Backwards, children come before their parent: `kept[d]` says a kept
+    // row at depth d was seen since the last row above it.
+    let mut kept: Vec<bool> = Vec::new();
+    for (i, s) in symbols.iter().enumerate().rev() {
+        let d = s.depth;
+        if kept.len() <= d + 1 {
+            kept.resize(d + 2, false);
+        }
+        let below = kept[d + 1..].iter().any(|&k| k);
+        keep[i] = below || s.name.to_lowercase().contains(&filter);
+        kept[d + 1..].iter_mut().for_each(|k| *k = false);
+        kept[d] |= keep[i];
+    }
+    keep
+}
 
 /// The lines under the selections; a selection ending at a line's start
 /// leaves that line out.
@@ -13699,6 +13741,39 @@ mod tests {
         let doc = app.workspace.active().unwrap().doc();
         assert_eq!(doc.folds().len(), 2);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn outline_filter_keeps_matches_with_their_parents() {
+        use verdigris_application::{CompletionKind, DocumentSymbol};
+        let sym = |name: &str, depth| DocumentSymbol {
+            name: name.into(),
+            detail: None,
+            kind: CompletionKind::Function,
+            pos: LineCol { line: 0, col: 0 },
+            range: LineCol { line: 0, col: 0 }..LineCol { line: 0, col: 0 },
+            depth,
+        };
+        let symbols = [
+            sym("impl App", 0),
+            sym("update", 1),
+            sym("view", 1),
+            sym("helper", 2),
+            sym("main", 0),
+        ];
+        let shown = |f: &str| -> Vec<&str> {
+            let keep = outline_keep(&symbols, f);
+            symbols
+                .iter()
+                .zip(keep)
+                .filter(|(_, k)| *k)
+                .map(|(s, _)| s.name.as_str())
+                .collect()
+        };
+        assert_eq!(shown(""), ["impl App", "update", "view", "helper", "main"]);
+        assert_eq!(shown("HELP"), ["impl App", "view", "helper"]);
+        assert_eq!(shown("main"), ["main"]);
+        assert!(shown("zzz").is_empty());
     }
 
     #[test]
