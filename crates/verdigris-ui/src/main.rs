@@ -3,7 +3,9 @@
 //! no GPU driver is ever loaded. Edits go through `verdigris_application` only.
 //! The workbench follows VS Code's layout and its "Dark Modern" theme (see theme.rs).
 //!
-//! `verdigris [--measure] [--screenshot OUT.ppm] [--bench-scroll N | --bench-type N | --bench-open N] [file-or-folder]`
+//! `verdigris [--wait] [--measure] [--screenshot OUT.ppm] [--bench-scroll N | --bench-type N | --bench-open N] [file-or-folder]`
+//! - from a terminal it gives the terminal back at once (the editor goes on
+//!   detached from it), as `code .`; `--wait` (`-w`) keeps it until the window closes
 //! - a folder becomes the Explorer root; a file opens in a tab with its folder as root
 //! - `--measure`: print `first-frame-ms <n>` to stdout
 //! - `--screenshot`: save this window's first frame as PPM, then exit
@@ -138,6 +140,8 @@ struct Config {
     bench_frames: usize,
     bench_type: bool,
     bench_open: bool,
+    /// `--wait`: stay attached to the terminal until the window closes.
+    wait: bool,
     /// The user's settings.json; `None` (tests) reads and writes no settings.
     settings: Option<PathBuf>,
     /// sessions.json beside it; `None` (tests) restores and saves no session.
@@ -174,6 +178,7 @@ impl Config {
         while let Some(arg) = args.next() {
             match arg.to_str() {
                 Some("--measure") => config.measure = true,
+                Some("--wait" | "-w") => config.wait = true,
                 Some("--screenshot") => {
                     config.screenshot = Some(args.next().ok_or("--screenshot needs a path")?.into())
                 }
@@ -13163,6 +13168,13 @@ fn main() -> iced::Result {
             std::process::exit(2);
         }
     };
+    {
+        use std::io::IsTerminal;
+        let terminal = std::io::stdout().is_terminal() || std::io::stderr().is_terminal();
+        if wants_detach(&config, terminal) && detach() {
+            return Ok(());
+        }
+    }
     // Benchmarks run fullscreen: Wayland compositors stop frame callbacks for
     // windows hidden behind others, which would stall the frame loop.
     // The size the last window had, as VS Code reopens.
@@ -13216,6 +13228,43 @@ fn main() -> iced::Result {
     .scale_factor(|app: &App| app.prefs.zoom_factor())
     .window(window)
     .run()
+}
+
+/// Started from a terminal, the editor gives it back at once, as `code .`
+/// does: unless asked to wait, or measuring (which prints to it).
+fn wants_detach(config: &Config, terminal: bool) -> bool {
+    terminal
+        && !config.wait
+        && !config.measure
+        && config.screenshot.is_none()
+        && config.bench_frames == 0
+}
+
+/// This program again with the same arguments, detached from the terminal
+/// (its own process group, no stdin/stdout/stderr) and told to stay (so it
+/// doesn't detach again); false if it couldn't start.
+#[cfg(unix)]
+fn detach() -> bool {
+    use std::os::unix::process::CommandExt;
+    use std::process::Stdio;
+    let Ok(program) = std::env::current_exe() else {
+        return false;
+    };
+    std::process::Command::new(program)
+        .args(std::env::args_os().skip(1))
+        .arg("--wait")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .process_group(0)
+        .spawn()
+        .is_ok()
+}
+
+/// Windows builds a GUI program (`windows_subsystem`): shells don't wait for it.
+#[cfg(not(unix))]
+fn detach() -> bool {
+    false
 }
 
 #[cfg(test)]
@@ -14785,6 +14834,40 @@ mod tests {
         let _ = app.update(Message::EditorPress(0, at(2.0, 1.0), Modifiers::empty()));
         assert!(app.drag_unit.is_none());
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_terminal_launch_detaches_unless_asked_to_wait() {
+        let config = Config::default();
+        assert!(
+            wants_detach(&config, true),
+            "verdigris . gives the terminal back"
+        );
+        assert!(
+            !wants_detach(&config, false),
+            "from a launcher or New Window: nothing to give back"
+        );
+        let wait = Config {
+            wait: true,
+            ..Config::default()
+        };
+        assert!(
+            !wants_detach(&wait, true),
+            "--wait, and the detached copy itself"
+        );
+        let measure = Config {
+            measure: true,
+            ..Config::default()
+        };
+        assert!(
+            !wants_detach(&measure, true),
+            "--measure prints to the terminal"
+        );
+        let bench = Config {
+            bench_frames: 10,
+            ..Config::default()
+        };
+        assert!(!wants_detach(&bench, true));
     }
 
     #[test]
