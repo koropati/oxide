@@ -1072,8 +1072,9 @@ struct App {
     outline_height: f32,
     outline: Option<(PathBuf, u64, Vec<verdigris_application::DocumentSymbol>)>,
     outline_request: Option<(u64, PathBuf, u64)>,
-    /// The OUTLINE's filter text.
+    /// The OUTLINE's filter text and order.
     outline_filter: String,
+    outline_sort: OutlineSort,
     /// The file and version whose folding ranges the document holds, and
     /// the request in flight for the active file.
     folding: Option<(PathBuf, u64)>,
@@ -1571,6 +1572,7 @@ enum Message {
     /// The answer to "discard these changes?".
     ConfirmDiscard(bool),
     OutlineFilter(String),
+    OutlineSort(OutlineSort),
     /// An editor group's measured size, and its sash dragged to a size.
     GroupArea(usize, Size),
     GroupSize(usize, f32),
@@ -1641,6 +1643,7 @@ impl App {
             outline: None,
             outline_request: None,
             outline_filter: String::new(),
+            outline_sort: OutlineSort::Position,
             folding: None,
             folding_request: None,
             menu: None,
@@ -3925,6 +3928,10 @@ impl App {
                 self.quick_pick = Some(QuickPick::Symbols(places));
                 self.palette = Some(Palette::pick("Go to Symbol", choices, at));
                 operation::focus(palette::INPUT_ID)
+            }
+            Message::OutlineSort(sort) => {
+                self.outline_sort = sort;
+                Task::none()
             }
             Message::OutlineFilter(text) => {
                 self.outline_filter = text;
@@ -9546,7 +9553,7 @@ impl App {
         } else {
             glyph::CHEVRON_RIGHT
         };
-        let header = button(
+        let title = button(
             row![
                 icon(chevron, 14).color(c.fg),
                 text("OUTLINE").size(11).color(c.fg)
@@ -9558,6 +9565,18 @@ impl App {
         .padding([4, 4])
         .on_press(Message::ToggleOutline)
         .style(|_, status| theme::flat(false, status, theme::colors().fg));
+        // VS Code's Sort By, one click to the next: Position, Name, Category.
+        let sort = button(
+            text(self.outline_sort.label())
+                .size(11)
+                .color(c.description_fg),
+        )
+        .padding([2, 6])
+        .on_press(Message::OutlineSort(self.outline_sort.next()))
+        .style(|_, status| theme::flat(false, status, theme::colors().fg));
+        let header = row![title]
+            .push(self.outline_open.then_some(sort))
+            .align_y(Alignment::Center);
         if !self.outline_open {
             return container(header)
                 .width(Length::Fill)
@@ -9590,7 +9609,12 @@ impl App {
             }
             Some(symbols) => {
                 let keep = outline_keep(symbols, &self.outline_filter);
-                for (i, s) in symbols.iter().enumerate().filter(|(i, _)| keep[*i]) {
+                let order = outline_order(symbols, self.outline_sort);
+                for (i, s) in order
+                    .into_iter()
+                    .map(|i| (i, &symbols[i]))
+                    .filter(|(i, _)| keep[*i])
+                {
                     let at_cursor = current == Some(i);
                     let (glyph, color) = theme::completion_icon(s.kind);
                     let line = row![
@@ -11647,6 +11671,84 @@ fn symbol_siblings(symbols: &[verdigris_application::DocumentSymbol], i: usize) 
         .filter(|(_, s)| s.depth == depth)
         .map(|(k, _)| start + k)
         .collect()
+}
+
+/// The OUTLINE's order, as VS Code's Sort By.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OutlineSort {
+    Position,
+    Name,
+    Category,
+}
+
+impl OutlineSort {
+    fn next(self) -> Self {
+        match self {
+            Self::Position => Self::Name,
+            Self::Name => Self::Category,
+            Self::Category => Self::Position,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Position => "Sort: Position",
+            Self::Name => "Sort: Name",
+            Self::Category => "Sort: Category",
+        }
+    }
+}
+
+/// The outline's rows in `sort` order: each symbol's children sorted among
+/// themselves and kept under it.
+fn outline_order(
+    symbols: &[verdigris_application::DocumentSymbol],
+    sort: OutlineSort,
+) -> Vec<usize> {
+    use verdigris_application::CompletionKind as K;
+    if sort == OutlineSort::Position {
+        return (0..symbols.len()).collect();
+    }
+    // Each row's children, from the depths (the outline is flat, in order).
+    let mut children: Vec<Vec<usize>> = vec![Vec::new(); symbols.len() + 1];
+    let mut open: Vec<usize> = Vec::new();
+    for (i, s) in symbols.iter().enumerate() {
+        while open.last().is_some_and(|&p| symbols[p].depth >= s.depth) {
+            open.pop();
+        }
+        // Slot 0 holds the top level; row i's children are in slot i + 1.
+        let parent = open.last().map_or(0, |&p| p + 1);
+        children[parent].push(i);
+        open.push(i);
+    }
+    let category = |k: K| match k {
+        K::Module => 0,
+        K::Type | K::Interface | K::Enum => 1,
+        K::Constant => 2,
+        K::Field => 3,
+        K::Function => 4,
+        K::Variable => 5,
+        _ => 6,
+    };
+    for list in &mut children {
+        list.sort_by(|&a, &b| {
+            let (a, b) = (&symbols[a], &symbols[b]);
+            let name = a.name.to_lowercase().cmp(&b.name.to_lowercase());
+            match sort {
+                OutlineSort::Category => category(a.kind).cmp(&category(b.kind)).then(name),
+                _ => name,
+            }
+        });
+    }
+    fn walk(children: &[Vec<usize>], slot: usize, out: &mut Vec<usize>) {
+        for &i in &children[slot] {
+            out.push(i);
+            walk(children, i + 1, out);
+        }
+    }
+    let mut out = Vec::with_capacity(symbols.len());
+    walk(&children, 0, &mut out);
+    out
 }
 
 /// Which OUTLINE rows show for `filter` (any case): the symbols whose name
@@ -14047,6 +14149,45 @@ mod tests {
         let doc = app.workspace.active().unwrap().doc();
         assert_eq!(doc.folds().len(), 2);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn outline_sorts_within_each_parent() {
+        use verdigris_application::{CompletionKind as K, DocumentSymbol};
+        let sym = |name: &str, depth, kind| DocumentSymbol {
+            name: name.into(),
+            detail: None,
+            kind,
+            pos: LineCol { line: 0, col: 0 },
+            range: LineCol { line: 0, col: 0 }..LineCol { line: 0, col: 0 },
+            depth,
+        };
+        let symbols = [
+            sym("zeta", 0, K::Function),
+            sym("Beta", 0, K::Type),
+            sym("y", 1, K::Field),
+            sym("x", 1, K::Field),
+            sym("alpha", 0, K::Function),
+        ];
+        let names = |sort| -> Vec<&str> {
+            outline_order(&symbols, sort)
+                .into_iter()
+                .map(|i| symbols[i].name.as_str())
+                .collect()
+        };
+        assert_eq!(
+            names(OutlineSort::Position),
+            ["zeta", "Beta", "y", "x", "alpha"]
+        );
+        assert_eq!(
+            names(OutlineSort::Name),
+            ["alpha", "Beta", "x", "y", "zeta"]
+        );
+        assert_eq!(
+            names(OutlineSort::Category),
+            ["Beta", "x", "y", "alpha", "zeta"]
+        );
+        assert_eq!(OutlineSort::Category.next(), OutlineSort::Position);
     }
 
     #[test]
