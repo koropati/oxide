@@ -3,10 +3,12 @@
 //! no GPU driver is ever loaded. Edits go through `verdigris_application` only.
 //! The workbench follows VS Code's layout and its "Dark Modern" theme (see theme.rs).
 //!
-//! `verdigris [--measure] [--screenshot OUT.ppm] [--bench-scroll N | --bench-type N] [file-or-folder]`
+//! `verdigris [--measure] [--screenshot OUT.ppm] [--bench-scroll N | --bench-type N | --bench-open N] [file-or-folder]`
 //! - a folder becomes the Explorer root; a file opens in a tab with its folder as root
 //! - `--measure`: print `first-frame-ms <n>` to stdout
 //! - `--screenshot`: save this window's first frame as PPM, then exit
+//! - `--bench-open N`: fullscreen; each frame opens the folder's next text file
+//!   (as an Explorer click), then prints the same stats
 //! - `--bench-scroll N` / `--bench-type N`: fullscreen; each frame scrolls one line
 //!   (full repaint) or types one char (small repaint); prints frame times, then exits
 
@@ -135,6 +137,7 @@ struct Config {
     screenshot: Option<PathBuf>,
     bench_frames: usize,
     bench_type: bool,
+    bench_open: bool,
     /// The user's settings.json; `None` (tests) reads and writes no settings.
     settings: Option<PathBuf>,
     /// sessions.json beside it; `None` (tests) restores and saves no session.
@@ -174,8 +177,9 @@ impl Config {
                 Some("--screenshot") => {
                     config.screenshot = Some(args.next().ok_or("--screenshot needs a path")?.into())
                 }
-                Some(flag @ ("--bench-scroll" | "--bench-type")) => {
+                Some(flag @ ("--bench-scroll" | "--bench-type" | "--bench-open")) => {
                     config.bench_type = flag == "--bench-type";
+                    config.bench_open = flag == "--bench-open";
                     let n = args.next().and_then(|n| n.to_str()?.parse().ok());
                     config.bench_frames = n
                         .filter(|&n| n > 0)
@@ -1418,6 +1422,8 @@ struct App {
     first_frame_seen: bool,
     shot_requested: bool,
     bench: Vec<Instant>,
+    /// `--bench-open`: the files opened in turn.
+    bench_files: Option<Vec<PathBuf>>,
 }
 
 #[derive(Debug, Clone)]
@@ -1872,6 +1878,7 @@ impl App {
             first_frame_seen: false,
             shot_requested: false,
             bench: Vec::new(),
+            bench_files: None,
         };
         if let Some(path) = app.config.settings.clone() {
             app.user_settings = UserSettings::load(&path);
@@ -2258,7 +2265,7 @@ impl App {
             };
         };
         self.icon_loading = Some(entry.id.clone());
-        Task::perform(
+        blocking(
             {
                 let entry = entry.clone();
                 async move {
@@ -2301,7 +2308,7 @@ impl App {
             return Task::none();
         };
         let entry = self.icon_theme.as_ref().map(|(e, _)| e.clone());
-        Task::perform(
+        blocking(
             async move { save_icon_setting(&path, entry.as_ref()) },
             Message::SettingsSaved,
         )
@@ -2356,7 +2363,7 @@ impl App {
             return Task::none();
         };
         let entry = self.theme.clone();
-        Task::perform(
+        blocking(
             async move { save_theme_setting(&path, &entry) },
             Message::SettingsSaved,
         )
@@ -2786,7 +2793,7 @@ impl App {
                 }
                 self.market.installing = Some(listing.id.clone());
                 self.market.notice = None;
-                Task::perform(
+                blocking(
                     async move {
                         verdigris_extensions::install_from_open_vsx(
                             verdigris_extensions::OPEN_VSX,
@@ -3016,7 +3023,7 @@ impl App {
             }
             Message::ClaudeHistory => {
                 let (home, root) = (self.claude_home(), self.root());
-                Task::perform(
+                blocking(
                     async move {
                         home.map(|h| verdigris_ai::claude_code::list_sessions(&h, &root))
                             .unwrap_or_default()
@@ -3123,7 +3130,7 @@ impl App {
                 };
                 let vsix = expand_home(typed.trim());
                 self.message = format!("Installing {}…", vsix.display());
-                Task::perform(
+                blocking(
                     async move {
                         verdigris_extensions::install_vsix(&vsix, &into).map_err(|e| e.to_string())
                     },
@@ -3158,7 +3165,7 @@ impl App {
                     return Task::none();
                 }
                 let (root, home) = (self.root(), self.claude_home());
-                Task::perform(
+                blocking(
                     async move {
                         Accounts {
                             git: verdigris_git::identity(&root),
@@ -3394,7 +3401,7 @@ impl App {
                     return Task::none();
                 };
                 let (root, message) = (self.root(), self.commit_message.clone());
-                Task::perform(
+                blocking(
                     async move {
                         commit_staged(&GitCli, &root, &status, &message).map_err(|e| e.to_string())
                     },
@@ -3442,7 +3449,7 @@ impl App {
                     })
                     .flatten()
                     .map(|t| t.doc().buffer().to_string());
-                Task::perform(load_diff(path, staged, open), Message::ChangesLoaded)
+                blocking(load_diff(path, staged, open), Message::ChangesLoaded)
             }
             Message::ChangesLoaded(view) => {
                 if let Some(e) = &view.error {
@@ -4509,7 +4516,7 @@ impl App {
                         .map_or_else(|| self.root(), Path::to_path_buf)
                 };
                 // Off the UI thread: a folder may be big.
-                Task::perform(
+                blocking(
                     async move {
                         let to = verdigris_application::paste(&LocalFs, &from, &dir, cut)
                             .map_err(|e| e.to_string());
@@ -4836,7 +4843,7 @@ impl App {
             }
             Action::GitCheckout => {
                 let root = self.root();
-                Task::perform(
+                blocking(
                     async move { GitCli.branches(&root).map_err(|e| e.to_string()) },
                     Message::BranchesLoaded,
                 )
@@ -4864,7 +4871,7 @@ impl App {
                     return Task::none();
                 }
                 let root = self.root();
-                Task::perform(
+                blocking(
                     async move { GitCli.stashes(&root).map_err(|e| e.to_string()) },
                     move |r| Message::StashesLoaded(pick, r),
                 )
@@ -5088,7 +5095,7 @@ impl App {
                 }
                 None => Task::none(),
             },
-            Action::FileIconTheme => Task::perform(
+            Action::FileIconTheme => blocking(
                 async {
                     verdigris_extensions::installed_icon_themes(
                         &verdigris_extensions::extension_dirs(),
@@ -5096,7 +5103,7 @@ impl App {
                 },
                 Message::IconThemesLoaded,
             ),
-            Action::ColorTheme => Task::perform(
+            Action::ColorTheme => blocking(
                 async {
                     verdigris_extensions::installed_themes(&verdigris_extensions::extension_dirs())
                 },
@@ -5187,7 +5194,7 @@ impl App {
     // refresh (save, view switch, or the refresh button).
     fn refresh_git(&self) -> Task<Message> {
         let root = self.root();
-        Task::perform(
+        blocking(
             async move { GitCli.status(&root).map_err(|e| e.to_string()) },
             Message::GitStatus,
         )
@@ -5219,7 +5226,7 @@ impl App {
             }
             Ok(last)
         };
-        Task::perform(async move { run().map_err(|e| e.to_string()) }, move |r| {
+        blocking(async move { run().map_err(|e| e.to_string()) }, move |r| {
             Message::GitRemoteDone(what, r)
         })
     }
@@ -5236,7 +5243,7 @@ impl App {
         }
         self.git_busy = Some(what);
         let root = self.root();
-        Task::perform(
+        blocking(
             async move { GitCli.stash(&root, op).map_err(|e| e.to_string()) },
             move |r| Message::GitRemoteDone(what, r),
         )
@@ -5247,7 +5254,7 @@ impl App {
         op: impl FnOnce(PathBuf) -> std::io::Result<()> + Send + 'static,
     ) -> Task<Message> {
         let root = self.root();
-        Task::perform(
+        blocking(
             async move { op(root).map_err(|e| e.to_string()) },
             Message::GitDone,
         )
@@ -5271,7 +5278,7 @@ impl App {
         };
         let root = self.root();
         self.timeline_loading = true;
-        Task::perform(
+        blocking(
             async move {
                 let result = GitCli.history(&root, &file, 50).map_err(|e| e.to_string());
                 (file, result)
@@ -5479,7 +5486,7 @@ impl App {
         self.market.searching = true;
         self.market.notice = None;
         let query = self.market.query.clone();
-        Task::perform(
+        blocking(
             async move {
                 verdigris_extensions::search_extensions(verdigris_extensions::OPEN_VSX, &query)
                     .map_err(|e| e.to_string())
@@ -5492,7 +5499,7 @@ impl App {
         let Some(dir) = verdigris_extensions::extensions_dir() else {
             return Task::none();
         };
-        Task::perform(
+        blocking(
             async move { verdigris_extensions::installed_extensions(&dir) },
             Message::ExtList,
         )
@@ -6846,7 +6853,7 @@ impl App {
             return Task::none();
         }
         self.original_loading = Some(key.clone());
-        Task::perform(
+        blocking(
             async move {
                 let result = GitCli
                     .original(&key.0, Revision::Index)
@@ -6892,7 +6899,7 @@ impl App {
             return focus;
         }
         let root = self.root();
-        let load = Task::perform(
+        let load = blocking(
             async move { workspace_files(&LocalFs, &root, MAX_FILES).map_err(|e| e.to_string()) },
             Message::FilesLoaded,
         );
@@ -7087,7 +7094,7 @@ impl App {
         self.search_status = "Searching…".into();
         let (generation, root, opts) = (self.search_generation, self.root(), self.search_opts);
         let filter = PathFilter::new(&self.search_include, &self.search_exclude);
-        Task::perform(
+        blocking(
             async move {
                 search(&LocalFs, &root, &query, opts, &filter, MAX_SEARCH_HITS)
                     .map_err(|e| e.to_string())
@@ -7905,7 +7912,7 @@ impl App {
         self.diff = None;
         self.close_palette();
         self.settings_ui.get_or_insert_with(Default::default);
-        let load = Task::perform(
+        let load = blocking(
             async {
                 let dirs = verdigris_extensions::extension_dirs();
                 (
@@ -8660,6 +8667,27 @@ impl App {
         if self.bench.len() > self.config.bench_frames {
             println!("{}", frame_stats(&self.bench));
             return iced::exit();
+        }
+        if self.config.bench_open {
+            // The folder's text files, in turn: every frame a newly opened one.
+            let files = self.bench_files.get_or_insert_with(|| {
+                let root = self.explorer.root().to_path_buf();
+                let mut files: Vec<PathBuf> = workspace_files(&LocalFs, &root, 500)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|p| {
+                        std::fs::metadata(p).is_ok_and(|m| m.len() < 1 << 20)
+                            && !preview::is_binary_document(p)
+                            && preview::kind(p) != Some(preview::Kind::Image)
+                    })
+                    .collect();
+                files.sort();
+                files
+            });
+            let Some(next) = files.get(self.bench.len() % files.len().max(1)).cloned() else {
+                return Task::none();
+            };
+            return self.update_inner(Message::PreviewFile(next));
         }
         if self.config.bench_type {
             // A doc change already triggers a redraw; only the edited line repaints.
@@ -11685,7 +11713,7 @@ fn prompt_overlay<'a>(
 
 /// Move a dropped Explorer entry into `dir`, off the UI thread.
 fn move_entry(from: PathBuf, dir: PathBuf) -> Task<Message> {
-    Task::perform(
+    blocking(
         async move {
             let to = verdigris_application::paste(&LocalFs, &from, &dir, true)
                 .map_err(|e| e.to_string());
@@ -13056,11 +13084,27 @@ fn top_bordered(background: iced::Color) -> container::Style {
 /// Before the layout and open files are saved after they change.
 const PERSIST_DELAY: std::time::Duration = std::time::Duration::from_secs(1);
 
-/// `message` after `delay`, on a thread of the task pool (one per timer:
-/// callers keep at most one of each running).
+/// `message` after `delay` (see `blocking`: the wait holds no executor thread).
 fn timer(delay: std::time::Duration, message: Message) -> Task<Message> {
-    Task::perform(async move { std::thread::sleep(delay) }, move |()| {
-        message.clone()
+    blocking(async move { std::thread::sleep(delay) }, move |()| message)
+}
+
+/// Blocking work (git, files, processes, timers) as a task, run on a thread
+/// of its own. Inside a plain `Task::perform` it would hold one of the
+/// executor's threads, which also carry the window's messages: with a few
+/// held, a click's redraw waited for them (up to a second).
+fn blocking<T: Send + 'static>(
+    work: impl std::future::Future<Output = T> + Send + 'static,
+    then: impl FnOnce(T) -> Message + Send + 'static,
+) -> Task<Message> {
+    let (done, wait) = iced::futures::channel::oneshot::channel();
+    std::thread::spawn(move || {
+        let _ = done.send(iced::futures::executor::block_on(work));
+    });
+    Task::perform(wait, move |result| match result {
+        Ok(value) => then(value),
+        // The thread ended without an answer: nothing to report.
+        Err(_) => Message::Redraw,
     })
 }
 

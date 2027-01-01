@@ -23,8 +23,9 @@
 </table>
 
 Verdigris is an open-source code editor for Linux, macOS and Windows, written in Rust: it opens in
-about 60 ms, idles at around 27 MB of RAM, and never touches your GPU. (Measured on Linux with
-`scripts/measure_ui.py`; see [ADR-0001](docs/adr/0001-ui-framework.md).)
+about 60 ms, shows a file you click in about 15 ms, idles at around 27 MB of RAM, and never touches
+your GPU. (Measured on Linux with `scripts/measure_ui.py` and `--bench-open`; see
+[ADR-0001](docs/adr/0001-ui-framework.md).)
 
 It looks and behaves like VS Code (same layout, shortcuts, themes and `settings.json` keys), but it
 is a ground-up rewrite in Rust, aiming to be faster and to use a fraction of the memory.
