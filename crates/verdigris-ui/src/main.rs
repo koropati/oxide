@@ -1563,6 +1563,8 @@ enum Message {
     /// The answer to "discard these changes?".
     ConfirmDiscard(bool),
     OutlineFilter(String),
+    /// A breadcrumb symbol (index into the outline) was clicked.
+    BreadcrumbSymbol(usize),
     /// A file or folder dropped on the window from outside.
     FileDropped(PathBuf),
     /// Show a file or folder in the Explorer, its folders opened (a breadcrumb click).
@@ -1901,6 +1903,7 @@ impl App {
                 | QuickPick::Branches(_)
                 | QuickPick::CodeActions(_)
                 | QuickPick::Recent(_)
+                | QuickPick::Symbols(_)
                 | QuickPick::Stashes(..)
                 | QuickPick::Indentation
                 | QuickPick::LineEnding,
@@ -2152,6 +2155,7 @@ impl App {
                 | QuickPick::Branches(_)
                 | QuickPick::CodeActions(_)
                 | QuickPick::Recent(_)
+                | QuickPick::Symbols(_)
                 | QuickPick::Stashes(..)
                 | QuickPick::Indentation
                 | QuickPick::LineEnding,
@@ -3874,6 +3878,28 @@ impl App {
                     self.preview_tab = None;
                 }
                 task
+            }
+            Message::BreadcrumbSymbol(i) => {
+                let Some((_, _, symbols)) = &self.outline else {
+                    return Task::none();
+                };
+                let shown = symbol_siblings(symbols, i);
+                let choices = shown
+                    .iter()
+                    .map(|&j| {
+                        let s = &symbols[j];
+                        (s.name.clone(), s.detail.clone().unwrap_or_default())
+                    })
+                    .collect();
+                let at = shown.iter().position(|&j| j == i).unwrap_or(0);
+                let places = shown
+                    .iter()
+                    .map(|&j| (symbols[j].pos.line, symbols[j].pos.col))
+                    .collect();
+                self.close_palette();
+                self.quick_pick = Some(QuickPick::Symbols(places));
+                self.palette = Some(Palette::pick("Go to Symbol", choices, at));
+                operation::focus(palette::INPUT_ID)
             }
             Message::OutlineFilter(text) => {
                 self.outline_filter = text;
@@ -6496,6 +6522,17 @@ impl App {
                 };
                 match stashes.get(i) {
                     Some(s) => self.git_stash(pick.verb(), pick.op(s.index)),
+                    None => Task::none(),
+                }
+            }
+            Target::Choice(i) if matches!(self.quick_pick, Some(QuickPick::Symbols(_))) => {
+                let Some(QuickPick::Symbols(places)) = self.quick_pick.take() else {
+                    return Task::none();
+                };
+                match places.get(i) {
+                    Some(&(line, col)) => {
+                        self.update_inner(Message::PalettePick(Target::Line(line + 1, col + 1)))
+                    }
                     None => Task::none(),
                 }
             }
@@ -10088,7 +10125,7 @@ impl App {
         if group == self.focused
             && let Some(symbols) = symbols
         {
-            // A symbol opens Go to Symbol in Editor, to pick where to go.
+            // A symbol lists the symbols beside it, to pick where to go.
             for i in self.symbol_path() {
                 let s = &symbols[i];
                 let (glyph, color) = theme::completion_icon(s.kind);
@@ -10102,7 +10139,7 @@ impl App {
                 .align_y(Alignment::Center);
                 crumbs = crumbs
                     .push(icon(glyph::CHEVRON_RIGHT, 12).color(theme::colors().breadcrumb_fg))
-                    .push(clickable(label.into(), Message::Action(Action::GoToSymbol)));
+                    .push(clickable(label.into(), Message::BreadcrumbSymbol(i)));
             }
         }
         container(crumbs)
@@ -11219,6 +11256,8 @@ enum QuickPick {
     CodeActions(Vec<verdigris_application::CodeAction>),
     /// Open Recent: the folders, in the order shown.
     Recent(Vec<PathBuf>),
+    /// A breadcrumb's symbols: where each one shown is, (line, col).
+    Symbols(Vec<(usize, usize)>),
     Stashes(StashPick, Vec<verdigris_application::Stash>),
     Indentation,
     LineEnding,
@@ -11481,6 +11520,26 @@ fn menu_dropdown(menu: Menu) -> Element<'static, Message> {
 
 /// Gutter markers with the (document version, `git_gen`) they were computed for.
 type QuickDiff = (u64, u64, std::rc::Rc<Vec<LineChange>>);
+
+/// The symbols beside `i` in the outline: those with the same parent (the
+/// top-level ones for a top-level symbol), in order, `i` among them.
+fn symbol_siblings(symbols: &[verdigris_application::DocumentSymbol], i: usize) -> Vec<usize> {
+    let Some(depth) = symbols.get(i).map(|s| s.depth) else {
+        return Vec::new();
+    };
+    // The parent's run: back to the row above `i`'s depth, on to the next one.
+    let start = (0..i)
+        .rev()
+        .find(|&j| symbols[j].depth < depth)
+        .map_or(0, |p| p + 1);
+    symbols[start..]
+        .iter()
+        .enumerate()
+        .take_while(|(_, s)| s.depth >= depth)
+        .filter(|(_, s)| s.depth == depth)
+        .map(|(k, _)| start + k)
+        .collect()
+}
 
 /// Which OUTLINE rows show for `filter` (any case): the symbols whose name
 /// has it, and the symbols around them, so each match keeps its place.
@@ -13859,6 +13918,48 @@ mod tests {
         let _ = app.update(Message::Action(Action::FoldAll));
         let doc = app.workspace.active().unwrap().doc();
         assert_eq!(doc.folds().len(), 2);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn breadcrumb_symbols_list_their_siblings() {
+        use verdigris_application::{CompletionKind, DocumentSymbol};
+        let sym = |name: &str, depth, line| DocumentSymbol {
+            name: name.into(),
+            detail: None,
+            kind: CompletionKind::Function,
+            pos: LineCol { line, col: 4 },
+            range: LineCol { line, col: 0 }..LineCol { line, col: 9 },
+            depth,
+        };
+        let symbols = vec![
+            sym("S", 0, 0),
+            sym("impl S", 0, 2),
+            sym("new", 1, 3),
+            sym("go", 1, 6),
+            sym("inner", 2, 7),
+            sym("stop", 1, 9),
+            sym("main", 0, 12),
+        ];
+        assert_eq!(symbol_siblings(&symbols, 3), [2, 3, 5], "impl S's methods");
+        assert_eq!(symbol_siblings(&symbols, 0), [0, 1, 6], "top level");
+        assert_eq!(symbol_siblings(&symbols, 4), [4]);
+        // The click lists them; a pick goes there.
+        let text = "xxxxxxxxxx\n".repeat(14);
+        let (dir, mut app, _) = split_app("crumbsyms", &[("a.rs", text.as_str())]);
+        let path = dir.join("a.rs");
+        let version = app.workspace.active().unwrap().doc().version();
+        app.outline = Some((path, version, symbols));
+        let _ = app.update(Message::BreadcrumbSymbol(3));
+        assert!(matches!(&app.quick_pick, Some(QuickPick::Symbols(p)) if p.len() == 3));
+        let _ = app.view();
+        let _ = app.update(Message::PalettePick(Target::Choice(2)));
+        let doc = app.workspace.active().unwrap().doc();
+        assert_eq!(
+            doc.buffer().line_col(selection_of(&app).start).line,
+            9,
+            "stop"
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 
