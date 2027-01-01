@@ -45,7 +45,7 @@ Brand assets and guidelines: [docs/brand](docs/brand/README.md).
     with Convert Indentation; line endings switchable there (LF/CRLF);
   - Enter keeps the indentation, indents after `{`, `(`, `[` and `:`, opens `{}` onto its own lines, continues `///`, `//!` and `/** */` comments, and moves `else:`/`elif`/`except`/`finally` out of their block;
     a closing bracket typed first on a line goes back to its opener's indentation;
-  - brackets: auto-closing, pair colorization, matching, Go to Bracket (Ctrl+Shift+\\);
+  - brackets: auto-closing, pair colorization, matching at every cursor, Go to Bracket (Ctrl+Shift+\\);
   - highlighted occurrences of the word or selection under the cursor;
   - Find/Replace with regular expressions (Alt+C / Alt+W / Alt+R, `$1` in replacements), Find in
     Selection (Alt+L), Preserve Case (Alt+P), history for the query and the replacement (Up/Down), Go to Line, grouped undo;
