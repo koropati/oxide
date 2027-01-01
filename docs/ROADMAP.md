@@ -91,7 +91,8 @@ Legenda: ✅ selesai · ⏳ berikutnya · ☐ belum
 - ✅ Riwayat replace di widget find: Up/Down di input replace menelusuri pengganti sebelumnya (dicatat tiap Replace/Replace All dan saat widget ditutup)
 - ✅ Riwayat replace di Search view: Up/Down di input Replace menelusuri pengganti sebelumnya (dicatat saat Replace All)
 - ☐ Find lanjutan: scope ikut bergeser saat mengedit
-- ☐ Split lanjutan: grid campuran (kanan dan bawah sekaligus), drag tab antar group, ukuran group bisa di-drag, kursor terpisah per group
+- ✅ Ukuran group split bisa di-drag lewat sash di antaranya (berdampingan: tepi kanan, bertumpuk: tepi atas), minimal 120 px; group baru atau yang ditutup membagi rata lagi
+- ☐ Split lanjutan: grid campuran (kanan dan bawah sekaligus), drag tab antar group, ukuran group di sesi, kursor terpisah per group
 - ✅ Pulihkan sesi per folder seperti VS Code: file yang terbuka beserta kursornya, scroll file aktif, folder Explorer yang terbuka, layout (side bar, panel, secondary side bar, status bar, ukuran); disimpan saat jendela ditutup di `sessions.json` (30 folder terakhir)
 - ✅ Hot exit seperti VS Code (`files.hotExit`, default `onExit`): perubahan yang belum disimpan dan tab Untitled disimpan sebagai backup saat sesi disimpan/jendela ditutup, lalu kembali sebagai perubahan belum disimpan (satu undo mengembalikan isi disk); file di disk tidak disentuh
 - ✅ Ukuran jendela dan status maximized diingat di sessions.json dan dipakai saat start berikutnya (jendela maximized menyimpan ukuran sebelumnya; tidak saat fullscreen benchmark; ikut zoom jendela)

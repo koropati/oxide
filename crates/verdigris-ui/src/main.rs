@@ -310,6 +310,11 @@ struct Group {
     active: Option<u64>,
     top: f32,
     height: f32,
+    /// Its size along the split once its sash was dragged (width side by
+    /// side, height stacked); `None` shares the room equally.
+    size: Option<f32>,
+    /// Its measured size, where a drag of its sash starts from.
+    area: Size,
 }
 
 /// How the editor groups are laid out.
@@ -1566,6 +1571,9 @@ enum Message {
     /// The answer to "discard these changes?".
     ConfirmDiscard(bool),
     OutlineFilter(String),
+    /// An editor group's measured size, and its sash dragged to a size.
+    GroupArea(usize, Size),
+    GroupSize(usize, f32),
     /// A breadcrumb symbol (index into the outline) was clicked.
     BreadcrumbSymbol(usize),
     /// A file or folder dropped on the window from outside.
@@ -3882,6 +3890,19 @@ impl App {
                     self.preview_tab = None;
                 }
                 task
+            }
+            Message::GroupArea(g, size) => {
+                if let Some(group) = self.groups.get_mut(g) {
+                    group.area = size;
+                }
+                Task::none()
+            }
+            Message::GroupSize(g, px) => {
+                // Never below a usable editor.
+                if let Some(group) = self.groups.get_mut(g) {
+                    group.size = Some(px.max(120.0));
+                }
+                Task::none()
             }
             Message::BreadcrumbSymbol(i) => {
                 let Some((_, _, symbols)) = &self.outline else {
@@ -6846,6 +6867,7 @@ impl App {
 
     fn close_group(&mut self, group: usize) {
         self.groups.remove(group);
+        self.groups.iter_mut().for_each(|g| g.size = None);
         if self.groups.is_empty() {
             self.groups.push(Group::default());
         }
@@ -6901,8 +6923,11 @@ impl App {
             active: Some(id),
             top: self.top,
             height: self.height,
+            ..Group::default()
         };
         self.groups.insert(self.focused + 1, new);
+        // A new group: the room is shared equally again.
+        self.groups.iter_mut().for_each(|g| g.size = None);
         self.focused += 1;
         // The new editor opens where the old one was scrolled to.
         redraw_after(operation::scroll_to(
@@ -7287,6 +7312,7 @@ impl App {
                 active: g.active.and_then(|i| tab_of.get(&i).copied()),
                 top: 0.0,
                 height: self.height,
+                ..Group::default()
             })
             .filter(|g| !g.tabs.is_empty())
             .take(MAX_GROUPS)
@@ -9950,7 +9976,9 @@ impl App {
         self.workspace.tabs().get(self.workspace.index_of(id)?)
     }
 
-    /// The editor groups side by side (or stacked), split by 1px lines.
+    /// The editor groups side by side (or stacked), split by 1px lines with
+    /// a sash to drag: side by side the right edge of each group but the
+    /// last, stacked the top edge of each but the first.
     fn editor_groups(&self) -> Element<'_, Message> {
         let one = |g: usize| -> Element<'_, Message> {
             column![self.tab_bar(g), self.breadcrumbs(g), self.editor_area(g)]
@@ -9961,8 +9989,9 @@ impl App {
         if self.groups.len() == 1 {
             return one(0);
         }
+        let last = self.groups.len() - 1;
         let mut parts: Vec<Element<'_, Message>> = Vec::new();
-        for g in 0..self.groups.len() {
+        for (g, group) in self.groups.iter().enumerate() {
             if g > 0 {
                 let line = match self.split {
                     SplitAxis::Right => Space::new().width(1).height(Length::Fill),
@@ -9974,7 +10003,30 @@ impl App {
                         .into(),
                 );
             }
-            parts.push(one(g));
+            let measured: Element<'_, Message> = iced::widget::sensor(one(g))
+                .on_show(move |size| Message::GroupArea(g, size))
+                .on_resize(move |size| Message::GroupArea(g, size))
+                .into();
+            let resize = move |px| Message::GroupSize(g, px);
+            let part: Element<'_, Message> = match (self.split, g) {
+                (SplitAxis::Right, g) if g < last => {
+                    let width = group.size.unwrap_or(group.area.width);
+                    let sized = container(measured)
+                        .width(group.size.map_or(Length::FillPortion(1), Length::Fixed));
+                    Sash::new(sized, Edge::Right, width, resize).into()
+                }
+                (SplitAxis::Down, g) if g > 0 => {
+                    let height = group.size.unwrap_or(group.area.height);
+                    let sized = container(measured)
+                        .height(group.size.map_or(Length::FillPortion(1), Length::Fixed));
+                    Sash::new(sized, Edge::Top, height, resize).into()
+                }
+                _ => container(measured)
+                    .width(Length::FillPortion(1))
+                    .height(Length::FillPortion(1))
+                    .into(),
+            };
+            parts.push(part);
         }
         match self.split {
             SplitAxis::Right => row(parts).into(),
@@ -13833,6 +13885,26 @@ mod tests {
         let _ = app.run(Command::SetCursor(1));
         shift(&mut app, Named::ArrowDown);
         assert_eq!(sels(&app), [(1, 6)]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn split_groups_resize_by_their_sash() {
+        let (dir, mut app, _) = split_app("groupsize", &[("a.rs", "a")]);
+        let _ = app.update(Message::Action(Action::SplitRight));
+        let _ = app.update(Message::GroupArea(0, Size::new(500.0, 600.0)));
+        assert_eq!(app.groups[0].area.width, 500.0);
+        let _ = app.view();
+        // Dragged: that width from now on (never below a usable editor).
+        let _ = app.update(Message::GroupSize(0, 320.0));
+        assert_eq!(app.groups[0].size, Some(320.0));
+        let _ = app.view();
+        let _ = app.update(Message::GroupSize(0, 20.0));
+        assert_eq!(app.groups[0].size, Some(120.0));
+        // Another group: the room is shared equally again.
+        let _ = app.update(Message::Action(Action::SplitDown));
+        assert!(app.groups.iter().all(|g| g.size.is_none()));
+        let _ = app.view();
         let _ = std::fs::remove_dir_all(dir);
     }
 
