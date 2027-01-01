@@ -66,7 +66,7 @@ Brand assets and guidelines: [docs/brand](docs/brand/README.md).
 - **Languages:** tree-sitter highlighting, word-based suggestions in any file, and through language
   servers: diagnostics (F8 / Shift+F8
   walks them across files, Alt+F8 within one), completion,
-  hover, signature help, Go to Definition / Type Definition / Implementations (Ctrl+F12), references (a list, or the REFERENCES panel with Shift+Alt+F12), symbols in the file (Ctrl+Shift+O) and the
+  hover, signature help, Go to / Peek Definition (F12 / Alt+F12), Type Definition, Implementations (Ctrl+F12), references (a list, or the REFERENCES panel with Shift+Alt+F12), symbols in the file (Ctrl+Shift+O) and the
   workspace (Ctrl+T), Quick Fix and refactorings (Ctrl+.), rename and formatting (also on save with
   `editor.formatOnSave`).
 - **Git:** status in the Explorer, gutter markers, Source Control (stage, commit, discard after a confirmation; also on right-click), branches,

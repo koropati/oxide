@@ -426,6 +426,8 @@ enum Action {
     CommandPalette,
     GoToDefinition,
     GoToTypeDefinition,
+    /// Peek Definition (Alt+F12): the definition in a card under the cursor.
+    PeekDefinition,
     /// Go to Implementations (Ctrl+F12): one jumps there, several are listed.
     GoToImplementation,
     FormatDocument,
@@ -798,6 +800,7 @@ fn menu_items(menu: Menu) -> &'static [(&'static str, &'static str, Action)] {
             ),
             ("Go to Definition", "F12", Action::GoToDefinition),
             ("Go to Type Definition", "", Action::GoToTypeDefinition),
+            ("Peek Definition", "Alt+F12", Action::PeekDefinition),
             (
                 "Go to Implementations",
                 "Ctrl+F12",
@@ -902,6 +905,7 @@ fn shortcut_action(key: &Key, m: Modifiers) -> Option<Action> {
         }
         Key::Named(Named::F12) if m.shift() && m.alt() => Some(Action::FindAllReferences),
         Key::Named(Named::F12) if m.control() => Some(Action::GoToImplementation),
+        Key::Named(Named::F12) if m.alt() && !m.shift() => Some(Action::PeekDefinition),
         Key::Named(Named::F12) if m.shift() => Some(Action::FindReferences),
         Key::Named(Named::F12) => Some(Action::GoToDefinition),
         Key::Named(Named::F8) => Some(Action::Problem {
@@ -1135,6 +1139,9 @@ struct App {
     diagnostics: std::collections::HashMap<PathBuf, Vec<Diagnostic>>,
     /// The Go to Definition request still wanted (newer ones replace it).
     definition_request: Option<u64>,
+    /// Peek Definition: the request is a peek, and the card it opened.
+    peek_wanted: bool,
+    peek: Option<Peek>,
     /// A pull/push/fetch/sync running (its label), so another waits.
     git_busy: Option<&'static str>,
     /// Paths a first Discard click asked about.
@@ -1702,6 +1709,8 @@ impl App {
             lsp_synced: Default::default(),
             diagnostics: Default::default(),
             definition_request: None,
+            peek_wanted: false,
+            peek: None,
             references_request: None,
             references_to_panel: false,
             reference_list: Vec::new(),
@@ -2344,6 +2353,15 @@ impl App {
         self.sync_folding();
         self.sync_preview_tab();
         self.sync_reveal();
+        // A peek card belongs to the text it was opened on.
+        let shown = self.workspace.active().map(|t| (t.id(), t.doc().version()));
+        if self
+            .peek
+            .as_ref()
+            .is_some_and(|p| Some((p.tab, p.version)) != shown)
+        {
+            self.peek = None;
+        }
         self.sync_completion();
         self.sync_signature();
         // Frames stop once the window is idle, so a pending shot is checked after every update.
@@ -2382,6 +2400,7 @@ impl App {
                 }
                 self.search_focus = false;
                 self.explorer_focus = false;
+                self.peek = None;
                 self.focus_group(group);
                 self.focus_pane = None;
                 self.completion = None;
@@ -2488,6 +2507,7 @@ impl App {
                     && self.corner.take().is_none()
                     && self.context_menu.take().is_none()
                     && self.pending_move.take().is_none()
+                    && self.peek.take().is_none()
                     && self.confirm_discard.take().is_none()
                     && self.find.take().is_none()
                 {
@@ -4027,6 +4047,7 @@ impl App {
                 Task::none()
             }
             Message::OpenAt(path, line, col) => {
+                self.peek = None;
                 // A result opened from the Search view: its query is kept.
                 if std::mem::take(&mut self.search_focus) {
                     self.search_history.remember(&self.search_query);
@@ -4911,7 +4932,11 @@ impl App {
                 operation::focus(VSIX_INPUT_ID)
             }
             Action::CommandPalette => self.open_palette(">"),
-            Action::GoToDefinition | Action::GoToTypeDefinition | Action::GoToImplementation => {
+            Action::GoToDefinition
+            | Action::GoToTypeDefinition
+            | Action::GoToImplementation
+            | Action::PeekDefinition => {
+                self.peek_wanted = action == Action::PeekDefinition;
                 self.go_to_definition(action);
                 Task::none()
             }
@@ -5747,6 +5772,12 @@ impl App {
                     return Task::none();
                 }
                 self.definition_request = None;
+                if std::mem::take(&mut self.peek_wanted)
+                    && let Some(l) = locations.first()
+                {
+                    self.peek = self.peek_at(l.clone());
+                    return Task::none();
+                }
                 match locations.into_iter().next() {
                     Some(l) => {
                         return self.update_inner(Message::OpenAt(l.path, l.pos.line, l.pos.col));
@@ -6406,6 +6437,82 @@ impl App {
         self.quick_pick = Some(QuickPick::References(found));
         self.palette = Some(Palette::pick("References", choices, 0));
         operation::focus(palette::INPUT_ID)
+    }
+
+    /// A Peek Definition card for `target`, under the cursor: its file's lines
+    /// around it, read from the open tab or the disk.
+    fn peek_at(&self, target: verdigris_application::Location) -> Option<Peek> {
+        let tab = self.workspace.active()?;
+        let doc = tab.doc();
+        let at = doc.selections().as_slice().last()?.head;
+        let open = self
+            .workspace
+            .tabs()
+            .iter()
+            .find(|t| t.path() == Some(target.path.as_path()));
+        let text = match open {
+            Some(t) => t.doc().buffer().to_string(),
+            None => std::fs::read_to_string(&target.path).ok()?,
+        };
+        let first = target.pos.line.saturating_sub(2);
+        let lines = text
+            .lines()
+            .skip(first)
+            .take(PEEK_LINES)
+            .map(|l| l.replace('\t', "    "))
+            .collect();
+        Some(Peek {
+            tab: tab.id(),
+            version: doc.version(),
+            at,
+            target,
+            first,
+            lines,
+        })
+    }
+
+    /// The peek card: the file and line (a click opens it there) over the code.
+    fn peek_view(&self, p: &Peek) -> (Element<'static, Message>, f32) {
+        let c = theme::colors();
+        let file = p
+            .target
+            .path
+            .strip_prefix(self.explorer.root())
+            .unwrap_or(&p.target.path);
+        let title = button(
+            text(format!("{}:{}", file.display(), p.target.pos.line + 1))
+                .size(12)
+                .color(c.accent),
+        )
+        .padding([2, 8])
+        .on_press(Message::OpenAt(
+            p.target.path.clone(),
+            p.target.pos.line,
+            p.target.pos.col,
+        ))
+        .style(|_, status| theme::flat(false, status, theme::colors().fg));
+        let mut code = column![];
+        for (i, line) in p.lines.iter().enumerate() {
+            let target = p.first + i == p.target.pos.line;
+            let row = container(editor::mono(line.clone()).color(c.fg))
+                .width(Length::Fill)
+                .padding([0, 8])
+                .style(move |_| {
+                    if target {
+                        theme::filled(theme::colors().selection)
+                    } else {
+                        container::Style::default()
+                    }
+                });
+            code = code.push(row);
+        }
+        let height = 28.0 + p.lines.len() as f32 * editor::LINE_HEIGHT + 8.0;
+        let card = container(column![title, scrollable(code)])
+            .width(640)
+            .max_height(height)
+            .padding([2, 0])
+            .style(widget_card);
+        (card.into(), height)
     }
 
     /// The code on each reference's line, trimmed. Each file read once:
@@ -10677,6 +10784,10 @@ impl App {
             let (card, height) = completion_view(c);
             layers.push(place(c.anchor, card, height, false));
         }
+        if let Some(p) = &self.peek {
+            let (card, height) = self.peek_view(p);
+            layers.push(place(p.at, card, height, false));
+        }
         if let Some(find) = &self.find {
             layers.push(find_view(find));
         }
@@ -12000,6 +12111,22 @@ struct HoverPopup {
     at: usize,
     /// Markdown, once the server answered.
     text: Option<String>,
+}
+
+/// Lines a Peek Definition card shows.
+const PEEK_LINES: usize = 12;
+
+/// A Peek Definition card: under the cursor offset `at`, the lines of the
+/// definition's file from `first` on.
+#[derive(Debug)]
+struct Peek {
+    /// The tab and text version it was opened on.
+    tab: u64,
+    version: u64,
+    at: usize,
+    target: verdigris_application::Location,
+    first: usize,
+    lines: Vec<String>,
 }
 
 #[derive(Debug)]
@@ -14317,6 +14444,50 @@ mod tests {
             ["Beta", "x", "y", "alpha", "zeta"]
         );
         assert_eq!(OutlineSort::Category.next(), OutlineSort::Position);
+    }
+
+    #[test]
+    fn peek_definition_shows_the_code_under_the_cursor() {
+        let text = "fn target() {}\nfn main() {\n    target();\n}\n";
+        let (dir, mut app, _) = split_app("peek", &[("a.rs", text)]);
+        let path = dir.join("a.rs");
+        let _ = app.run(Command::SetCursor(text.find("target();").unwrap()));
+        assert_eq!(
+            shortcut_action(&Key::Named(Named::F12), Modifiers::ALT),
+            Some(Action::PeekDefinition)
+        );
+        // The server's answer to a peek opens the card instead of jumping.
+        app.definition_request = Some(3);
+        app.peek_wanted = true;
+        let at = |line, col| verdigris_application::Location {
+            path: path.clone(),
+            pos: LineCol { line, col },
+        };
+        let _ = app.update(Message::Lsp(
+            "rust",
+            LanguageEvent::Definition(3, vec![at(0, 3)]),
+        ));
+        let peek = app.peek.as_ref().expect("a peek card");
+        assert_eq!((peek.first, peek.lines[0].as_str()), (0, "fn target() {}"));
+        assert_eq!(
+            selection_of(&app).start,
+            text.find("target();").unwrap(),
+            "no jump"
+        );
+        let _ = app.view();
+        // Escape closes it; an edit too.
+        let _ = app.update(Message::Escape);
+        assert!(app.peek.is_none());
+        app.definition_request = Some(4);
+        app.peek_wanted = true;
+        let _ = app.update(Message::Lsp(
+            "rust",
+            LanguageEvent::Definition(4, vec![at(0, 3)]),
+        ));
+        assert!(app.peek.is_some());
+        let _ = app.update(Message::Paste(Some("x".into())));
+        assert!(app.peek.is_none());
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
