@@ -1340,6 +1340,9 @@ struct App {
     cursor_redo: Vec<Ranges>,
     /// Shift+Alt+drag: where the column selection started (line, visual column).
     box_from: Option<(usize, usize)>,
+    /// A drag after a double-click (by words) or a triple-click (`true`: by
+    /// lines), from the unit first selected.
+    drag_unit: Option<(bool, std::ops::Range<usize>)>,
     /// Column Selection Mode, and the box Shift+Arrows grow in it: (anchor,
     /// head) as (line, visual column), and the selections that box made.
     column_mode: bool,
@@ -1822,6 +1825,7 @@ impl App {
             search_in_replace: false,
             search_replace_history: History::default(),
             box_from: None,
+            drag_unit: None,
             column_mode: false,
             box_keys: None,
             cursor_seen: None,
@@ -2417,6 +2421,7 @@ impl App {
                 Task::none()
             }
             Message::EditorPress(group, point, modifiers) => {
+                self.drag_unit = None;
                 if let Some(find) = &mut self.find {
                     find.focus = None;
                 }
@@ -2497,6 +2502,23 @@ impl App {
                     point,
                     self.editor_options(),
                 );
+                // After a double (triple) click the selection grows by words (lines).
+                if let Some((lines, anchor)) = self.drag_unit.clone() {
+                    let b = tab.doc().buffer();
+                    let unit = if lines {
+                        let line = b.line_col(pos).line;
+                        let start = b.char_at(LineCol { line, col: 0 });
+                        start..b.next_line_start(start + b.line_len(line))
+                    } else {
+                        b.word_range_at(pos)
+                    };
+                    let range = if unit.start < anchor.start {
+                        (anchor.end, unit.start)
+                    } else {
+                        (anchor.start, unit.end.max(anchor.end))
+                    };
+                    return self.run(Command::Select(vec![range]));
+                }
                 self.run(Command::SelectTo(pos))
             }
             Message::Escape => {
@@ -2555,6 +2577,7 @@ impl App {
                 let line = b.line_col(pos).line;
                 let start = b.char_at(LineCol { line, col: 0 });
                 let end = b.next_line_start(start + b.line_len(line));
+                self.drag_unit = Some((true, start..end));
                 self.run(Command::Select(vec![(start, end)]))
             }
             Message::EditorDoubleClick(group, point) => {
@@ -2568,7 +2591,15 @@ impl App {
                     point,
                     self.editor_options(),
                 );
-                self.run(Command::SelectWordAt(pos))
+                let task = self.run(Command::SelectWordAt(pos));
+                self.drag_unit = self.workspace.active().and_then(|t| {
+                    t.doc()
+                        .selections()
+                        .as_slice()
+                        .last()
+                        .map(|s| (false, s.range()))
+                });
+                task
             }
             Message::ReplaceInput(text) => {
                 self.replace_text = text;
@@ -14605,6 +14636,32 @@ mod tests {
             app.message.contains("No language server")
                 || app.output.iter().any(|l| l.contains("No language server"))
         );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn dragging_after_double_or_triple_click_goes_by_words_or_lines() {
+        let (dir, mut app, _) =
+            split_app("worddrag", &[("a.rs", "alpha beta gamma\nsecond line\n")]);
+        let cw = app.editor_char_width;
+        let gutter = editor::gutter_cols(3, app.prefs.line_numbers) as f32;
+        let lh = app.line_height();
+        let at = |col: f32, line: f32| iced::Point::new((gutter + col) * cw, (line + 0.5) * lh);
+        let _ = app.update(Message::EditorDoubleClick(0, at(7.0, 0.0))); // beta
+        assert_eq!(selection_of(&app), 6..10);
+        let _ = app.update(Message::EditorDrag(at(13.0, 0.0))); // into gamma
+        assert_eq!(selection_of(&app), 6..16, "to gamma's end");
+        let _ = app.update(Message::EditorDrag(at(1.0, 0.0))); // back into alpha
+        let doc = app.workspace.active().unwrap().doc();
+        let s = doc.selections().as_slice()[0];
+        assert_eq!((s.anchor, s.head), (10, 0), "alpha's start, beta still in");
+        // Triple-click then drag down: whole lines.
+        let _ = app.update(Message::EditorTripleClick(0, at(2.0, 0.0)));
+        let _ = app.update(Message::EditorDrag(at(3.0, 1.0)));
+        assert_eq!(selection_of(&app), 0..29);
+        // A plain press ends it.
+        let _ = app.update(Message::EditorPress(0, at(2.0, 1.0), Modifiers::empty()));
+        assert!(app.drag_unit.is_none());
         let _ = std::fs::remove_dir_all(dir);
     }
 
