@@ -236,6 +236,27 @@ fn blank_indent(doc: &Document, line: usize) -> usize {
     up.unwrap_or(0).max(down.unwrap_or(0))
 }
 
+/// The bracket pairs to highlight, as offsets: at every cursor, as VS Code
+/// does; the primary's wherever it is, the others' when on a `visible` line
+/// (each a bounded scan, at most 100 of them).
+fn matched_brackets(doc: &Document, visible: std::ops::Range<usize>) -> Vec<usize> {
+    let b = doc.buffer();
+    let mut out: Vec<usize> = doc
+        .selections()
+        .as_slice()
+        .iter()
+        .rev()
+        .enumerate()
+        .filter(|(i, s)| *i == 0 || visible.contains(&b.line_col(s.head).line))
+        .take(100)
+        .filter_map(|(_, s)| b.matching_bracket(s.head))
+        .flat_map(|(o, c)| [o, c])
+        .collect();
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
 /// The active indent guide, as VS Code draws it brighter: the guide of the
 /// block holding `line` (the block it opens, when it opens one), as (its
 /// column, the lines it runs through). Only looked for around `visible`.
@@ -994,13 +1015,7 @@ pub fn view<'a, M: Clone + 'a>(
         .collect();
     // Read once per view: scrolling rebuilds every visible line each frame.
     let colors = theme::colors();
-    // LIMIT: the primary cursor only; VS Code matches brackets at every cursor.
-    let brackets = doc
-        .selections()
-        .as_slice()
-        .last()
-        .and_then(|s| doc.buffer().matching_bracket(s.head))
-        .map_or(Vec::new(), |(o, c)| vec![o, c]);
+    let brackets = matched_brackets(doc, rows.line(first)..rows.line(last.saturating_sub(1)) + 1);
     let active = opts.guide.and_then(|_| {
         let visible = rows.line(first)..rows.line(last.saturating_sub(1)) + 1;
         active_guide(doc, primary_line, opts.tab_size, visible)
@@ -1848,6 +1863,17 @@ mod tests {
             got,
             [(0, colors.bracket_pair(0)), (1, colors.bracket_unexpected)]
         );
+    }
+
+    #[test]
+    fn brackets_match_at_every_cursor() {
+        let mut doc = Document::new("f(a)\ng[b]\nh{c}\n");
+        use verdigris_application::{Selection, Selections};
+        let sels = vec![Selection::cursor(1), Selection::cursor(6)];
+        doc.set_selections(Selections::new(sels).unwrap()).unwrap();
+        assert_eq!(matched_brackets(&doc, 0..3), [1, 3, 6, 8]);
+        // Off screen, only the primary (the last) still counts.
+        assert_eq!(matched_brackets(&doc, 2..3), [6, 8]);
     }
 
     #[test]
