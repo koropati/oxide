@@ -93,8 +93,8 @@ Legenda: ✅ selesai · ⏳ berikutnya · ☐ belum
 - ☐ Split lanjutan: grid campuran (kanan dan bawah sekaligus), drag tab antar group, ukuran group bisa di-drag, kursor terpisah per group
 - ✅ Pulihkan sesi per folder seperti VS Code: file yang terbuka beserta kursornya, scroll file aktif, folder Explorer yang terbuka, layout (side bar, panel, secondary side bar, status bar, ukuran); disimpan saat jendela ditutup di `sessions.json` (30 folder terakhir)
 - ✅ Hot exit seperti VS Code (`files.hotExit`, default `onExit`): perubahan yang belum disimpan dan tab Untitled disimpan sebagai backup saat sesi disimpan/jendela ditutup, lalu kembali sebagai perubahan belum disimpan (satu undo mengembalikan isi disk); file di disk tidak disentuh
-- ✅ Ukuran jendela diingat di sessions.json dan dipakai saat start berikutnya (tidak saat dimaksimalkan atau fullscreen benchmark; ikut zoom jendela)
-- ☐ Sesi lanjutan: split group dan scroll semua tab, status maximized, hot exit untuk file tunggal dan saat crash
+- ✅ Ukuran jendela dan status maximized diingat di sessions.json dan dipakai saat start berikutnya (jendela maximized menyimpan ukuran sebelumnya; tidak saat fullscreen benchmark; ikut zoom jendela)
+- ☐ Sesi lanjutan: split group dan scroll semua tab, hot exit untuk file tunggal dan saat crash
 - ✅ Settings seperti VS Code:
   - **Editor Settings** (Ctrl+,): pencarian, kategori, kontrol per jenis, tanda "modified", Reset, dan Open Settings (JSON).
   - **Pengaturan yang berlaku** (`settings.json`, kunci VS Code):

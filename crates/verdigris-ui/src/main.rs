@@ -7695,7 +7695,7 @@ impl App {
 
     fn save_session(&mut self) {
         // The layout of every window is remembered, folder or single file,
-        // and its size unless maximized (the size it opens at next time).
+        // and its size and whether it was maximized (how it opens next time).
         if let Some(file) = self.config.sessions.clone() {
             // Resize events report sizes divided by the zoom; the window's own
             // size is without it. Benchmarks and screenshots run fullscreen.
@@ -7706,10 +7706,10 @@ impl App {
             );
             let fullscreen = self.config.bench_frames > 0 || self.config.screenshot.is_some();
             let saved = session::save_layout(&file, &self.layout()).and_then(|()| {
-                if self.maximized || fullscreen {
+                if fullscreen {
                     Ok(())
                 } else {
-                    session::save_window_size(&file, size)
+                    session::save_window(&file, size, self.maximized)
                 }
             });
             if let Err(e) = saved {
@@ -12304,8 +12304,13 @@ fn main() -> iced::Result {
         .as_deref()
         .and_then(session::window_size)
         .map_or(WINDOW_SIZE, |(w, h)| Size::new(w, h));
+    let maximized = config
+        .sessions
+        .as_deref()
+        .is_some_and(session::window_maximized);
     let window = window::Settings {
         size,
+        maximized: maximized && config.bench_frames == 0,
         fullscreen: config.bench_frames > 0,
         icon: window::icon::from_rgba(ICON_RGBA.to_vec(), 64, 64).ok(),
         // Wayland app_id / X11 WM_CLASS on Linux: lets desktops match the window
