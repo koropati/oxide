@@ -188,7 +188,8 @@ Legenda: ✅ selesai · ⏳ berikutnya · ☐ belum
 - ✅ Go to Next/Previous Problem seperti VS Code: F8 / Shift+F8 lintas file (menu Go), Alt+F8 / Shift+Alt+F8 di file aktif; urutan panel Problems, berputar, hint dilewati, pesan masalah tampil di status bar
 - ✅ Word-based suggestions seperti VS Code (`editor.wordBasedSuggestions`, default `currentDocument`): file tanpa language server (dan file Untitled) mendapat completion dari kata-kata dokumen, yang terdekat dulu
 - ☐ Code action lanjutan: lampu bohlam, `workspace/executeCommand`, `codeAction/resolve`, Refactor... (Ctrl+Shift+R), Source Action
-- ☐ Sinkronisasi inkremental; peek view / panel References, inlay hint, snippet
+- ✅ Find All References (Shift+Alt+F12, `references-view.findReferences`): hasil di tab REFERENCES panel bawah, dikelompokkan per file dengan baris kodenya, klik untuk menuju; Go to References (Shift+F12) tetap quick pick
+- ☐ Sinkronisasi inkremental; peek view, inlay hint, snippet
 - ☐ `verdigris-dap`: launch/attach, breakpoint, step, stack/variables, debug console
 - ☐ Konfigurasi server dari `settings.json` / `launch.json` gaya VS Code
 
