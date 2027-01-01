@@ -401,6 +401,11 @@ enum Action {
     SaveAs,
     CloseTab,
     NextTab,
+    /// Scroll the view by rows without moving the cursor (a page for
+    /// |rows| >= 1000: scrollPageUp/Down).
+    Scroll {
+        rows: i32,
+    },
     PrevTab,
     Undo,
     Redo,
@@ -882,6 +887,22 @@ fn palette_commands() -> Vec<(String, String, Action)> {
 /// Workbench shortcuts, checked before editing keys.
 fn shortcut_action(key: &Key, m: Modifiers) -> Option<Action> {
     match key {
+        // VS Code: Ctrl+PageDown / Ctrl+PageUp switch editors.
+        Key::Named(Named::PageDown) if m.command() && !m.shift() => Some(Action::NextTab),
+        Key::Named(Named::PageUp) if m.command() && !m.shift() => Some(Action::PrevTab),
+        // Alt+PageUp/PageDown scroll a page, Ctrl+Up/Down a line (the cursor stays).
+        Key::Named(Named::PageDown) if m.alt() => Some(Action::Scroll { rows: 1000 }),
+        Key::Named(Named::PageUp) if m.alt() => Some(Action::Scroll { rows: -1000 }),
+        Key::Named(Named::ArrowDown)
+            if m.control() && !m.shift() && !m.alt() && !cfg!(target_os = "macos") =>
+        {
+            Some(Action::Scroll { rows: 1 })
+        }
+        Key::Named(Named::ArrowUp)
+            if m.control() && !m.shift() && !m.alt() && !cfg!(target_os = "macos") =>
+        {
+            Some(Action::Scroll { rows: -1 })
+        }
         Key::Named(Named::Tab) if m.control() => Some(if m.shift() {
             Action::PrevTab
         } else {
@@ -4463,6 +4484,28 @@ impl App {
                 Some(id) => self.close_tab(self.focused, id),
                 None => Task::none(),
             },
+            Action::Scroll { rows } => {
+                let lh = self.line_height();
+                let rows = if rows.abs() >= 1000 {
+                    let page = ((self.height / lh).floor() as i32 - 1).max(1);
+                    page * rows.signum()
+                } else {
+                    rows
+                };
+                let total = self
+                    .workspace
+                    .active()
+                    .map_or(0, |t| self.rows_for(t).count());
+                let max_top = (total as f32 * lh - self.height).max(0.0);
+                self.top = (self.top + rows as f32 * lh).clamp(0.0, max_top);
+                redraw_after(operation::scroll_to(
+                    editor::scroll_id(self.focused),
+                    AbsoluteOffset {
+                        x: None,
+                        y: Some(self.top),
+                    },
+                ))
+            }
             Action::NextTab | Action::PrevTab => {
                 // Within the focused group, as VS Code cycles.
                 let g = &self.groups[self.focused];
@@ -14524,6 +14567,38 @@ mod tests {
         key(&mut app, Named::PageUp, Modifiers::empty());
         assert_eq!(selection_of(&app), 0..0, "past the top: the start");
         assert_eq!(app.top, 0.0);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn scroll_lines_and_pages_and_switch_editors() {
+        let text: String = (0..100).map(|i| format!("line {i}\n")).collect();
+        let (dir, mut app, ids) =
+            split_app("scrollkeys", &[("a.rs", text.as_str()), ("b.rs", "b")]);
+        let _ = app.update(Message::ActivateTab(0, ids[0]));
+        let lh = app.line_height();
+        app.height = 10.0 * lh;
+        let key = |app: &mut App, k: Named, m: Modifiers| press(app, Key::Named(k), m, None);
+        let cursor = selection_of(&app);
+        if !cfg!(target_os = "macos") {
+            key(&mut app, Named::ArrowDown, Modifiers::CTRL);
+            key(&mut app, Named::ArrowDown, Modifiers::CTRL);
+            assert_eq!(app.top, 2.0 * lh, "two lines down");
+            assert_eq!(selection_of(&app), cursor, "the cursor stays");
+            key(&mut app, Named::ArrowUp, Modifiers::CTRL);
+            assert_eq!(app.top, lh);
+        }
+        key(&mut app, Named::PageDown, Modifiers::ALT);
+        assert_eq!(app.top, 10.0 * lh, "a page (9 rows) more");
+        assert_eq!(selection_of(&app), cursor);
+        key(&mut app, Named::PageUp, Modifiers::ALT);
+        key(&mut app, Named::PageUp, Modifiers::ALT);
+        assert_eq!(app.top, 0.0, "not past the top");
+        // Ctrl+PageDown: the next editor.
+        key(&mut app, Named::PageDown, Modifiers::COMMAND);
+        assert_eq!(app.workspace.active().unwrap().id(), ids[1]);
+        key(&mut app, Named::PageUp, Modifiers::COMMAND);
+        assert_eq!(app.workspace.active().unwrap().id(), ids[0]);
         let _ = std::fs::remove_dir_all(dir);
     }
 
