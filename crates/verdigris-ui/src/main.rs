@@ -1313,6 +1313,9 @@ struct App {
     pinned: std::collections::HashSet<u64>,
     /// Where each tab was last scrolled to, for coming back to it.
     tab_tops: HashMap<u64, f32>,
+    /// Expand Selection waiting for the language server: (request, version,
+    /// the selections it was asked about).
+    expand_request: Option<(u64, u64, Ranges)>,
     /// The Explorer entry being dragged.
     dragging: Option<PathBuf>,
     /// A drop waiting for its confirmation: (what, into which folder).
@@ -1768,6 +1771,7 @@ impl App {
             pinned: Default::default(),
             revealed: None,
             dragging: None,
+            expand_request: None,
             tab_tops: HashMap::new(),
             pending_move: None,
             accounts: None,
@@ -4437,23 +4441,27 @@ impl App {
             Action::CursorsAtLineEnds => self.select(Command::CursorsAtLineEnds),
             Action::IndentLines => self.run(Command::IndentLines(self.indent_unit())),
             Action::ExpandSelection => {
+                // With a language server, its selection ranges join in when
+                // they arrive; pressed again while waiting, it goes on without.
                 let now = self.selection_ranges();
-                if self.expanded.as_ref() != Some(&now) {
-                    self.expand_history.clear();
+                if self.expand_request.take().is_none()
+                    && let Some(tab) = self.workspace.active()
+                {
+                    let version = tab.doc().version();
+                    let b = tab.doc().buffer();
+                    let positions: Vec<LineCol> = tab
+                        .doc()
+                        .selections()
+                        .iter()
+                        .map(|s| b.line_col(s.start()))
+                        .collect();
+                    if let Some((client, path, _)) = self.active_client() {
+                        let request = client.selection_ranges(&path, &positions);
+                        self.expand_request = Some((request, version, now));
+                        return Task::none();
+                    }
                 }
-                self.expand_history.push(now);
-                // The syntax tree's nodes join the word/string/bracket units.
-                let nodes = self
-                    .workspace
-                    .active()
-                    .and_then(|t| {
-                        let language = self.highlighter.language_for(t.path()?)?;
-                        Some(syntax_units(&self.highlighter, language, t.doc()))
-                    })
-                    .unwrap_or_default();
-                let task = self.select(Command::ExpandSelection(nodes));
-                self.expanded = Some(self.selection_ranges());
-                task
+                self.expand(Vec::new())
             }
             Action::IndentationPicker => {
                 let choices = INDENT_CHOICES
@@ -5717,6 +5725,35 @@ impl App {
                     palette.symbols = Some(symbols);
                 }
             }
+            LanguageEvent::SelectionRanges(id, ranges) => {
+                let Some((request, version, before)) = self.expand_request.take() else {
+                    return Task::none();
+                };
+                let Some(tab) = self.workspace.active() else {
+                    return Task::none();
+                };
+                // Only for the text and selections it was asked about.
+                if request != id
+                    || tab.doc().version() != version
+                    || self.selection_ranges() != before
+                {
+                    return Task::none();
+                }
+                let b = tab.doc().buffer();
+                let lines = b.len_lines();
+                let offset = |lc: LineCol| {
+                    if lc.line >= lines {
+                        b.len_chars()
+                    } else {
+                        b.char_at(lc)
+                    }
+                };
+                let nodes = ranges
+                    .into_iter()
+                    .map(|r| offset(r.start)..offset(r.end))
+                    .collect();
+                return self.expand(nodes);
+            }
             LanguageEvent::FoldingRanges(id, ranges) => {
                 let Some((request, path, version)) = self.folding_request.take() else {
                     return Task::none();
@@ -5820,6 +5857,7 @@ impl App {
                 self.lsp_synced.retain(|_, (s, _)| *s != server);
                 // Its answers won't come: ask the next server.
                 self.outline_request = None;
+                self.expand_request = None;
                 self.folding_request = None;
                 self.log(format!("{server} stopped: {why}"));
             }
@@ -9414,6 +9452,24 @@ impl App {
         made.sort_unstable();
         self.box_keys = Some((anchor, head, made));
         self.run(Command::Select(ranges))
+    }
+
+    /// Expand Selection with these extra units (the language server's), the
+    /// syntax tree's nodes and the word/string/bracket ones.
+    fn expand(&mut self, mut nodes: Vec<std::ops::Range<usize>>) -> Task<Message> {
+        let now = self.selection_ranges();
+        if self.expanded.as_ref() != Some(&now) {
+            self.expand_history.clear();
+        }
+        self.expand_history.push(now);
+        if let Some(tab) = self.workspace.active()
+            && let Some(language) = tab.path().and_then(|p| self.highlighter.language_for(p))
+        {
+            nodes.extend(syntax_units(&self.highlighter, language, tab.doc()));
+        }
+        let task = self.select(Command::ExpandSelection(nodes));
+        self.expanded = Some(self.selection_ranges());
+        task
     }
 
     /// The preview tab stays one until it is edited (or closed).
@@ -14118,6 +14174,31 @@ mod tests {
             seen.push(text[r].to_string());
         }
         assert_eq!(seen[..3], ["a", "a + b", "let x = a + b;"]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn expand_selection_takes_the_language_servers_ranges() {
+        // C has no grammar here: the server's ranges give `a + b` and the statement.
+        let text = "int f() {\n  int x = a + b;\n}\n";
+        let (dir, mut app, _) = split_app("smartlsp", &[("a.c", text)]);
+        let at = text.find("a + b").unwrap();
+        let _ = app.run(Command::SetCursor(at));
+        let version = app.workspace.active().unwrap().doc().version();
+        let lc = |col| LineCol { line: 1, col };
+        let ranges = vec![lc(10)..lc(11), lc(10)..lc(15), lc(2)..lc(16)];
+        for (step, want) in ["a", "a + b", "int x = a + b;"].into_iter().enumerate() {
+            let asked = app.selection_ranges();
+            app.expand_request = Some((7, version, asked));
+            let event = LanguageEvent::SelectionRanges(7, ranges.clone());
+            let _ = app.update(Message::Lsp("c", event));
+            assert_eq!(&text[selection_of(&app)], want, "step {step}");
+        }
+        // A stale answer (the selection moved since) does nothing.
+        app.expand_request = Some((8, version, vec![(0, 0)]));
+        let before = selection_of(&app);
+        let _ = app.update(Message::Lsp("c", LanguageEvent::SelectionRanges(8, ranges)));
+        assert_eq!(selection_of(&app), before);
         let _ = std::fs::remove_dir_all(dir);
     }
 

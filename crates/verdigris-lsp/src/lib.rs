@@ -122,6 +122,8 @@ enum Pending {
     /// Outline of this document.
     Symbols(PathBuf),
     FoldingRanges,
+    /// Selection range chains in this document.
+    SelectionRanges(PathBuf),
     WorkspaceSymbols,
     CodeActions,
     Completion(PathBuf),
@@ -235,6 +237,7 @@ impl LspClient {
                         "documentSymbol": {"hierarchicalDocumentSymbolSupport": true},
                         // Whole lines: the last line given is the last one hidden.
                         "foldingRange": {"lineFoldingOnly": true},
+                        "selectionRange": {},
                         // Plain insert texts: no snippet placeholders to walk through yet.
                         "completion": {"completionItem": {"snippetSupport": false}},
                         "hover": {"contentFormat": ["markdown", "plaintext"]},
@@ -393,6 +396,23 @@ impl LanguageClient for LspClient {
     fn folding_ranges(&mut self, path: &Path) -> u64 {
         let params = json!({"textDocument": {"uri": path_to_uri(path)}});
         self.send_request("textDocument/foldingRange", params, Pending::FoldingRanges)
+    }
+
+    fn selection_ranges(&mut self, path: &Path, positions: &[LineCol]) -> u64 {
+        let encoding = self.shared.encoding();
+        let positions: Vec<Value> = self.shared.with_text(path, |text| {
+            let lines = protocol::lines(text);
+            positions
+                .iter()
+                .map(|p| {
+                    let line = lines.get(p.line).copied().unwrap_or("");
+                    json!({"line": p.line, "character": encoding.to_protocol(line, p.col)})
+                })
+                .collect()
+        });
+        let params = json!({"textDocument": {"uri": path_to_uri(path)}, "positions": positions});
+        let kind = Pending::SelectionRanges(path.to_path_buf());
+        self.send_request("textDocument/selectionRange", params, kind)
     }
 
     fn code_actions(
@@ -589,6 +609,9 @@ impl Reader {
             }
             Pending::Symbols(path) => LanguageEvent::Symbols(id, self.symbols(&path, result)),
             Pending::FoldingRanges => LanguageEvent::FoldingRanges(id, folding_ranges(result)),
+            Pending::SelectionRanges(path) => {
+                LanguageEvent::SelectionRanges(id, self.selection_ranges(&path, result))
+            }
             Pending::CodeActions => LanguageEvent::CodeActions(id, self.code_action_list(result)),
             Pending::WorkspaceSymbols => {
                 LanguageEvent::WorkspaceSymbols(id, self.workspace_symbols(result))
@@ -867,6 +890,31 @@ impl Reader {
 
     /// `DocumentSymbol[]` (a tree, flattened depth first) or the older flat
     /// `SymbolInformation[]` (sorted by position).
+    /// `SelectionRange[]`, each followed up its `parent` chain, flattened.
+    fn selection_ranges(&self, path: &Path, result: &Value) -> Vec<std::ops::Range<LineCol>> {
+        let encoding = self.shared.encoding();
+        self.shared.with_text(path, |text| {
+            let lines = protocol::lines(text);
+            let mut out = Vec::new();
+            for mut r in result.as_array().into_iter().flatten() {
+                // A chain is short (a few dozen at most); the bound guards a cycle.
+                for _ in 0..256 {
+                    if let (Some(start), Some(end)) = (
+                        point(&lines, encoding, &r["range"]["start"]),
+                        point(&lines, encoding, &r["range"]["end"]),
+                    ) {
+                        out.push(start..end);
+                    }
+                    match r.get("parent") {
+                        Some(parent) if parent.is_object() => r = parent,
+                        _ => break,
+                    }
+                }
+            }
+            out
+        })
+    }
+
     fn symbols(&self, path: &Path, result: &Value) -> Vec<DocumentSymbol> {
         fn walk(
             v: &Value,
@@ -1212,6 +1260,29 @@ mod tests {
     }
 
     #[test]
+    fn selection_ranges_follow_their_parents() {
+        let (mut r, events, _) = reader();
+        r.shared
+            .texts
+            .lock()
+            .unwrap()
+            .insert("/p/a.c".into(), "int x = a + b;\n".into());
+        r.shared.pending.lock().unwrap().insert(
+            5,
+            (Pending::SelectionRanges("/p/a.c".into()), Value::Null, 1),
+        );
+        let range = |s: u64, e: u64| json!({"start": {"line": 0, "character": s}, "end": {"line": 0, "character": e}});
+        r.handle(json!({"jsonrpc": "2.0", "id": 5, "result": [
+            {"range": range(8, 9), "parent": {"range": range(8, 13), "parent": {"range": range(0, 14)}}},
+        ]}));
+        let at = |col| LineCol { line: 0, col };
+        assert_eq!(
+            events.recv().unwrap(),
+            LanguageEvent::SelectionRanges(5, vec![at(8)..at(9), at(8)..at(13), at(0)..at(14)])
+        );
+    }
+
+    #[test]
     fn folding_ranges_are_lines() {
         let (mut r, events, _) = reader();
         r.shared
@@ -1413,6 +1484,49 @@ mod tests {
         );
         let names: Vec<String> = outline.unwrap().into_iter().map(|s| s.name).collect();
         assert_eq!(names, ["target", "main"]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Selection ranges against a real clangd when VERDIGRIS_TEST_CLANGD names one.
+    #[test]
+    fn clangd_selection_ranges() {
+        let Ok(program) = std::env::var("VERDIGRIS_TEST_CLANGD") else {
+            return;
+        };
+        let dir = std::env::temp_dir().join(format!("verdigris-clangd-sel-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = std::fs::canonicalize(&dir).unwrap().join("a.c");
+        let text = "int f(int a, int b) {\n  int x = a + b;\n  return x;\n}\n";
+        std::fs::write(&file, text).unwrap();
+        let (tx, rx) = mpsc::channel();
+        let spec = ServerSpec {
+            name: "clangd",
+            program,
+            args: &[],
+        };
+        let mut client = LspClient::start(&spec, &dir, move |e| {
+            let _ = tx.send(e);
+        })
+        .unwrap();
+        client.did_open(&file, 1, text.into());
+        let id = client.selection_ranges(&file, &[LineCol { line: 1, col: 10 }]);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        let mut ranges = None;
+        while ranges.is_none() && std::time::Instant::now() < deadline {
+            match rx.recv_timeout(std::time::Duration::from_secs(1)) {
+                Ok(LanguageEvent::SelectionRanges(i, r)) if i == id => ranges = Some(r),
+                Ok(LanguageEvent::Exited(why)) => panic!("{why}"),
+                _ => {}
+            }
+        }
+        let lines: Vec<&str> = text.lines().collect();
+        let shown: Vec<String> = ranges
+            .unwrap()
+            .iter()
+            .filter(|r| r.start.line == 1 && r.end.line == 1)
+            .map(|r| lines[1][r.start.col..r.end.col].to_string())
+            .collect();
+        assert!(shown.contains(&"a + b".to_string()), "{shown:?}");
         let _ = std::fs::remove_dir_all(dir);
     }
 
