@@ -53,7 +53,7 @@ Brand assets and guidelines: [docs/brand](docs/brand/README.md).
     rows on screen;
   - code folding (Ctrl+Shift+[ / ], gutter clicks, Fold All; by the language server's folding ranges, else by indentation; chevrons with `editor.showFoldingControls`; remembered per folder), sticky scroll
     (in syntax colors, from the language server's symbols when it has them),
-    indent guides, `editor.cursorStyle`, `editor.fontSize`, `editor.lineNumbers` (on, off,
+    indent guides (the cursor's block highlighted), `editor.cursorStyle`, `editor.fontSize`, `editor.lineNumbers` (on, off,
     relative, interval) and `editor.renderWhitespace`.
 - **Workbench:** New Window (Ctrl+Shift+N), Open File (Ctrl+O) or drop files on the window, Open Folder, Open Recent (Ctrl+R),
   Explorer (New File, New Folder, Rename, Delete to the trash or permanently, Collapse, Copy Path, Cut/Copy/Paste files, also on right-click; drag and drop to move, confirmed as in VS Code; arrows, Enter, F2 and Delete in the tree; the active file revealed as you switch, `explorer.autoReveal`) with
