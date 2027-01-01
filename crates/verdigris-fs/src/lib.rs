@@ -16,6 +16,14 @@ pub use watch::DirWatcher;
 /// Never listed: VS Code's default `files.exclude`.
 const ALWAYS_HIDDEN: [&str; 6] = [".git", ".svn", ".hg", ".jj", ".DS_Store", "Thumbs.db"];
 
+/// Folders the workspace walk (Quick Open, search) leaves out even when no
+/// `.gitignore` says so: VS Code's default `search.exclude`.
+const WALK_EXCLUDED: [&str; 2] = ["node_modules", "bower_components"];
+
+/// How far past its limit the workspace walk reads before keeping the
+/// shallowest files: a bound on the time a huge folder costs.
+const WALK_READ_AHEAD: usize = 10;
+
 #[derive(Debug, Clone, Copy, Default)]
 pub struct LocalFs;
 
@@ -103,11 +111,14 @@ impl FileSystem for LocalFs {
         fs::metadata(root)?; // a missing root is an error, not an empty workspace
         let walk = ignore::WalkBuilder::new(root)
             .hidden(false)
-            // Prune VCS metadata whole instead of listing then dropping its files.
+            // Prune VCS metadata and dependency folders whole instead of
+            // listing then dropping their files.
             .filter_entry(|e| {
-                !e.file_name()
-                    .to_str()
-                    .is_some_and(|n| ALWAYS_HIDDEN.contains(&n))
+                let name = e.file_name().to_str();
+                let dir = e.file_type().is_some_and(|t| t.is_dir());
+                !name.is_some_and(|n| {
+                    ALWAYS_HIDDEN.contains(&n) || dir && WALK_EXCLUDED.contains(&n)
+                })
             })
             .build();
         let mut files = Vec::new();
@@ -115,13 +126,19 @@ impl FileSystem for LocalFs {
             // Unreadable subfolders are skipped, like in the explorer.
             let Ok(entry) = entry else { continue };
             if entry.file_type().is_some_and(|t| t.is_file()) {
-                files.push(entry.into_path());
-                if files.len() >= limit {
+                files.push((entry.depth(), entry.into_path()));
+                if files.len() >= limit.saturating_mul(WALK_READ_AHEAD) {
                     break;
                 }
             }
         }
-        Ok(files)
+        // Over the limit, the shallowest files stay (the folder's own before
+        // those deep in a big subfolder); in walk order otherwise.
+        if files.len() > limit {
+            files.sort_by_key(|(depth, _)| *depth);
+            files.truncate(limit);
+        }
+        Ok(files.into_iter().map(|(_, path)| path).collect())
     }
 
     /// Write a sibling temp file, fsync it, then rename it over the target.
@@ -362,7 +379,7 @@ mod tests {
     #[test]
     fn walk_files_skips_vcs_and_gitignored_and_respects_limit() {
         let dir = TempDir::new("walk");
-        for d in [".git/objects", "src/deep", "target"] {
+        for d in [".git/objects", "src/deep", "target", "web/node_modules/pkg"] {
             fs::create_dir_all(dir.0.join(d)).unwrap();
         }
         for f in [
@@ -372,6 +389,7 @@ mod tests {
             "src/deep/b.rs",
             "target/out",
             ".env",
+            "web/node_modules/pkg/index.js",
         ] {
             fs::write(
                 dir.0.join(f),
@@ -396,7 +414,12 @@ mod tests {
             rel(LocalFs.walk_files(&dir.0, 100).unwrap()),
             [".env", ".gitignore", "src/a.rs", "src/deep/b.rs"]
         );
-        assert_eq!(LocalFs.walk_files(&dir.0, 2).unwrap().len(), 2);
+        // Over the limit: the shallowest files, not the first ones found.
+        assert_eq!(
+            rel(LocalFs.walk_files(&dir.0, 2).unwrap()),
+            [".env", ".gitignore"]
+        );
+        assert_eq!(rel(LocalFs.walk_files(&dir.0, 3).unwrap()).len(), 3);
         assert_eq!(
             LocalFs
                 .walk_files(&dir.0.join("nope"), 10)

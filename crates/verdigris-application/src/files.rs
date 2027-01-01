@@ -15,7 +15,8 @@ pub trait FileSystem {
     /// is left out; gitignored entries are included and flagged.
     fn list_dir(&self, dir: &Path) -> io::Result<Vec<DirEntry>>;
     /// Every file under `root`, recursively, skipping the same entries `list_dir`
-    /// hides and anything gitignored. Stops after `limit` files.
+    /// hides, anything gitignored, and dependency folders (`node_modules`).
+    /// At most `limit` files, the shallowest kept when there are more.
     fn walk_files(&self, root: &Path, limit: usize) -> io::Result<Vec<PathBuf>>;
     /// A new empty file (and its missing parent folders); fails if something
     /// is already there.
