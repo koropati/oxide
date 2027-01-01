@@ -7694,11 +7694,27 @@ impl App {
     }
 
     fn save_session(&mut self) {
-        // The layout of every window is remembered, folder or single file.
-        if let Some(file) = self.config.sessions.clone()
-            && let Err(e) = session::save_layout(&file, &self.layout())
-        {
-            self.log(format!("couldn't save the layout: {e}"));
+        // The layout of every window is remembered, folder or single file,
+        // and its size unless maximized (the size it opens at next time).
+        if let Some(file) = self.config.sessions.clone() {
+            // Resize events report sizes divided by the zoom; the window's own
+            // size is without it. Benchmarks and screenshots run fullscreen.
+            let zoom = self.prefs.zoom_factor();
+            let size = (
+                (self.window_size.width * zoom).round(),
+                (self.window_size.height * zoom).round(),
+            );
+            let fullscreen = self.config.bench_frames > 0 || self.config.screenshot.is_some();
+            let saved = session::save_layout(&file, &self.layout()).and_then(|()| {
+                if self.maximized || fullscreen {
+                    Ok(())
+                } else {
+                    session::save_window_size(&file, size)
+                }
+            });
+            if let Err(e) = saved {
+                self.log(format!("couldn't save the layout: {e}"));
+            }
         }
         let Some(file) = self.session_file.clone() else {
             return;
@@ -12282,8 +12298,14 @@ fn main() -> iced::Result {
     };
     // Benchmarks run fullscreen: Wayland compositors stop frame callbacks for
     // windows hidden behind others, which would stall the frame loop.
+    // The size the last window had, as VS Code reopens.
+    let size = config
+        .sessions
+        .as_deref()
+        .and_then(session::window_size)
+        .map_or(WINDOW_SIZE, |(w, h)| Size::new(w, h));
     let window = window::Settings {
-        size: WINDOW_SIZE,
+        size,
         fullscreen: config.bench_frames > 0,
         icon: window::icon::from_rgba(ICON_RGBA.to_vec(), 64, 64).ok(),
         // Wayland app_id / X11 WM_CLASS on Linux: lets desktops match the window
@@ -14550,6 +14572,13 @@ mod tests {
         let app = boot(dir.clone());
         let doc = app.workspace.active().unwrap().doc();
         assert_eq!(editor::Rows::new(doc).count(), 3, "x; is folded again");
+        // The window size is kept too (in window units: times the zoom).
+        let mut app = boot(dir.clone());
+        app.window_size = Size::new(1000.0, 700.0);
+        app.prefs.zoom_level = 1;
+        let _ = app.update(Message::WindowClose);
+        assert_eq!(session::window_size(&sessions), Some((1200.0, 840.0)));
+        let app = boot(dir.clone());
         // a.rs is pinned again, first in the group.
         let first = app.groups[0].tabs[0];
         assert!(app.pinned.contains(&first));

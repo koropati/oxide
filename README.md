@@ -61,7 +61,7 @@ Brand assets and guidelines: [docs/brand](docs/brand/README.md).
   "(deleted)" when removed; middle-click, pinned tabs (Ctrl+K Shift+Enter, kept per folder), preview tabs (italic, from an Explorer click), right-click menus on tabs, Explorer entries and the text, Close All/Others/to the Right/Saved, Reopen Closed Editor
   with Ctrl+Shift+T), split editors, Quick Open (Ctrl+P), Command Palette (Ctrl+Shift+P),
   workspace Search and Replace (with Match Case, Whole Word, regex, files to include/exclude, query and replace history on Up/Down), Markdown and image previews, an integrated terminal (several, split side by side with Ctrl+Shift+5, a right-click menu), Settings
-  (Ctrl+,, with a folder's `.vscode/settings.json` applied over yours), window zoom (Ctrl+= / Ctrl+-, `window.zoomLevel`) and sessions restored per folder, unsaved
+  (Ctrl+,, with a folder's `.vscode/settings.json` applied over yours), window zoom (Ctrl+= / Ctrl+-, `window.zoomLevel`) and sessions restored per folder (the window reopens at its last size), unsaved
   changes and untitled files included (hot exit).
 - **Languages:** tree-sitter highlighting, word-based suggestions in any file, and through language
   servers: diagnostics (F8 / Shift+F8
