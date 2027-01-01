@@ -71,10 +71,12 @@ pub struct Session {
     pub focused_group: usize,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct SavedGroup {
     pub tabs: Vec<usize>,
     pub active: Option<usize>,
+    /// Its dragged size along the split, if it was resized.
+    pub size: Option<f32>,
 }
 
 // LIMIT: paths are stored as UTF-8 strings; non-UTF-8 paths come back mangled
@@ -99,7 +101,7 @@ impl Session {
             "active": self.active,
             "expanded": self.expanded.iter().map(|p| path(p)).collect::<Vec<_>>(),
             "layout": layout_json(l),
-            "groups": self.groups.iter().map(|g| json!({"tabs": g.tabs, "active": g.active})).collect::<Vec<_>>(),
+            "groups": self.groups.iter().map(|g| json!({"tabs": g.tabs, "active": g.active, "size": g.size})).collect::<Vec<_>>(),
             "splitDown": self.split_down,
             "focusedGroup": self.focused_group,
         })
@@ -155,6 +157,11 @@ impl Session {
                     .filter_map(|t| t.as_u64().map(|t| t as usize))
                     .collect(),
                 active: num(g, "active"),
+                size: g
+                    .get("size")
+                    .and_then(Value::as_f64)
+                    .filter(|s| (120.0..=20_000.0).contains(s))
+                    .map(|s| s as f32),
             })
             .collect();
         Self {
@@ -375,10 +382,12 @@ mod tests {
                 SavedGroup {
                     tabs: vec![0, 1],
                     active: Some(1),
+                    size: Some(400.0),
                 },
                 SavedGroup {
                     tabs: vec![0],
                     active: Some(0),
+                    size: None,
                 },
             ],
             split_down: true,
