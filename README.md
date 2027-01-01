@@ -115,6 +115,10 @@ the headless runner (`verdigris-cli`):
 Each archive has a `.sha256` file next to it. macOS binaries are not notarized, so Gatekeeper
 may block the first run; `xattr -d com.apple.quarantine verdigris-cli` clears that.
 
+From a terminal, `verdigris .` opens the current folder (or `verdigris path/to/file`) and gives the
+terminal back at once, as `code .` does; `verdigris --wait` (`-w`) keeps it until the window closes,
+for example as `git`'s editor.
+
 ### Language servers
 
 Diagnostics, completion, hover, signature help, Go to Definition (F12), Rename Symbol (F2),
