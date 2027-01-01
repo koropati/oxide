@@ -76,6 +76,7 @@ Legenda: ✅ selesai · ⏳ berikutnya · ☐ belum
 - ✅ Expand Selection memakai `textDocument/selectionRange` language server bila ada (mis. clangd untuk C/C++), digabung dengan node tree-sitter dan unit teks; jawaban basi diabaikan, tekan lagi saat menunggu langsung jalan tanpa server; diuji dengan clangd sungguhan
 - ✅ PageUp/PageDown (Shift: dengan seleksi): setiap kursor pindah satu layar kurang satu baris dan view ikut bergulir sejauh itu; mengikuti baris word wrap dan lipatan; sebelumnya tombol ini tidak berbuat apa-apa
 - ✅ Scroll tanpa memindah kursor seperti VS Code: Ctrl+Atas/Bawah satu baris (bukan macOS), Alt+PageUp/PageDown satu halaman (`scrollLineUp/Down`, `scrollPageUp/Down`); Ctrl+PageUp/PageDown berpindah editor
+- ✅ Triple-click memilih satu baris beserta line break-nya seperti VS Code (klik keempat mulai lagi)
 - ☐ Seleksi kolom dengan Ctrl+Shift+Alt+panah (di Linux bentrok dengan Copy Line)
 - ✅ Enter dengan auto-indent seperti VS Code: baris baru mempertahankan indentasi, satu level lebih dalam setelah `{` `[` `(` atau `:` di akhir, dan di antara pasangan (`{|}`) penutup pindah ke barisnya sendiri dengan kursor di baris terindentasi di tengah; mengikuti `editor.tabSize`/`insertSpaces`, multi-cursor, satu langkah undo
 - ✅ Bracket penutup yang diketik sebagai karakter pertama di barisnya kembali ke indentasi pembukanya (aturan decrease-indent VS Code), satu langkah undo dengan ketikannya

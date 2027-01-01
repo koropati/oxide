@@ -18,6 +18,8 @@ pub struct ClickArea<'a, M, Theme, R> {
     on_press: Box<dyn Fn(Point, Modifiers) -> M + 'a>,
     on_drag: Box<dyn Fn(Point) -> M + 'a>,
     on_double: Box<dyn Fn(Point) -> M + 'a>,
+    /// A third quick press (VS Code selects the line); a plain press without it.
+    on_triple: Option<PointMessage<'a, M>>,
     /// (on rest, on leaving after a rest).
     on_hover: Option<(PointMessage<'a, M>, M)>,
 }
@@ -26,8 +28,10 @@ pub struct ClickArea<'a, M, Theme, R> {
 struct State {
     dragging: bool,
     modifiers: Modifiers,
-    /// Time and place of the last press, to spot a double-click.
+    /// Time and place of the last press, to spot a double-click, and how
+    /// many quick presses came so far.
     last_press: Option<(std::time::Instant, Point)>,
+    clicks: u8,
     /// When and where the pointer last moved, until a hover is reported.
     rest: Option<(std::time::Instant, Point)>,
     /// A hover was reported and its end not yet.
@@ -53,8 +57,14 @@ impl<'a, M, Theme, R> ClickArea<'a, M, Theme, R> {
             on_press: Box::new(on_press),
             on_drag: Box::new(on_drag),
             on_double: Box::new(on_double),
+            on_triple: None,
             on_hover: None,
         }
+    }
+
+    pub fn on_triple(mut self, triple: impl Fn(Point) -> M + 'a) -> Self {
+        self.on_triple = Some(Box::new(triple));
+        self
     }
 
     pub fn on_hover(mut self, rest: impl Fn(Point) -> M + 'a, leave: M) -> Self {
@@ -145,17 +155,24 @@ impl<M: Clone, Theme, R: renderer::Renderer> Widget<M, Theme, R> for ClickArea<'
                 self.end_hover(state, shell);
                 if let Some(p) = cursor.position_in(bounds) {
                     let now = std::time::Instant::now();
-                    let double = state.last_press.is_some_and(|(at, q)| {
+                    let quick = state.last_press.is_some_and(|(at, q)| {
                         now.duration_since(at) < DOUBLE_CLICK_TIME
                             && (p.x - q.x).abs() <= DOUBLE_CLICK_SLOP
                             && (p.y - q.y).abs() <= DOUBLE_CLICK_SLOP
                     });
-                    if double {
-                        // A third quick click starts over instead of chaining.
-                        state.last_press = None;
+                    state.clicks = if quick { state.clicks + 1 } else { 1 };
+                    if state.clicks == 2 {
+                        state.last_press = Some((now, p));
                         state.dragging = false;
                         shell.publish((self.on_double)(p));
+                    } else if let (3, Some(triple)) = (state.clicks, &self.on_triple) {
+                        // A fourth quick click starts over instead of chaining.
+                        state.last_press = None;
+                        state.clicks = 0;
+                        state.dragging = false;
+                        shell.publish(triple(p));
                     } else {
+                        state.clicks = 1;
                         state.last_press = Some((now, p));
                         state.dragging = true;
                         shell.publish((self.on_press)(p, state.modifiers));

@@ -1424,6 +1424,7 @@ enum Message {
     EditorPress(usize, iced::Point, Modifiers),
     EditorDrag(iced::Point),
     EditorDoubleClick(usize, iced::Point),
+    EditorTripleClick(usize, iced::Point),
     ReplaceInput(String),
     ReplaceAll,
     SaveAsInput(String),
@@ -2535,6 +2536,21 @@ impl App {
                     self.diff = None;
                 }
                 Task::none()
+            }
+            // A triple-click selects the line, its line break included, as VS Code.
+            Message::EditorTripleClick(group, point) => {
+                self.focus_group(group);
+                let Some(tab) = self.workspace.active() else {
+                    return Task::none();
+                };
+                let doc = tab.doc();
+                let pos =
+                    editor::offset_at(doc, &self.rows_for_doc(doc), point, self.editor_options());
+                let b = doc.buffer();
+                let line = b.line_col(pos).line;
+                let start = b.char_at(LineCol { line, col: 0 });
+                let end = b.next_line_start(start + b.line_len(line));
+                self.run(Command::Select(vec![(start, end)]))
             }
             Message::EditorDoubleClick(group, point) => {
                 self.focus_group(group);
@@ -10931,6 +10947,7 @@ impl App {
                 press: Box::new(move |p, m| Message::EditorPress(group, p, m)),
                 drag: Box::new(Message::EditorDrag),
                 double: Box::new(move |p| Message::EditorDoubleClick(group, p)),
+                triple: Box::new(move |p| Message::EditorTripleClick(group, p)),
                 hover: Box::new(move |p| Message::EditorHover(group, p)),
                 unhover: Message::EditorUnhover,
                 right: Box::new(move |p, at| Message::EditorRightClick(group, p, at)),
@@ -14567,6 +14584,23 @@ mod tests {
         key(&mut app, Named::PageUp, Modifiers::empty());
         assert_eq!(selection_of(&app), 0..0, "past the top: the start");
         assert_eq!(app.top, 0.0);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn triple_click_selects_the_line() {
+        let (dir, mut app, _) = split_app("triple", &[("a.rs", "one\ntwo three\nfour")]);
+        let lh = app.line_height();
+        let _ = app.update(Message::EditorTripleClick(
+            0,
+            iced::Point::new(200.0, lh * 1.5),
+        ));
+        assert_eq!(selection_of(&app), 4..14, "the line and its break");
+        let _ = app.update(Message::EditorTripleClick(
+            0,
+            iced::Point::new(200.0, lh * 2.5),
+        ));
+        assert_eq!(selection_of(&app), 14..18, "the last line has no break");
         let _ = std::fs::remove_dir_all(dir);
     }
 
