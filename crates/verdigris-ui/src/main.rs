@@ -493,6 +493,8 @@ enum Action {
     /// Ctrl+.: the server's fixes and refactorings at the cursor.
     QuickFix,
     FindReferences,
+    /// References: Find All References (Shift+Alt+F12), into the REFERENCES panel.
+    FindAllReferences,
     NewTerminal,
     SplitTerminal,
     KillTerminal,
@@ -794,6 +796,11 @@ fn menu_items(menu: Menu) -> &'static [(&'static str, &'static str, Action)] {
             ("Go to Definition", "F12", Action::GoToDefinition),
             ("Go to References", "Shift+F12", Action::FindReferences),
             (
+                "Find All References",
+                "Shift+Alt+F12",
+                Action::FindAllReferences,
+            ),
+            (
                 "Next Problem",
                 "F8",
                 Action::Problem {
@@ -884,6 +891,7 @@ fn shortcut_action(key: &Key, m: Modifiers) -> Option<Action> {
         Key::Character(c) if m.control() && m.shift() && matches!(c.as_str(), "`" | "~") => {
             Some(Action::NewTerminal)
         }
+        Key::Named(Named::F12) if m.shift() && m.alt() => Some(Action::FindAllReferences),
         Key::Named(Named::F12) if m.shift() => Some(Action::FindReferences),
         Key::Named(Named::F12) => Some(Action::GoToDefinition),
         Key::Named(Named::F8) => Some(Action::Problem {
@@ -1131,6 +1139,10 @@ struct App {
     save_conflict: Option<PathBuf>,
     /// Pending Find All References and Go to Symbol requests.
     references_request: Option<u64>,
+    /// The request is Find All References: its answer fills the panel.
+    references_to_panel: bool,
+    /// The REFERENCES panel's results, with each one's line of code.
+    reference_list: Vec<(verdigris_application::Location, String)>,
     symbols_request: Option<u64>,
     /// The latest `#` query sent; older answers are dropped.
     workspace_symbols_request: Option<u64>,
@@ -1681,6 +1693,8 @@ impl App {
             diagnostics: Default::default(),
             definition_request: None,
             references_request: None,
+            references_to_panel: false,
+            reference_list: Vec::new(),
             symbols_request: None,
             workspace_symbols_request: None,
             code_actions_request: None,
@@ -4928,10 +4942,11 @@ impl App {
                 self.request_code_actions();
                 Task::none()
             }
-            Action::FindReferences => {
+            Action::FindReferences | Action::FindAllReferences => {
                 match self.active_client() {
                     Some((client, path, pos)) => {
                         self.references_request = Some(client.references(&path, pos));
+                        self.references_to_panel = action == Action::FindAllReferences;
                     }
                     None => self.log("No language server for this file".into()),
                 }
@@ -5735,6 +5750,12 @@ impl App {
                     return Task::none();
                 }
                 self.references_request = None;
+                if std::mem::take(&mut self.references_to_panel) {
+                    let lines = self.reference_lines(&found);
+                    self.reference_list = found.into_iter().zip(lines).collect();
+                    self.show_panel(PanelTab::References);
+                    return Task::none();
+                }
                 return self.show_references(server, found);
             }
             LanguageEvent::Symbols(id, symbols) => {
@@ -6363,9 +6384,25 @@ impl App {
             };
         }
         let root = self.root();
-        // Each file read once: open documents from memory, others from disk.
-        let mut texts: HashMap<PathBuf, Vec<String>> = HashMap::new();
         let choices = found
+            .iter()
+            .zip(self.reference_lines(&found))
+            .map(|(l, code)| {
+                let file = l.path.strip_prefix(&root).unwrap_or(&l.path);
+                (code, format!("{}:{}", file.display(), l.pos.line + 1))
+            })
+            .collect();
+        self.close_palette();
+        self.quick_pick = Some(QuickPick::References(found));
+        self.palette = Some(Palette::pick("References", choices, 0));
+        operation::focus(palette::INPUT_ID)
+    }
+
+    /// The code on each reference's line, trimmed. Each file read once:
+    /// open documents from memory, others from disk.
+    fn reference_lines(&self, found: &[verdigris_application::Location]) -> Vec<String> {
+        let mut texts: HashMap<PathBuf, Vec<String>> = HashMap::new();
+        found
             .iter()
             .map(|l| {
                 let lines = texts.entry(l.path.clone()).or_insert_with(|| {
@@ -6380,15 +6417,78 @@ impl App {
                     };
                     text.lines().map(str::to_string).collect()
                 });
-                let code = lines.get(l.pos.line).map_or("", |s| s.trim()).to_string();
-                let file = l.path.strip_prefix(&root).unwrap_or(&l.path);
-                (code, format!("{}:{}", file.display(), l.pos.line + 1))
+                lines.get(l.pos.line).map_or("", |s| s.trim()).to_string()
             })
-            .collect();
-        self.close_palette();
-        self.quick_pick = Some(QuickPick::References(found));
-        self.palette = Some(Palette::pick("References", choices, 0));
-        operation::focus(palette::INPUT_ID)
+            .collect()
+    }
+
+    /// The REFERENCES panel: Find All References' results by file, each a
+    /// click away.
+    fn references_view(&self) -> Element<'_, Message> {
+        let c = theme::colors();
+        if self.reference_list.is_empty() {
+            return text("No references. Run Find All References (Shift+Alt+F12) on a symbol.")
+                .size(12)
+                .color(c.description_fg)
+                .into();
+        }
+        let root = self.explorer.root();
+        let files = {
+            let mut paths: Vec<&Path> = self
+                .reference_list
+                .iter()
+                .map(|(l, _)| l.path.as_path())
+                .collect();
+            paths.dedup();
+            paths.len()
+        };
+        let mut rows = column![
+            text(format!(
+                "{} results in {files} files",
+                self.reference_list.len()
+            ))
+            .size(12)
+            .color(c.description_fg)
+        ];
+        let mut current: Option<&Path> = None;
+        for (l, code) in &self.reference_list {
+            if current != Some(l.path.as_path()) {
+                current = Some(l.path.as_path());
+                let count = self
+                    .reference_list
+                    .iter()
+                    .filter(|(o, _)| o.path == l.path)
+                    .count();
+                let file = l.path.strip_prefix(root).unwrap_or(&l.path);
+                rows = rows.push(
+                    row![
+                        text(file.display().to_string()).size(13).color(c.fg),
+                        text(count.to_string()).size(12).color(c.description_fg),
+                    ]
+                    .spacing(8),
+                );
+            }
+            let line = row![
+                Space::new().width(16),
+                text(format!("{}", l.pos.line + 1))
+                    .size(12)
+                    .color(c.description_fg),
+                text(code.clone())
+                    .size(13)
+                    .color(c.fg)
+                    .wrapping(text::Wrapping::None),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center);
+            rows = rows.push(
+                button(container(line).clip(true))
+                    .width(Length::Fill)
+                    .padding([1, 4])
+                    .on_press(Message::OpenAt(l.path.clone(), l.pos.line, l.pos.col))
+                    .style(|_, status| theme::flat(false, status, theme::colors().fg)),
+            );
+        }
+        rows.spacing(2).into()
     }
 
     fn go_to_definition(&mut self) {
@@ -10756,6 +10856,7 @@ impl App {
                 PanelTab::Problems
             ),
             tab("OUTPUT".into(), 52.0, PanelTab::Output),
+            tab("REFERENCES".into(), 78.0, PanelTab::References),
             tab("TERMINAL".into(), 64.0, PanelTab::Terminal),
             Space::new().width(Length::Fill),
             self.terminal_tools(),
@@ -10774,6 +10875,10 @@ impl App {
             .width(Length::Fill)
             .into(),
             PanelTab::Problems => scrollable(self.problems_view())
+                .height(Length::Fill)
+                .width(Length::Fill)
+                .into(),
+            PanelTab::References => scrollable(self.references_view())
                 .height(Length::Fill)
                 .width(Length::Fill)
                 .into(),
@@ -12214,6 +12319,7 @@ enum PanelTab {
     Problems,
     Output,
     Terminal,
+    References,
 }
 
 /// The AI chat conversation (ADR-0009).
@@ -15287,6 +15393,16 @@ mod tests {
             LanguageEvent::References(7, vec![loc("b.rs", 0, 0)]),
         ));
         assert_eq!(app.workspace.active().unwrap().title(), "a.rs");
+        // Find All References: the results go to the REFERENCES panel, by file.
+        app.references_request = Some(8);
+        app.references_to_panel = true;
+        let found = vec![loc("a.rs", 0, 7), loc("a.rs", 1, 8), loc("b.rs", 0, 7)];
+        let _ = app.update(Message::Lsp("rust", LanguageEvent::References(8, found)));
+        assert!(app.panel && app.panel_tab == PanelTab::References);
+        let codes: Vec<&str> = app.reference_list.iter().map(|(_, c)| c.as_str()).collect();
+        assert_eq!(codes, ["struct S;", "fn f(s: S) {}", "use a::S;"]);
+        assert!(!app.references_to_panel);
+        let _ = app.view();
 
         // Go to Symbol: the outline fills the `@` list; filtering and picking moves there.
         let _ = app.update(Message::Action(Action::GoToSymbol));

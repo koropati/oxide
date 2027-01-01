@@ -328,6 +328,7 @@ const COMMANDS: &[(&str, Action)] = &[
     ("editor.action.formatDocument", Action::FormatDocument),
     ("editor.action.revealDefinition", Action::GoToDefinition),
     ("editor.action.goToReferences", Action::FindReferences),
+    ("references-view.findReferences", Action::FindAllReferences),
     ("editor.action.rename", Action::RenameSymbol),
     ("editor.action.quickFix", Action::QuickFix),
     (
