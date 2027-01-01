@@ -207,6 +207,25 @@ pub fn save_layout(file: &Path, layout: &Layout) -> std::io::Result<()> {
     write_doc(file, doc)
 }
 
+/// The last window's size (width, height), when it was a sensible one.
+pub fn window_size(file: &Path) -> Option<(f32, f32)> {
+    let doc = read_doc(file);
+    let w = doc.get("window")?;
+    let side = |k: &str, min: f64| {
+        w.get(k)
+            .and_then(Value::as_f64)
+            .filter(|v| (min..=20_000.0).contains(v))
+    };
+    Some((side("width", 400.0)? as f32, side("height", 300.0)? as f32))
+}
+
+/// Remember the window's size for the next start.
+pub fn save_window_size(file: &Path, (width, height): (f32, f32)) -> std::io::Result<()> {
+    let mut doc = read_doc(file);
+    doc.insert("window".into(), json!({"width": width, "height": height}));
+    write_doc(file, doc)
+}
+
 /// The session saved for `root`, with `layout` filling in what it lacks.
 pub fn load(file: &Path, root: &Path, layout: Layout) -> Option<Session> {
     let all = read_all(file);
@@ -345,6 +364,12 @@ mod tests {
         );
         save(&file, Path::new("/x"), &sample(), 2).unwrap();
         assert_eq!(load_layout(&file, LAYOUT), Some(wide), "layout kept");
+        assert_eq!(window_size(&file), None);
+        save_window_size(&file, (1500.0, 900.0)).unwrap();
+        assert_eq!(window_size(&file), Some((1500.0, 900.0)));
+        assert_eq!(load_layout(&file, LAYOUT), Some(wide), "layout kept");
+        save_window_size(&file, (10.0, 900.0)).unwrap();
+        assert_eq!(window_size(&file), None, "too small to use");
         let _ = std::fs::remove_dir_all(dir);
     }
 
