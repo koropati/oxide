@@ -153,6 +153,8 @@ colors! {
     sticky_shadow: ["editorStickyScroll.shadow", "scrollbar.shadow"] or dl(0x000000, 0xdddddd);
     indent_guide: ["editorIndentGuide.background1", "editorIndentGuide.background"]
         or dl(0x404040, 0xd3d3d3);
+    indent_guide_active: ["editorIndentGuide.activeBackground1", "editorIndentGuide.activeBackground"]
+        or dl(0x707070, 0x939393);
     whitespace: ["editorWhitespace.foreground"]
         or (Color::from_rgba8(0xe3, 0xe4, 0xe2, 0.16), Color::from_rgba8(0x33, 0x33, 0x33, 0.2));
     bracket_match: ["editorBracketMatch.background"] or same(Color::from_rgba8(0x00, 0x64, 0x00, 0.1));

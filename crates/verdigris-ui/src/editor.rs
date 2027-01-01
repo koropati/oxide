@@ -236,6 +236,44 @@ fn blank_indent(doc: &Document, line: usize) -> usize {
     up.unwrap_or(0).max(down.unwrap_or(0))
 }
 
+/// The active indent guide, as VS Code draws it brighter: the guide of the
+/// block holding `line` (the block it opens, when it opens one), as (its
+/// column, the lines it runs through). Only looked for around `visible`.
+fn active_guide(
+    doc: &Document,
+    line: usize,
+    tab: usize,
+    visible: std::ops::Range<usize>,
+) -> Option<(usize, std::ops::Range<usize>)> {
+    let b = doc.buffer();
+    let lines = b.len_lines();
+    let indent = |l: usize| {
+        let chars: Vec<char> = b.line_text(l).chars().collect();
+        let (cols, lead) = leading(&chars);
+        (lead < chars.len()).then_some(cols)
+    };
+    let here = indent(line).unwrap_or_else(|| blank_indent(doc, line));
+    let next = (line + 1..lines.min(line + 100)).find_map(indent);
+    let (col, from) = match next {
+        Some(n) if n > here => (here, line + 1),
+        _ if here > 0 => ((here - 1) / tab.max(1) * tab.max(1), line),
+        _ => return None,
+    };
+    let inside = |l: usize| indent(l).is_none_or(|i| i > col);
+    // Down to the visible lines at least, and no further than 2000 lines.
+    let lo = visible.start.min(from).max(from.saturating_sub(2000));
+    let hi = visible.end.max(from + 1).min(from + 2000).min(lines);
+    let mut start = from;
+    while start > lo && inside(start - 1) {
+        start -= 1;
+    }
+    let mut end = from + 1;
+    while end < hi && inside(end) {
+        end += 1;
+    }
+    Some((col, start..end))
+}
+
 /// What the editor draws besides the text. Only read while the widgets are
 /// built, so it needn't outlive them.
 pub struct Marks<'m> {
@@ -963,6 +1001,10 @@ pub fn view<'a, M: Clone + 'a>(
         .last()
         .and_then(|s| doc.buffer().matching_bracket(s.head))
         .map_or(Vec::new(), |(o, c)| vec![o, c]);
+    let active = opts.guide.and_then(|_| {
+        let visible = rows.line(first)..rows.line(last.saturating_sub(1)) + 1;
+        active_guide(doc, primary_line, opts.tab_size, visible)
+    });
     let needle = occurrence_needle(doc);
     let word_bg = match &needle {
         Some((_, opts)) if !opts.whole_word => colors.selection_highlight,
@@ -1066,6 +1108,10 @@ pub fn view<'a, M: Clone + 'a>(
                             whitespace: opts.whitespace,
                             bracket_depth: bracket_depths
                                 .and_then(|(from, d)| d.get(line.checked_sub(from)?).copied()),
+                            active_guide: active
+                                .as_ref()
+                                .filter(|(_, lines)| lines.contains(&line))
+                                .map(|(col, _)| *col),
                             blank_indent: if opts.guide.is_some() && is_blank(doc, line) {
                                 blank_indent(doc, line)
                             } else {
@@ -1137,6 +1183,8 @@ struct LineMarks<'m> {
     whitespace: Whitespace,
     /// A blank line's guide indentation (see `blank_indent`).
     blank_indent: usize,
+    /// The column of the active indent guide, on the lines it runs through.
+    active_guide: Option<usize>,
     /// Nesting depth at the line's start, with pair colorization on.
     bracket_depth: Option<u32>,
 }
@@ -1161,6 +1209,7 @@ fn render_line<'a, M: 'a>(
         word_bg,
         whitespace,
         blank_indent,
+        active_guide,
         bracket_depth,
     } = *marks;
     let buffer = doc.buffer();
@@ -1281,8 +1330,19 @@ fn render_line<'a, M: 'a>(
             .iter()
             .find(|(i, _)| *i == cut && next == cut + 1)
             .map(|(_, c)| *c);
+        let guide_color = || {
+            let col: usize = chars[..cut]
+                .iter()
+                .map(|&c| if c == '\t' { 4 } else { 1 })
+                .sum();
+            if active_guide == Some(col) {
+                colors.indent_guide_active
+            } else {
+                colors.indent_guide
+            }
+        };
         let fg = match (guide, shown, pair) {
-            (Some(_), _, _) => colors.indent_guide,
+            (Some(_), _, _) => guide_color(),
             (None, true, _) => colors.whitespace,
             (None, false, Some(c)) => c,
             (None, false, None) => color,
@@ -1333,14 +1393,15 @@ fn render_line<'a, M: 'a>(
     // A blank line shorter than its block still shows the block's guides.
     if let (true, Some(g), 0) = (blank, opts.guide, seg.start) {
         let mut col = lead_cols;
-        let mut extra = String::new();
         for target in (lead_cols.next_multiple_of(tab)..guide_limit).step_by(tab) {
-            extra.extend(std::iter::repeat_n(' ', target - col));
-            extra.push(g);
+            let color = if active_guide == Some(target) {
+                colors.indent_guide_active
+            } else {
+                colors.indent_guide
+            };
+            let gap: String = std::iter::repeat_n(' ', target - col).collect();
+            spans.push(span(format!("{gap}{g}")).color(color));
             col = target + 1;
-        }
-        if !extra.is_empty() {
-            spans.push(span(extra).color(colors.indent_guide));
         }
     }
     pieces.push(paragraph(spans, opts));
@@ -1787,6 +1848,20 @@ mod tests {
             got,
             [(0, colors.bracket_pair(0)), (1, colors.bracket_unexpected)]
         );
+    }
+
+    #[test]
+    fn the_active_guide_is_the_cursors_block() {
+        let doc = Document::new("fn a() {\n    if x {\n        y;\n\n        z;\n    }\n}\n");
+        let at = |line| active_guide(&doc, line, 4, 0..8);
+        assert_eq!(
+            at(2),
+            Some((4, 2..5)),
+            "inside `if`: its guide, blank line included"
+        );
+        assert_eq!(at(1), Some((4, 2..5)), "on the `if`: the block it opens");
+        assert_eq!(at(0), Some((0, 1..6)));
+        assert_eq!(at(6), None, "top level");
     }
 
     #[test]
