@@ -64,6 +64,17 @@ pub struct Session {
     /// Open Explorer folders besides the root.
     pub expanded: Vec<PathBuf>,
     pub layout: Layout,
+    /// Split editor groups, when there were several: each one's tabs (into
+    /// `files`) and active tab; side by side or stacked; the focused one.
+    pub groups: Vec<SavedGroup>,
+    pub split_down: bool,
+    pub focused_group: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SavedGroup {
+    pub tabs: Vec<usize>,
+    pub active: Option<usize>,
 }
 
 // LIMIT: paths are stored as UTF-8 strings; non-UTF-8 paths come back mangled
@@ -88,6 +99,9 @@ impl Session {
             "active": self.active,
             "expanded": self.expanded.iter().map(|p| path(p)).collect::<Vec<_>>(),
             "layout": layout_json(l),
+            "groups": self.groups.iter().map(|g| json!({"tabs": g.tabs, "active": g.active})).collect::<Vec<_>>(),
+            "splitDown": self.split_down,
+            "focusedGroup": self.focused_group,
         })
     }
 
@@ -127,11 +141,30 @@ impl Session {
             .flatten()
             .filter_map(|p| Some(p.as_str()?.into()))
             .collect();
+        let groups = v
+            .get("groups")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .map(|g| SavedGroup {
+                tabs: g
+                    .get("tabs")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|t| t.as_u64().map(|t| t as usize))
+                    .collect(),
+                active: num(g, "active"),
+            })
+            .collect();
         Self {
             files,
             active: num(v, "active"),
             expanded,
             layout: layout_from(v.get("layout"), layout),
+            groups,
+            split_down: v.get("splitDown").and_then(Value::as_bool).unwrap_or(false),
+            focused_group: num(v, "focusedGroup").unwrap_or(0),
         }
     }
 }
@@ -338,6 +371,18 @@ mod tests {
                 sidebar_width: 300.0,
                 ..LAYOUT
             },
+            groups: vec![
+                SavedGroup {
+                    tabs: vec![0, 1],
+                    active: Some(1),
+                },
+                SavedGroup {
+                    tabs: vec![0],
+                    active: Some(0),
+                },
+            ],
+            split_down: true,
+            focused_group: 1,
         }
     }
 

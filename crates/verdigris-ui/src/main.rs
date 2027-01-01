@@ -7141,6 +7141,8 @@ impl App {
             self.explorer.toggle(dir);
         }
         let mut active = None;
+        // The tab each saved file came back as.
+        let mut tab_of = HashMap::new();
         for (i, f) in saved.files.iter().enumerate() {
             // Hot exit: unsaved text comes back over the file's, as unsaved changes.
             let backup = f
@@ -7172,13 +7174,45 @@ impl App {
                 if f.pinned {
                     self.pinned.insert(tab.id());
                 }
+                tab_of.insert(i, tab.id());
                 if saved.active == Some(i) {
                     active = Some((tab.id(), f.top));
                 }
             }
         }
-        // Pinned tabs first, in the order they were.
         self.sync_groups();
+        // The split groups as they were, each with its tabs.
+        let groups: Vec<Group> = saved
+            .groups
+            .iter()
+            .map(|g| Group {
+                tabs: g
+                    .tabs
+                    .iter()
+                    .filter_map(|i| tab_of.get(i).copied())
+                    .collect(),
+                active: g.active.and_then(|i| tab_of.get(&i).copied()),
+                top: 0.0,
+                height: self.height,
+            })
+            .filter(|g| !g.tabs.is_empty())
+            .take(MAX_GROUPS)
+            .collect();
+        if groups.len() > 1 {
+            self.groups = groups;
+            self.split = if saved.split_down {
+                SplitAxis::Down
+            } else {
+                SplitAxis::Right
+            };
+            self.focused = saved.focused_group.min(self.groups.len() - 1);
+            // The focused group's tab is the active one.
+            let shown = self.groups[self.focused].active;
+            if active.is_none_or(|(id, _)| Some(id) != shown) {
+                active = shown.map(|id| (id, 0.0));
+            }
+        }
+        // Pinned tabs first, in the order they were.
         let pinned = &self.pinned;
         for g in &mut self.groups {
             g.tabs.sort_by_key(|id| !pinned.contains(id));
@@ -7228,6 +7262,10 @@ impl App {
             tab.path().hash(&mut h);
         }
         self.workspace.active().map(|t| t.id()).hash(&mut h);
+        for g in &self.groups {
+            g.tabs.hash(&mut h);
+        }
+        (self.split == SplitAxis::Down, self.focused).hash(&mut h);
         let mut dirs: Vec<&Path> = self.explorer.expanded_dirs().collect();
         dirs.sort();
         dirs.hash(&mut h);
@@ -7722,6 +7760,7 @@ impl App {
         let active = self.workspace.active().map(|t| t.id());
         let mut files = Vec::new();
         let mut active_index = None;
+        let mut file_of: HashMap<u64, usize> = HashMap::new();
         let root = self.root();
         // Hot exit: the backups are written anew each time; stale ones go.
         let backups = session::backup_dir(&file, &root);
@@ -7747,6 +7786,7 @@ impl App {
             if Some(tab.id()) == active {
                 active_index = Some(files.len());
             }
+            file_of.insert(tab.id(), files.len());
             let folds = doc
                 .folds()
                 .iter()
@@ -7776,11 +7816,30 @@ impl App {
             .map(Path::to_path_buf)
             .collect();
         expanded.sort();
+        // Split groups, by index into `files` (the same tab may be in several).
+        let groups = if self.groups.len() > 1 {
+            self.groups
+                .iter()
+                .map(|g| session::SavedGroup {
+                    tabs: g
+                        .tabs
+                        .iter()
+                        .filter_map(|id| file_of.get(id).copied())
+                        .collect(),
+                    active: g.active.and_then(|id| file_of.get(&id).copied()),
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
         let saved = session::Session {
             files,
             active: active_index,
             expanded,
             layout: self.layout(),
+            groups,
+            split_down: self.split == SplitAxis::Down,
+            focused_group: self.focused,
         };
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -14584,6 +14643,37 @@ mod tests {
         let _ = app.update(Message::WindowClose);
         assert_eq!(session::window_size(&sessions), Some((1200.0, 840.0)));
         let app = boot(dir.clone());
+        // Split groups come back too: b.rs on the left, a.rs beside it, focused.
+        let mut split = boot(dir.clone());
+        let b = split
+            .workspace
+            .tabs()
+            .iter()
+            .find(|t| t.title() == "b.rs")
+            .map(|t| t.id());
+        let _ = split.update(Message::ActivateTab(0, b.unwrap()));
+        let _ = split.update(Message::Action(Action::SplitDown));
+        let a = split
+            .workspace
+            .tabs()
+            .iter()
+            .find(|t| t.title() == "a.rs")
+            .map(|t| t.id());
+        let _ = split.update(Message::ActivateTab(1, a.unwrap()));
+        let _ = split.update(Message::WindowClose);
+        let again = boot(dir.clone());
+        assert_eq!(again.groups.len(), 2);
+        assert_eq!((again.split, again.focused), (SplitAxis::Down, 1));
+        let title = |id: Option<u64>| {
+            id.and_then(|id| again.workspace.index_of(id))
+                .map(|i| again.workspace.tabs()[i].title())
+        };
+        assert_eq!(title(again.groups[1].active).as_deref(), Some("a.rs"));
+        assert_eq!(
+            title(again.workspace.active().map(|t| t.id())).as_deref(),
+            Some("a.rs")
+        );
+        assert_eq!(title(again.groups[0].active).as_deref(), Some("b.rs"));
         // a.rs is pinned again, first in the group.
         let first = app.groups[0].tabs[0];
         assert!(app.pinned.contains(&first));
