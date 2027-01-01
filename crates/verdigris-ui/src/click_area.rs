@@ -161,15 +161,17 @@ impl<M: Clone, Theme, R: renderer::Renderer> Widget<M, Theme, R> for ClickArea<'
                             && (p.y - q.y).abs() <= DOUBLE_CLICK_SLOP
                     });
                     state.clicks = if quick { state.clicks + 1 } else { 1 };
+                    // A drag after a double or triple press goes on from it
+                    // (by words or lines: the receiver decides).
                     if state.clicks == 2 {
                         state.last_press = Some((now, p));
-                        state.dragging = false;
+                        state.dragging = true;
                         shell.publish((self.on_double)(p));
                     } else if let (3, Some(triple)) = (state.clicks, &self.on_triple) {
                         // A fourth quick click starts over instead of chaining.
                         state.last_press = None;
                         state.clicks = 0;
-                        state.dragging = false;
+                        state.dragging = true;
                         shell.publish(triple(p));
                     } else {
                         state.clicks = 1;
