@@ -219,10 +219,28 @@ pub fn window_size(file: &Path) -> Option<(f32, f32)> {
     Some((side("width", 400.0)? as f32, side("height", 300.0)? as f32))
 }
 
-/// Remember the window's size for the next start.
-pub fn save_window_size(file: &Path, (width, height): (f32, f32)) -> std::io::Result<()> {
+/// Whether the last window was maximized.
+pub fn window_maximized(file: &Path) -> bool {
+    read_doc(file)
+        .get("window")
+        .and_then(|w| w.get("maximized"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+}
+
+/// Remember the window for the next start: maximized, or its size (a
+/// maximized window keeps the size it had before).
+pub fn save_window(file: &Path, size: (f32, f32), maximized: bool) -> std::io::Result<()> {
     let mut doc = read_doc(file);
-    doc.insert("window".into(), json!({"width": width, "height": height}));
+    let (width, height) = if maximized {
+        window_size(file).unwrap_or(size)
+    } else {
+        size
+    };
+    doc.insert(
+        "window".into(),
+        json!({"width": width, "height": height, "maximized": maximized}),
+    );
     write_doc(file, doc)
 }
 
@@ -365,11 +383,16 @@ mod tests {
         save(&file, Path::new("/x"), &sample(), 2).unwrap();
         assert_eq!(load_layout(&file, LAYOUT), Some(wide), "layout kept");
         assert_eq!(window_size(&file), None);
-        save_window_size(&file, (1500.0, 900.0)).unwrap();
+        save_window(&file, (1500.0, 900.0), false).unwrap();
         assert_eq!(window_size(&file), Some((1500.0, 900.0)));
         assert_eq!(load_layout(&file, LAYOUT), Some(wide), "layout kept");
-        save_window_size(&file, (10.0, 900.0)).unwrap();
+        // Maximized: remembered, with the size from before.
+        save_window(&file, (3000.0, 2000.0), true).unwrap();
+        assert!(window_maximized(&file));
+        assert_eq!(window_size(&file), Some((1500.0, 900.0)));
+        save_window(&file, (10.0, 900.0), false).unwrap();
         assert_eq!(window_size(&file), None, "too small to use");
+        assert!(!window_maximized(&file));
         let _ = std::fs::remove_dir_all(dir);
     }
 
