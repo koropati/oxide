@@ -20,6 +20,8 @@ pub struct ClickArea<'a, M, Theme, R> {
     on_double: Box<dyn Fn(Point) -> M + 'a>,
     /// A third quick press (VS Code selects the line); a plain press without it.
     on_triple: Option<PointMessage<'a, M>>,
+    /// The button coming up after a press here (the end of a drag).
+    on_release: Option<PointMessage<'a, M>>,
     /// (on rest, on leaving after a rest).
     on_hover: Option<(PointMessage<'a, M>, M)>,
 }
@@ -58,8 +60,14 @@ impl<'a, M, Theme, R> ClickArea<'a, M, Theme, R> {
             on_drag: Box::new(on_drag),
             on_double: Box::new(on_double),
             on_triple: None,
+            on_release: None,
             on_hover: None,
         }
+    }
+
+    pub fn on_release(mut self, release: impl Fn(Point) -> M + 'a) -> Self {
+        self.on_release = Some(Box::new(release));
+        self
     }
 
     pub fn on_triple(mut self, triple: impl Fn(Point) -> M + 'a) -> Self {
@@ -189,7 +197,11 @@ impl<M: Clone, Theme, R: renderer::Renderer> Widget<M, Theme, R> for ClickArea<'
                 }
             }
             Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => {
-                state.dragging = false
+                if std::mem::take(&mut state.dragging)
+                    && let (Some(release), Some(p)) = (&self.on_release, cursor.position())
+                {
+                    shell.publish(release(Point::new(p.x - bounds.x, p.y - bounds.y)));
+                }
             }
             // Only remembered; a redraw later checks whether the pointer rested.
             Event::Mouse(mouse::Event::CursorMoved { .. } | mouse::Event::CursorLeft)

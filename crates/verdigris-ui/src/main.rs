@@ -1343,6 +1343,9 @@ struct App {
     /// A drag after a double-click (by words) or a triple-click (`true`: by
     /// lines), from the unit first selected.
     drag_unit: Option<(bool, std::ops::Range<usize>)>,
+    /// A press on the selection, where it was: the release moves (or copies)
+    /// the selected text there, or places the cursor if it didn't leave it.
+    text_drag: Option<usize>,
     /// Column Selection Mode, and the box Shift+Arrows grow in it: (anchor,
     /// head) as (line, visual column), and the selections that box made.
     column_mode: bool,
@@ -1428,6 +1431,8 @@ enum Message {
     EditorDrag(iced::Point),
     EditorDoubleClick(usize, iced::Point),
     EditorTripleClick(usize, iced::Point),
+    /// The mouse button came up after a press in the text (ends a text drag).
+    EditorRelease(usize, iced::Point),
     ReplaceInput(String),
     ReplaceAll,
     SaveAsInput(String),
@@ -1826,6 +1831,7 @@ impl App {
             search_replace_history: History::default(),
             box_from: None,
             drag_unit: None,
+            text_drag: None,
             column_mode: false,
             box_keys: None,
             cursor_seen: None,
@@ -2422,6 +2428,7 @@ impl App {
             }
             Message::EditorPress(group, point, modifiers) => {
                 self.drag_unit = None;
+                self.text_drag = None;
                 if let Some(find) = &mut self.find {
                     find.focus = None;
                 }
@@ -2465,6 +2472,28 @@ impl App {
                         self.editor_options(),
                     )
                 });
+                // A press on the selection may start dragging it (editor.dragAndDrop);
+                // the release decides: elsewhere moves it, in place only places the cursor.
+                // The char under the pointer, not the nearest boundary: a press on
+                // the left half of the selection's first char is on it too.
+                let under = editor::offset_at(
+                    tab.doc(),
+                    &self.rows_for_doc(tab.doc()),
+                    iced::Point::new(point.x - self.editor_char_width / 2.0, point.y),
+                    self.editor_options(),
+                );
+                let sels = tab.doc().selections().as_slice();
+                if !modifiers.shift()
+                    && !modifiers.alt()
+                    && !modifiers.command()
+                    && let [only] = sels
+                    && only.start() <= under
+                    && under < only.end()
+                {
+                    self.text_drag = Some(pos);
+                    self.box_from = None;
+                    return Task::none();
+                }
                 // VS Code: Alt+Click adds a cursor (Option on macOS), Shift+Click extends.
                 let cmd = if self.box_from.is_some() {
                     Command::SetCursor(pos)
@@ -2502,6 +2531,11 @@ impl App {
                     point,
                     self.editor_options(),
                 );
+                // Dragging the selection: nothing changes until the release.
+                // LIMIT: no caret shows where it will land; VS Code draws one.
+                if self.text_drag.is_some() {
+                    return Task::none();
+                }
                 // After a double (triple) click the selection grows by words (lines).
                 if let Some((lines, anchor)) = self.drag_unit.clone() {
                     let b = tab.doc().buffer();
@@ -2579,6 +2613,49 @@ impl App {
                 let end = b.next_line_start(start + b.line_len(line));
                 self.drag_unit = Some((true, start..end));
                 self.run(Command::Select(vec![(start, end)]))
+            }
+            Message::EditorRelease(group, point) => {
+                let Some(pressed) = self.text_drag.take().filter(|_| group == self.focused) else {
+                    return Task::none();
+                };
+                let Some(tab) = self.workspace.active() else {
+                    return Task::none();
+                };
+                let doc = tab.doc();
+                let pos =
+                    editor::offset_at(doc, &self.rows_for_doc(doc), point, self.editor_options());
+                let Some(sel) = doc.selections().as_slice().first().map(|s| s.range()) else {
+                    return Task::none();
+                };
+                // Dropped on itself: a plain click there.
+                if sel.contains(&pos) || pos == sel.end {
+                    return self.run(Command::SetCursor(pressed));
+                }
+                let Ok(moved) = doc.buffer().slice(sel.clone()) else {
+                    return Task::none();
+                };
+                let len = moved.chars().count();
+                // Ctrl (Option on macOS) copies, as VS Code.
+                let copy = if cfg!(target_os = "macos") {
+                    self.modifiers.alt()
+                } else {
+                    self.modifiers.control()
+                };
+                let (edits, start) = if copy {
+                    (vec![(pos..pos, moved)], pos)
+                } else if pos < sel.start {
+                    (vec![(pos..pos, moved), (sel.clone(), String::new())], pos)
+                } else {
+                    (
+                        vec![(sel.clone(), String::new()), (pos..pos, moved)],
+                        pos - len,
+                    )
+                };
+                let task = self.run(Command::ReplaceAll(edits));
+                Task::batch([
+                    task,
+                    self.select(Command::Select(vec![(start, start + len)])),
+                ])
             }
             Message::EditorDoubleClick(group, point) => {
                 self.focus_group(group);
@@ -10984,6 +11061,7 @@ impl App {
                 drag: Box::new(Message::EditorDrag),
                 double: Box::new(move |p| Message::EditorDoubleClick(group, p)),
                 triple: Box::new(move |p| Message::EditorTripleClick(group, p)),
+                release: Box::new(move |p| Message::EditorRelease(group, p)),
                 hover: Box::new(move |p| Message::EditorHover(group, p)),
                 unhover: Message::EditorUnhover,
                 right: Box::new(move |p, at| Message::EditorRightClick(group, p, at)),
@@ -14662,6 +14740,49 @@ mod tests {
         // A plain press ends it.
         let _ = app.update(Message::EditorPress(0, at(2.0, 1.0), Modifiers::empty()));
         assert!(app.drag_unit.is_none());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn dragging_the_selection_moves_or_copies_it() {
+        let (dir, mut app, _) = split_app("textdrag", &[("a.rs", "one two three")]);
+        let cw = app.editor_char_width;
+        let gutter = editor::gutter_cols(1, app.prefs.line_numbers) as f32;
+        let lh = app.line_height();
+        let at = |col: f32| iced::Point::new((gutter + col) * cw, 0.5 * lh);
+        let text = |app: &App| text_of(app);
+        let _ = app.run(Command::Select(vec![(4, 7)])); // "two"
+        // Pressed on it, released at the end: moved there, still selected.
+        let _ = app.update(Message::EditorPress(0, at(5.0), Modifiers::empty()));
+        assert_eq!(
+            selection_of(&app),
+            4..7,
+            "a press on it keeps the selection"
+        );
+        let _ = app.update(Message::EditorDrag(at(13.0)));
+        let _ = app.update(Message::EditorRelease(0, at(13.0)));
+        assert_eq!(text(&app), "one  threetwo");
+        assert_eq!(selection_of(&app), 10..13);
+        // Back to the front: moved before.
+        let _ = app.update(Message::EditorPress(0, at(11.0), Modifiers::empty()));
+        let _ = app.update(Message::EditorRelease(0, at(0.0)));
+        assert_eq!(text(&app), "twoone  three");
+        assert_eq!(selection_of(&app), 0..3);
+        // With Ctrl held at the drop, copied.
+        app.modifiers = Modifiers::CTRL | Modifiers::ALT;
+        let _ = app.update(Message::EditorPress(0, at(1.0), Modifiers::empty()));
+        let _ = app.update(Message::EditorRelease(0, at(13.0)));
+        assert_eq!(text(&app), "twoone  threetwo");
+        app.modifiers = Modifiers::empty();
+        // A press on the left half of its first char is on it too.
+        let _ = app.run(Command::Select(vec![(0, 3)]));
+        let _ = app.update(Message::EditorPress(0, at(0.2), Modifiers::empty()));
+        assert!(app.text_drag.is_some());
+        let _ = app.update(Message::EditorRelease(0, at(0.2)));
+        // Released where it was pressed: a plain click.
+        let _ = app.update(Message::EditorPress(0, at(14.0), Modifiers::empty()));
+        let _ = app.update(Message::EditorRelease(0, at(14.0)));
+        assert_eq!(selection_of(&app), 14..14);
         let _ = std::fs::remove_dir_all(dir);
     }
 

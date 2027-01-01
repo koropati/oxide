@@ -965,6 +965,7 @@ pub struct Events<'a, M> {
     pub drag: Box<dyn Fn(Point) -> M + 'a>,
     pub double: Box<dyn Fn(Point) -> M + 'a>,
     pub triple: Box<dyn Fn(Point) -> M + 'a>,
+    pub release: Box<dyn Fn(Point) -> M + 'a>,
     /// The pointer rested on a point, then moved on.
     pub hover: Box<dyn Fn(Point) -> M + 'a>,
     pub unhover: M,
@@ -999,6 +1000,7 @@ pub fn view<'a, M: Clone + 'a>(
         drag: on_drag,
         double: on_double,
         triple: on_triple,
+        release: on_release,
         hover: on_hover,
         unhover: on_unhover,
         right: on_right,
@@ -1165,6 +1167,7 @@ pub fn view<'a, M: Clone + 'a>(
     ];
     let body = ClickArea::new(body, on_press, on_drag, on_double)
         .on_triple(on_triple)
+        .on_release(on_release)
         .on_hover(on_hover, on_unhover);
     let body = crate::click_area::right_click(body, on_right);
     container(
