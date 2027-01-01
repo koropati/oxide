@@ -644,6 +644,12 @@ impl Rows {
     // LIMIT: no sticky goal column across shorter rows; the domain keeps one
     // for line moves.
     pub fn vertical(&self, doc: &Document, offset: usize, down: bool) -> usize {
+        self.vertical_by(doc, offset, if down { 1 } else { -1 })
+    }
+
+    /// `vertical` by `rows` rows at once (PageUp/PageDown): past the first
+    /// row the document's start, past the last its end.
+    pub fn vertical_by(&self, doc: &Document, offset: usize, rows: isize) -> usize {
         let b = doc.buffer();
         let (row, from) = self.place(doc, offset);
         let LineCol { line, col } = b.line_col(offset);
@@ -653,11 +659,10 @@ impl Rows {
             .skip(from)
             .map(|c| if c == '\t' { 4 } else { 1 })
             .sum();
-        let target = match (down, row) {
-            (false, 0) => return 0,
-            (true, r) if r + 1 >= self.count() => return b.len_chars(),
-            (false, r) => r - 1,
-            (true, r) => r + 1,
+        let target = match row.checked_add_signed(rows) {
+            None => return 0,
+            Some(r) if r >= self.count() => return b.len_chars(),
+            Some(r) => r,
         };
         let (line, seg) = self.segment(doc, target);
         let text: String = b.line_chars(line).skip(seg.start).take(seg.len()).collect();
