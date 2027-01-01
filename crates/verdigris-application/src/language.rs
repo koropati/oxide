@@ -136,6 +136,9 @@ pub enum LanguageEvent {
     Symbols(u64, Vec<DocumentSymbol>),
     /// Answer to `folding_ranges`: (first line, last line), as the server sent them.
     FoldingRanges(u64, Vec<(usize, usize)>),
+    /// Answer to `selection_ranges`: every range around the positions asked
+    /// about (each position's chain, innermost first), for Expand Selection.
+    SelectionRanges(u64, Vec<Range<LineCol>>),
     /// Answer to `code_actions`: those that come with their edits, preferred first.
     CodeActions(u64, Vec<CodeAction>),
     /// Answer to `workspace_symbols`, in the server's order (best first).
@@ -167,6 +170,8 @@ pub trait LanguageClient {
     fn document_symbols(&mut self, path: &Path) -> u64;
     /// The regions that can fold, whole lines each.
     fn folding_ranges(&mut self, path: &Path) -> u64;
+    /// The syntactic ranges around each position (smart select).
+    fn selection_ranges(&mut self, path: &Path, positions: &[LineCol]) -> u64;
     /// Fixes and refactorings for `range`, given the problems reported there.
     fn code_actions(&mut self, path: &Path, range: Range<LineCol>, problems: &[Diagnostic]) -> u64;
     /// Symbols across the project whose names match `query`.

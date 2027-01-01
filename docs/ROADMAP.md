@@ -73,7 +73,8 @@ Legenda: ✅ selesai · ⏳ berikutnya · ☐ belum
 - ✅ Cursor Undo (Ctrl+U, menu Selection, `cursorUndo`): kembali ke posisi kursor sebelumnya selama teks tidak berubah (50 langkah); Cursor Redo (Ctrl+Shift+U, `cursorRedo`) maju lagi sampai kursor dipindah sendiri
 - ✅ Seleksi kolom (Shift+Alt+drag) seperti VS Code: satu seleksi per baris pada kolom visual yang sama (tab 4 sel), baris yang lebih pendek mendapat kursor di ujungnya
 - ✅ Column Selection Mode (menu Selection, palette, item status bar "Column Selection"): Shift+panah menumbuhkan seleksi kotak per baris/kolom, drag biasa memilih kotak
-- ☐ Seleksi kolom dengan Ctrl+Shift+Alt+panah (di Linux bentrok dengan Copy Line), Cursor Redo, smart select dari tree-sitter/LSP
+- ✅ Expand Selection memakai `textDocument/selectionRange` language server bila ada (mis. clangd untuk C/C++), digabung dengan node tree-sitter dan unit teks; jawaban basi diabaikan, tekan lagi saat menunggu langsung jalan tanpa server; diuji dengan clangd sungguhan
+- ☐ Seleksi kolom dengan Ctrl+Shift+Alt+panah (di Linux bentrok dengan Copy Line)
 - ✅ Enter dengan auto-indent seperti VS Code: baris baru mempertahankan indentasi, satu level lebih dalam setelah `{` `[` `(` atau `:` di akhir, dan di antara pasangan (`{|}`) penutup pindah ke barisnya sendiri dengan kursor di baris terindentasi di tengah; mengikuti `editor.tabSize`/`insertSpaces`, multi-cursor, satu langkah undo
 - ✅ Bracket penutup yang diketik sebagai karakter pertama di barisnya kembali ke indentasi pembukanya (aturan decrease-indent VS Code), satu langkah undo dengan ketikannya
 - ✅ Indentasi dan line ending seperti VS Code: `editor.detectIndentation` (default aktif) menebak indentasi tiap file yang dibuka (tab atau spasi, 2/4/8); item status bar "Spaces: 4" membuka Indent Using Spaces/Tabs, Tab Size 2/4/8, Convert Indentation to Spaces/Tabs (per file); "LF"/"CRLF" membuka Select End of Line Sequence yang mengubah semua line break (satu langkah undo)
