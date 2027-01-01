@@ -2470,7 +2470,12 @@ impl App {
                 } else {
                     Command::SetCursor(pos)
                 };
-                self.run(cmd)
+                let task = self.run(cmd);
+                // Ctrl+Click (Cmd on macOS) goes to the definition, as VS Code.
+                if modifiers.command() && !modifiers.alt() && !modifiers.shift() {
+                    self.go_to_definition(Action::GoToDefinition);
+                }
+                task
             }
             Message::EditorDrag(point) => {
                 let Some(tab) = self.workspace.active() else {
@@ -14584,6 +14589,22 @@ mod tests {
         key(&mut app, Named::PageUp, Modifiers::empty());
         assert_eq!(selection_of(&app), 0..0, "past the top: the start");
         assert_eq!(app.top, 0.0);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn ctrl_click_asks_for_the_definition() {
+        let (dir, mut app, _) = split_app("ctrlclick", &[("a.rs", "one two")]);
+        let _ = app.update(Message::EditorPress(
+            0,
+            iced::Point::ORIGIN,
+            Modifiers::COMMAND,
+        ));
+        // No language server in tests: it says so, as F12 does.
+        assert!(
+            app.message.contains("No language server")
+                || app.output.iter().any(|l| l.contains("No language server"))
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 
