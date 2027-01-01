@@ -95,7 +95,8 @@ Legenda: ✅ selesai · ⏳ berikutnya · ☐ belum
 - ✅ Hot exit seperti VS Code (`files.hotExit`, default `onExit`): perubahan yang belum disimpan dan tab Untitled disimpan sebagai backup saat sesi disimpan/jendela ditutup, lalu kembali sebagai perubahan belum disimpan (satu undo mengembalikan isi disk); file di disk tidak disentuh
 - ✅ Ukuran jendela dan status maximized diingat di sessions.json dan dipakai saat start berikutnya (jendela maximized menyimpan ukuran sebelumnya; tidak saat fullscreen benchmark; ikut zoom jendela)
 - ✅ Split group kembali dengan sesi folder: tab tiap group, tab aktifnya, arah split (kanan/bawah), dan group yang difokus
-- ☐ Sesi lanjutan: posisi scroll semua tab (bukan hanya yang aktif), ukuran group, hot exit untuk file tunggal dan saat crash
+- ✅ Setiap tab mengingat posisi scroll-nya: kembali ke tab membuka tempat terakhir (sebelumnya selalu ke atas), dan posisi semua tab disimpan di sesi folder
+- ☐ Sesi lanjutan: ukuran group, hot exit untuk file tunggal dan saat crash
 - ✅ Settings seperti VS Code:
   - **Editor Settings** (Ctrl+,): pencarian, kategori, kontrol per jenis, tanda "modified", Reset, dan Open Settings (JSON).
   - **Pengaturan yang berlaku** (`settings.json`, kunci VS Code):

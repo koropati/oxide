@@ -1311,6 +1311,8 @@ struct App {
     file_clipboard: Option<(PathBuf, bool)>,
     /// Pinned tabs: first in their group, with a pin, kept by Close Others/All.
     pinned: std::collections::HashSet<u64>,
+    /// Where each tab was last scrolled to, for coming back to it.
+    tab_tops: HashMap<u64, f32>,
     /// The Explorer entry being dragged.
     dragging: Option<PathBuf>,
     /// A drop waiting for its confirmation: (what, into which folder).
@@ -1764,6 +1766,7 @@ impl App {
             pinned: Default::default(),
             revealed: None,
             dragging: None,
+            tab_tops: HashMap::new(),
             pending_move: None,
             accounts: None,
             autosave_due: None,
@@ -2321,6 +2324,9 @@ impl App {
                     self.hover = None;
                     self.top = top;
                     self.height = height;
+                    if let Some(id) = self.workspace.active().map(|t| t.id()) {
+                        self.tab_tops.insert(id, top);
+                    }
                 } else if let Some(g) = self.groups.get_mut(group) {
                     g.top = top;
                     g.height = height;
@@ -6839,6 +6845,7 @@ impl App {
     fn sync_groups(&mut self) {
         let open: Vec<u64> = self.workspace.tabs().iter().map(|t| t.id()).collect();
         self.pinned.retain(|id| open.contains(id));
+        self.tab_tops.retain(|id, _| open.contains(id));
         for g in &mut self.groups {
             g.tabs.retain(|id| open.contains(id));
             if g.active.is_some_and(|a| !g.tabs.contains(&a)) {
@@ -7042,13 +7049,21 @@ impl App {
         Task::batch([self.start_search(query), self.refresh_git()])
     }
 
+    /// The active tab shows where it was last scrolled to (the top for a
+    /// file just opened), as VS Code keeps each editor's view.
     fn reset_scroll(&mut self) -> Task<Message> {
-        self.top = 0.0;
+        let top = self
+            .workspace
+            .active()
+            .and_then(|t| self.tab_tops.get(&t.id()))
+            .copied()
+            .unwrap_or(0.0);
+        self.top = top;
         redraw_after(operation::scroll_to(
             editor::scroll_id(self.focused),
             AbsoluteOffset {
                 x: None,
-                y: Some(0.0),
+                y: Some(top),
             },
         ))
     }
@@ -7175,6 +7190,9 @@ impl App {
                     self.pinned.insert(tab.id());
                 }
                 tab_of.insert(i, tab.id());
+                if f.top > 0.0 {
+                    self.tab_tops.insert(tab.id(), f.top);
+                }
                 if saved.active == Some(i) {
                     active = Some((tab.id(), f.top));
                 }
@@ -7802,7 +7820,7 @@ impl App {
                 top: if Some(tab.id()) == active {
                     self.top
                 } else {
-                    0.0
+                    self.tab_tops.get(&tab.id()).copied().unwrap_or(0.0)
                 },
             });
         }
@@ -13700,6 +13718,21 @@ mod tests {
         let _ = app.run(Command::SetCursor(1));
         shift(&mut app, Named::ArrowDown);
         assert_eq!(sels(&app), [(1, 6)]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn tabs_keep_their_scroll_position() {
+        let (dir, mut app, ids) = split_app("tabtops", &[("a.rs", "a"), ("b.rs", "b")]);
+        // a.rs was scrolled down, then b.rs shown: a.rs comes back there.
+        app.tab_tops.insert(ids[0], 300.0);
+        let _ = app.update(Message::ActivateTab(0, ids[1]));
+        assert_eq!(app.top, 0.0);
+        let _ = app.update(Message::ActivateTab(0, ids[0]));
+        assert_eq!(app.top, 300.0);
+        // A closed tab's position goes with it.
+        let _ = app.update(Message::CloseTab(0, ids[0]));
+        assert!(!app.tab_tops.contains_key(&ids[0]));
         let _ = std::fs::remove_dir_all(dir);
     }
 
