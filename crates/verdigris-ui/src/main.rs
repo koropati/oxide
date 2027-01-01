@@ -425,6 +425,9 @@ enum Action {
     QuickOpen,
     CommandPalette,
     GoToDefinition,
+    GoToTypeDefinition,
+    /// Go to Implementations (Ctrl+F12): one jumps there, several are listed.
+    GoToImplementation,
     FormatDocument,
     RenameSymbol,
     ColorTheme,
@@ -794,6 +797,12 @@ fn menu_items(menu: Menu) -> &'static [(&'static str, &'static str, Action)] {
                 Action::GoToWorkspaceSymbol,
             ),
             ("Go to Definition", "F12", Action::GoToDefinition),
+            ("Go to Type Definition", "", Action::GoToTypeDefinition),
+            (
+                "Go to Implementations",
+                "Ctrl+F12",
+                Action::GoToImplementation,
+            ),
             ("Go to References", "Shift+F12", Action::FindReferences),
             (
                 "Find All References",
@@ -892,6 +901,7 @@ fn shortcut_action(key: &Key, m: Modifiers) -> Option<Action> {
             Some(Action::NewTerminal)
         }
         Key::Named(Named::F12) if m.shift() && m.alt() => Some(Action::FindAllReferences),
+        Key::Named(Named::F12) if m.control() => Some(Action::GoToImplementation),
         Key::Named(Named::F12) if m.shift() => Some(Action::FindReferences),
         Key::Named(Named::F12) => Some(Action::GoToDefinition),
         Key::Named(Named::F8) => Some(Action::Problem {
@@ -4901,8 +4911,8 @@ impl App {
                 operation::focus(VSIX_INPUT_ID)
             }
             Action::CommandPalette => self.open_palette(">"),
-            Action::GoToDefinition => {
-                self.go_to_definition();
+            Action::GoToDefinition | Action::GoToTypeDefinition | Action::GoToImplementation => {
+                self.go_to_definition(action);
                 Task::none()
             }
             Action::GoToSymbol => {
@@ -6491,7 +6501,8 @@ impl App {
         rows.spacing(2).into()
     }
 
-    fn go_to_definition(&mut self) {
+    /// Go to Definition, Type Definition or Implementations at the cursor.
+    fn go_to_definition(&mut self, action: Action) {
         let Some(tab) = self.workspace.active() else {
             return;
         };
@@ -6511,7 +6522,16 @@ impl App {
             .get(&path)
             .and_then(|(name, _)| self.lsp.get_mut(name));
         match client {
-            Some(client) => self.definition_request = Some(client.definition(&path, pos)),
+            Some(client) => match action {
+                Action::GoToTypeDefinition => {
+                    self.definition_request = Some(client.type_definition(&path, pos));
+                }
+                Action::GoToImplementation => {
+                    self.references_request = Some(client.implementation(&path, pos));
+                    self.references_to_panel = false;
+                }
+                _ => self.definition_request = Some(client.definition(&path, pos)),
+            },
             None => self.log("No language server for this file".into()),
         }
     }
@@ -14297,6 +14317,27 @@ mod tests {
             ["Beta", "x", "y", "alpha", "zeta"]
         );
         assert_eq!(OutlineSort::Category.next(), OutlineSort::Position);
+    }
+
+    #[test]
+    fn implementations_and_type_definitions_have_their_keys() {
+        let f12 = Key::Named(Named::F12);
+        assert_eq!(
+            shortcut_action(&f12, Modifiers::CTRL),
+            Some(Action::GoToImplementation)
+        );
+        assert_eq!(
+            shortcut_action(&f12, Modifiers::empty()),
+            Some(Action::GoToDefinition)
+        );
+        assert_eq!(
+            keymap::command("editor.action.goToTypeDefinition"),
+            Some(Action::GoToTypeDefinition)
+        );
+        // Without a server, they say so.
+        let mut app = app();
+        let _ = app.update(Message::Action(Action::GoToImplementation));
+        let _ = app.update(Message::Action(Action::GoToTypeDefinition));
     }
 
     #[test]

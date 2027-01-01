@@ -233,6 +233,8 @@ impl LspClient {
                         "synchronization": {"didSave": true},
                         "publishDiagnostics": {},
                         "definition": {"linkSupport": true},
+                        "typeDefinition": {"linkSupport": true},
+                        "implementation": {"linkSupport": true},
                         "references": {},
                         "documentSymbol": {"hierarchicalDocumentSymbolSupport": true},
                         // Whole lines: the last line given is the last one hidden.
@@ -379,6 +381,25 @@ impl LanguageClient for LspClient {
 
     fn definition(&mut self, path: &Path, pos: LineCol) -> u64 {
         self.request("textDocument/definition", path, pos, Pending::Definition)
+    }
+
+    fn type_definition(&mut self, path: &Path, pos: LineCol) -> u64 {
+        self.request(
+            "textDocument/typeDefinition",
+            path,
+            pos,
+            Pending::Definition,
+        )
+    }
+
+    // Several answers are usual (each impl of a trait): listed as references are.
+    fn implementation(&mut self, path: &Path, pos: LineCol) -> u64 {
+        self.request(
+            "textDocument/implementation",
+            path,
+            pos,
+            Pending::References,
+        )
     }
 
     fn references(&mut self, path: &Path, pos: LineCol) -> u64 {
@@ -1484,6 +1505,48 @@ mod tests {
         );
         let names: Vec<String> = outline.unwrap().into_iter().map(|s| s.name).collect();
         assert_eq!(names, ["target", "main"]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Implementations and type definitions against a real clangd when
+    /// VERDIGRIS_TEST_CLANGD names one.
+    #[test]
+    fn clangd_implementation_and_type_definition() {
+        let Ok(program) = std::env::var("VERDIGRIS_TEST_CLANGD") else {
+            return;
+        };
+        let dir =
+            std::env::temp_dir().join(format!("verdigris-clangd-impl-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = std::fs::canonicalize(&dir).unwrap().join("a.cpp");
+        let text = "struct A { virtual void f(); };\nstruct B : A { void f() override; };\nB b;\n";
+        std::fs::write(&file, text).unwrap();
+        let (tx, rx) = mpsc::channel();
+        let spec = ServerSpec {
+            name: "clangd",
+            program,
+            args: &[],
+        };
+        let mut client = LspClient::start(&spec, &dir, move |e| {
+            let _ = tx.send(e);
+        })
+        .unwrap();
+        client.did_open(&file, 1, text.into());
+        let implementation = client.implementation(&file, LineCol { line: 0, col: 24 });
+        let typedef = client.type_definition(&file, LineCol { line: 2, col: 2 });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        let (mut impls, mut types) = (None, None);
+        while (impls.is_none() || types.is_none()) && std::time::Instant::now() < deadline {
+            match rx.recv_timeout(std::time::Duration::from_secs(1)) {
+                Ok(LanguageEvent::References(i, l)) if i == implementation => impls = Some(l),
+                Ok(LanguageEvent::Definition(i, l)) if i == typedef => types = Some(l),
+                Ok(LanguageEvent::Exited(why)) => panic!("{why}"),
+                _ => {}
+            }
+        }
+        let lines = |l: Vec<Location>| l.iter().map(|l| l.pos.line).collect::<Vec<_>>();
+        assert_eq!(lines(impls.unwrap()), [1], "B::f implements A::f");
+        assert_eq!(lines(types.unwrap()), [1], "b is a B");
         let _ = std::fs::remove_dir_all(dir);
     }
 

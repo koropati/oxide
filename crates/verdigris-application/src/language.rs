@@ -165,6 +165,10 @@ pub trait LanguageClient {
     fn did_save(&mut self, path: &Path);
     fn did_close(&mut self, path: &Path);
     fn definition(&mut self, path: &Path, pos: LineCol) -> u64;
+    /// Where the type of the symbol at `pos` is declared; answered as `Definition`.
+    fn type_definition(&mut self, path: &Path, pos: LineCol) -> u64;
+    /// The implementations of the symbol at `pos`; answered as `References`.
+    fn implementation(&mut self, path: &Path, pos: LineCol) -> u64;
     /// Every use of the symbol at `pos`, its declaration included.
     fn references(&mut self, path: &Path, pos: LineCol) -> u64;
     fn document_symbols(&mut self, path: &Path) -> u64;

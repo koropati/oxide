@@ -189,6 +189,7 @@ Legenda: ✅ selesai · ⏳ berikutnya · ☐ belum
 - ✅ Word-based suggestions seperti VS Code (`editor.wordBasedSuggestions`, default `currentDocument`): file tanpa language server (dan file Untitled) mendapat completion dari kata-kata dokumen, yang terdekat dulu
 - ☐ Code action lanjutan: lampu bohlam, `workspace/executeCommand`, `codeAction/resolve`, Refactor... (Ctrl+Shift+R), Source Action
 - ✅ Find All References (Shift+Alt+F12, `references-view.findReferences`): hasil di tab REFERENCES panel bawah, dikelompokkan per file dengan baris kodenya, klik untuk menuju; Go to References (Shift+F12) tetap quick pick
+- ✅ Go to Type Definition dan Go to Implementations (Ctrl+F12, menu Go): `textDocument/typeDefinition` melompat seperti Go to Definition, `textDocument/implementation` melompat bila satu dan menampilkan daftar bila banyak; diuji dengan clangd sungguhan (C++ virtual)
 - ☐ Sinkronisasi inkremental; peek view, inlay hint, snippet
 - ☐ `verdigris-dap`: launch/attach, breakpoint, step, stack/variables, debug console
 - ☐ Konfigurasi server dari `settings.json` / `launch.json` gaya VS Code
