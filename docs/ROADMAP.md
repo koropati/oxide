@@ -194,6 +194,7 @@ Legenda: ✅ selesai · ⏳ berikutnya · ☐ belum
 - ✅ Find All References (Shift+Alt+F12, `references-view.findReferences`): hasil di tab REFERENCES panel bawah, dikelompokkan per file dengan baris kodenya, klik untuk menuju; Go to References (Shift+F12) tetap quick pick
 - ✅ Go to Type Definition dan Go to Implementations (Ctrl+F12, menu Go): `textDocument/typeDefinition` melompat seperti Go to Definition, `textDocument/implementation` melompat bila satu dan menampilkan daftar bila banyak; diuji dengan clangd sungguhan (C++ virtual)
 - ✅ Peek Definition (Alt+F12, menu Go): kartu di bawah kursor berisi baris-baris definisi (baris target disorot) dan judul file:baris yang bisa diklik untuk membukanya; Escape, klik di editor, edit, atau ganti tab menutupnya
+- ✅ Ctrl+Click (Cmd+Click di macOS) ke definisi seperti VS Code; Alt+Click tetap menambah kursor
 - ☐ Sinkronisasi inkremental; peek references dan edit di dalam peek, inlay hint, snippet
 - ☐ `verdigris-dap`: launch/attach, breakpoint, step, stack/variables, debug console
 - ☐ Konfigurasi server dari `settings.json` / `launch.json` gaya VS Code
