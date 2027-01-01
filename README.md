@@ -38,6 +38,7 @@ Brand assets and guidelines: [docs/brand](docs/brand/README.md).
 - **Editing:**
   - PageUp/PageDown a screen at a time (Shift to select), the view keeping the cursor in place;
     Ctrl+Up/Down and Alt+PageUp/PageDown scroll without moving it, Ctrl+PageUp/PageDown switch editors;
+    double-click selects a word, triple-click the line;
   - multi-cursor: Alt+Click, Ctrl+D, Ctrl+Shift+L, Add Cursor Above/Below, cursors at line ends
     (Shift+Alt+I), column selection (Shift+Alt+drag, or Column Selection Mode with Shift+Arrows and plain drags); Expand/Shrink Selection (Shift+Alt+Right/Left, following the syntax tree and the language server's selection ranges);
     Cursor Undo / Redo (Ctrl+U / Ctrl+Shift+U);
