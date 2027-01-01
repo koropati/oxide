@@ -327,6 +327,7 @@ const COMMANDS: &[(&str, Action)] = &[
     ("editor.unfoldAll", Action::UnfoldAll),
     ("editor.action.formatDocument", Action::FormatDocument),
     ("editor.action.revealDefinition", Action::GoToDefinition),
+    ("editor.action.peekDefinition", Action::PeekDefinition),
     (
         "editor.action.goToTypeDefinition",
         Action::GoToTypeDefinition,
