@@ -78,6 +78,8 @@ Legenda: ✅ selesai · ⏳ berikutnya · ☐ belum
 - ✅ Scroll tanpa memindah kursor seperti VS Code: Ctrl+Atas/Bawah satu baris (bukan macOS), Alt+PageUp/PageDown satu halaman (`scrollLineUp/Down`, `scrollPageUp/Down`); Ctrl+PageUp/PageDown berpindah editor
 - ✅ Triple-click memilih satu baris beserta line break-nya seperti VS Code (klik keempat mulai lagi)
 - ✅ Drag setelah double-click menumbuhkan seleksi per kata, setelah triple-click per baris, ke depan maupun ke belakang dari unit pertama
+- ✅ Drag & drop teks di editor (`editor.dragAndDrop`): seret seleksi untuk memindahkannya (Ctrl/Option menyalin), satu langkah undo, teks yang dipindah tetap terpilih; dilepas di tempat sama berarti klik biasa
+- ☐ Drag & drop teks lanjutan: caret penanda tempat jatuh, banyak seleksi
 - ☐ Seleksi kolom dengan Ctrl+Shift+Alt+panah (di Linux bentrok dengan Copy Line)
 - ✅ Enter dengan auto-indent seperti VS Code: baris baru mempertahankan indentasi, satu level lebih dalam setelah `{` `[` `(` atau `:` di akhir, dan di antara pasangan (`{|}`) penutup pindah ke barisnya sendiri dengan kursor di baris terindentasi di tengah; mengikuti `editor.tabSize`/`insertSpaces`, multi-cursor, satu langkah undo
 - ✅ Bracket penutup yang diketik sebagai karakter pertama di barisnya kembali ke indentasi pembukanya (aturan decrease-indent VS Code), satu langkah undo dengan ketikannya
